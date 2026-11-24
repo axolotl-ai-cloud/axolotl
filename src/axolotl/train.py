@@ -355,7 +355,8 @@ def save_trained_model(
             return
 
     if trainer.is_fsdp_enabled or cfg.fsdp_config:
-        if cfg.fsdp_config or cfg.fsdp:
+        state_dict_type = None
+        if cfg.fsdp_config:
             if cfg.fsdp_config.final_state_dict_type:
                 state_dict_type = cfg.fsdp_config.final_state_dict_type
             else:
