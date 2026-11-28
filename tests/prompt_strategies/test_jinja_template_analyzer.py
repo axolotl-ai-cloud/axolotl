@@ -232,6 +232,14 @@ class TestJinjaTemplateAnalyzer:
         msg_vars = JinjaTemplateAnalyzer(reused_target).get_message_vars()
         assert "reasoning_content" in msg_vars
 
+        # Reusing the same {% set %} alias name across separate loops should not drop messages' alias
+        reused_set = """
+        {% for i in range(messages | length) %}{% set item = messages[i] %}{{ item.tool_calls }}{% endfor %}
+        {% for j in range(tools | length) %}{% set item = tools[j] %}{{ item.description }}{% endfor %}
+        """
+        set_vars = JinjaTemplateAnalyzer(reused_set).get_message_vars()
+        assert "tool_calls" in set_vars
+
     def test_gemma4_and_exaone4_templates(self):
         """Regression test on the real bundled Gemma 4 and EXAONE 4 templates."""
         templates_dir = (

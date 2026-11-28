@@ -79,7 +79,7 @@ class JinjaTemplateAnalyzer:
         self.index_access: Dict[str, Set[Union[int, float]]] = {}
         self.ast: nodes.Node = self.env.parse(template)
         self.template: str = template
-        self.variable_assignments: Dict[str, str] = {}
+        self.variable_assignments: Dict[str, Set[str]] = {}
 
     def _visit_node(self, node) -> None:
         """Recursively visit AST nodes to find attribute access."""
@@ -146,13 +146,17 @@ class JinjaTemplateAnalyzer:
             target_name = self._get_target_name(node.target)
             source_name = self._get_alias_source(node.node)
             if target_name and source_name:
-                self.variable_assignments[target_name] = source_name
+                self.variable_assignments.setdefault(source_name, set()).add(
+                    target_name
+                )
 
         elif isinstance(node, nodes.Filter):
             if node.name == "selectattr":
                 target = self._get_base_name(node.node)
                 if target:
-                    self.variable_assignments[f"filtered_{target}"] = target
+                    self.variable_assignments.setdefault(target, set()).add(
+                        f"filtered_{target}"
+                    )
 
         for child in node.iter_child_nodes():
             self._visit_node(child)
@@ -338,9 +342,8 @@ class JinjaTemplateAnalyzer:
                 trace_variable(target)
 
             # Follow assignments derived from this variable
-            for target, source in self.variable_assignments.items():
-                if source == var_name:
-                    trace_variable(target)
+            for target in self.variable_assignments.get(var_name, set()):
+                trace_variable(target)
 
             # Check for array slicing
             if var_name in analysis:
