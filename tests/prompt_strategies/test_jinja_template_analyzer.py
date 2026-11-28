@@ -218,6 +218,20 @@ class TestJinjaTemplateAnalyzer:
         assert "function" not in msg_vars
         assert "name" not in msg_vars
 
+    def test_loop_target_without_property_access_and_reused_target_name(self):
+        """Test loop targets with no property access and reused target names across loops."""
+        # Loop variable with no property access should not raise KeyError on accessed_indices
+        plain_loop = "{% for turn in messages %}{{ turn }}{% endfor %}"
+        assert JinjaTemplateAnalyzer(plain_loop).get_message_vars() == set()
+
+        # Reusing the same loop variable name across separate loops should not drop messages' alias
+        reused_target = """
+        {% for turn in messages %}{{ turn.reasoning_content }}{% endfor %}
+        {% for turn in tools %}{{ turn.description }}{% endfor %}
+        """
+        msg_vars = JinjaTemplateAnalyzer(reused_target).get_message_vars()
+        assert "reasoning_content" in msg_vars
+
     def test_gemma4_and_exaone4_templates(self):
         """Regression test on the real bundled Gemma 4 and EXAONE 4 templates."""
         templates_dir = (

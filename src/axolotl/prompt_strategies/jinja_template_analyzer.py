@@ -75,7 +75,7 @@ class JinjaTemplateAnalyzer:
             extensions=[GenerationTagIgnore, "jinja2.ext.loopcontrols"],
         )
         self.property_access: Dict[str, Set[str]] = {}
-        self.iteration_targets: Dict[str, Union[str, list[str]]] = {}
+        self.iteration_targets: Dict[str, Set[str]] = {}
         self.index_access: Dict[str, Set[Union[int, float]]] = {}
         self.ast: nodes.Node = self.env.parse(template)
         self.template: str = template
@@ -138,7 +138,9 @@ class JinjaTemplateAnalyzer:
                 self.property_access.setdefault(iter_name, set())
                 alias_source = self._get_alias_source(node.iter)
                 if alias_source:
-                    self.iteration_targets[target_name] = alias_source
+                    self.iteration_targets.setdefault(alias_source, set()).add(
+                        target_name
+                    )
 
         elif isinstance(node, nodes.Assign):
             target_name = self._get_target_name(node.target)
@@ -295,6 +297,7 @@ class JinjaTemplateAnalyzer:
                         if isinstance(target_name, str) and target_name not in analysis:
                             analysis[target_name] = {
                                 "accessed_properties": set(),
+                                "accessed_indices": set(),
                                 "is_iterated": False,
                                 "is_conditional": False,
                                 "iteration_source": iter_target,
@@ -331,9 +334,8 @@ class JinjaTemplateAnalyzer:
                 properties[var_name] = self.property_access[var_name]
 
             # Follow iteration targets derived from this variable
-            for target, source in self.iteration_targets.items():
-                if source == var_name:
-                    trace_variable(target)
+            for target in self.iteration_targets.get(var_name, set()):
+                trace_variable(target)
 
             # Follow assignments derived from this variable
             for target, source in self.variable_assignments.items():
