@@ -83,8 +83,31 @@ class JinjaTemplateAnalyzer:
 
     def _visit_node(self, node) -> None:
         """Recursively visit AST nodes to find attribute access."""
+        # Handle dict .get("key") calls without recording "get" as a property
+        if (
+            isinstance(node, nodes.Call)
+            and isinstance(node.node, nodes.Getattr)
+            and node.node.attr == "get"
+        ):
+            base_name = self._get_base_name(node.node.node)
+            if (
+                base_name
+                and node.args
+                and isinstance(node.args[0], nodes.Const)
+                and isinstance(node.args[0].value, str)
+            ):
+                self.property_access.setdefault(base_name, set()).add(
+                    node.args[0].value
+                )
+            # Visit receiver and call arguments, skipping the `.get` Getattr wrapper
+            self._visit_node(node.node.node)
+            for child in node.iter_child_nodes():
+                if child is not node.node:
+                    self._visit_node(child)
+            return
+
         # Handle attribute access (dot notation)
-        if isinstance(node, nodes.Getattr):
+        elif isinstance(node, nodes.Getattr):
             base_name = self._get_base_name(node.node)
             if base_name:
                 self.property_access.setdefault(base_name, set()).add(node.attr)
@@ -112,12 +135,14 @@ class JinjaTemplateAnalyzer:
             iter_name = self._get_base_name(node.iter)
             target_name = self._get_target_name(node.target)
             if iter_name and target_name:
-                self.iteration_targets[target_name] = iter_name
                 self.property_access.setdefault(iter_name, set())
+                alias_source = self._get_alias_source(node.iter)
+                if alias_source:
+                    self.iteration_targets[target_name] = alias_source
 
         elif isinstance(node, nodes.Assign):
             target_name = self._get_target_name(node.target)
-            source_name = self._get_base_name(node.node)
+            source_name = self._get_alias_source(node.node)
             if target_name and source_name:
                 self.variable_assignments[target_name] = source_name
 
@@ -178,6 +203,19 @@ class JinjaTemplateAnalyzer:
 
         return None
 
+    def _get_alias_source(self, node) -> Optional[str]:
+        """Get the source variable name when node is a direct alias, index, or slice
+        (not a nested property/dict-key access)."""
+        if isinstance(node, nodes.Name):
+            return node.name
+
+        if isinstance(node, nodes.Getitem):
+            if isinstance(node.arg, nodes.Const) and isinstance(node.arg.value, str):
+                return None
+            return self._get_alias_source(node.node)
+
+        return None
+
     def get_template_variables(self) -> Dict[str, Set[str]]:
         """
         Parse a Jinja template and return both variables and their accessed properties.
@@ -194,8 +232,11 @@ class JinjaTemplateAnalyzer:
         # Get all undeclared variables
         variables = meta.find_undeclared_variables(ast)
 
-        # Reset property access tracking
+        # Reset tracking state before visiting AST
         self.property_access = {}
+        self.iteration_targets = {}
+        self.index_access = {}
+        self.variable_assignments = {}
 
         # Visit all nodes to find property access
         self._visit_node(ast)
@@ -215,7 +256,6 @@ class JinjaTemplateAnalyzer:
         Provide a detailed analysis of template variables and their usage.
         """
         variables = self.get_template_variables()
-        self.iteration_targets = {}
 
         analysis: Dict[str, JinjaTemplateAnalysis] = {
             var: JinjaTemplateAnalysis(
@@ -277,6 +317,7 @@ class JinjaTemplateAnalyzer:
         Returns:
             Dict mapping variable names to their accessed properties
         """
+        analysis = self.analyze_template()
         visited = set()
         properties = {}
 
@@ -289,22 +330,17 @@ class JinjaTemplateAnalyzer:
             if var_name in self.property_access:
                 properties[var_name] = self.property_access[var_name]
 
-            # Get properties from iteration targets
-            if var_name in self.iteration_targets:
-                target = self.iteration_targets[var_name]
-                if isinstance(target, str):
+            # Follow iteration targets derived from this variable
+            for target, source in self.iteration_targets.items():
+                if source == var_name:
                     trace_variable(target)
-                elif isinstance(target, list):
-                    for t in target:
-                        trace_variable(t)
 
-            # Follow assignments
+            # Follow assignments derived from this variable
             for target, source in self.variable_assignments.items():
                 if source == var_name:
                     trace_variable(target)
 
             # Check for array slicing
-            analysis = self.analyze_template()
             if var_name in analysis:
                 var_info = analysis[var_name]
                 if var_info["accessed_indices"]:

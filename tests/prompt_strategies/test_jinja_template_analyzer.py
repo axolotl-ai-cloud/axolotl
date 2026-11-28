@@ -2,6 +2,8 @@
 tests for jinja_template_analyzer
 """
 
+from pathlib import Path
+
 import pytest
 
 from axolotl.prompt_strategies.jinja_template_analyzer import JinjaTemplateAnalyzer
@@ -152,6 +154,105 @@ class TestJinjaTemplateAnalyzer:
 
         variables = mistral_jinja_template_analyzer.get_message_vars()
         assert variables == {"role", "content", "tool_calls", "tool_call_id"}
+
+    def test_dict_get_method_access(self):
+        """Test that message.get('key') extracts 'key' instead of 'get'."""
+        template = """
+        {% for message in messages %}
+            {% set r = message.get('reasoning') or message.get('reasoning_content', '') %}
+            {{ message.get(dynamic_key) }}
+            {{ messages[0].get('system_note') }}
+            {{ message['content'] }}
+        {% endfor %}
+        """
+        analyzer = JinjaTemplateAnalyzer(template)
+        msg_vars = analyzer.get_message_vars()
+
+        assert "reasoning" in msg_vars
+        assert "reasoning_content" in msg_vars
+        assert "system_note" in msg_vars
+        assert "content" in msg_vars
+        assert "get" not in msg_vars
+
+    def test_indexed_alias_and_multihop_vars(self):
+        """Test indexed aliases (EXAONE 4) and multi-hop slice aliases (Gemma 4)."""
+        template = """
+        {% set loop_messages = messages[1:] %}
+        {% for i in range(messages | length) %}
+            {% set msg = messages[i] %}
+            {{ msg.role }} {{ msg.tool_calls }} {{ msg.reasoning_content }}
+        {% endfor %}
+        {% for k in range(loop_messages | length) %}
+            {% set follow = loop_messages[k] %}
+            {{ follow.get('name') }} {{ follow.get('tool_call_id') }}
+        {% endfor %}
+        """
+        analyzer = JinjaTemplateAnalyzer(template)
+        msg_vars = analyzer.get_message_vars()
+
+        assert {
+            "role",
+            "tool_calls",
+            "reasoning_content",
+            "name",
+            "tool_call_id",
+        }.issubset(msg_vars)
+        assert "get" not in msg_vars
+
+    def test_custom_loop_var_and_no_nested_leakage(self):
+        """Test custom loop target names without leaking nested field sub-keys."""
+        template = """
+        {% for turn in messages %}
+            {% set body = turn.content %}
+            {{ body }}
+            {% for tc in turn['tool_calls'] %}
+                {{ tc.function.name }}
+            {% endfor %}
+        {% endfor %}
+        """
+        analyzer = JinjaTemplateAnalyzer(template)
+        msg_vars = analyzer.get_message_vars()
+
+        assert "content" in msg_vars
+        assert "tool_calls" in msg_vars
+        assert "function" not in msg_vars
+        assert "name" not in msg_vars
+
+    def test_gemma4_and_exaone4_templates(self):
+        """Regression test on the real bundled Gemma 4 and EXAONE 4 templates."""
+        templates_dir = (
+            Path(__file__).resolve().parents[2]
+            / "src"
+            / "axolotl"
+            / "utils"
+            / "chat_templates"
+            / "templates"
+        )
+
+        gemma4_vars = JinjaTemplateAnalyzer(
+            (templates_dir / "gemma4.jinja").read_text(encoding="utf-8")
+        ).get_message_vars()
+        assert {
+            "role",
+            "content",
+            "reasoning",
+            "reasoning_content",
+            "tool_calls",
+            "tool_responses",
+            "name",
+            "tool_call_id",
+        }.issubset(gemma4_vars)
+        assert "get" not in gemma4_vars
+
+        exaone4_vars = JinjaTemplateAnalyzer(
+            (templates_dir / "exaone4.jinja").read_text(encoding="utf-8")
+        ).get_message_vars()
+        assert {
+            "role",
+            "content",
+            "reasoning_content",
+            "tool_calls",
+        }.issubset(exaone4_vars)
 
 
 if __name__ == "__main__":
