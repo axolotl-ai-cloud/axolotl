@@ -81,7 +81,7 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <link href="../../site_libs/quarto-html/quarto-syntax-highlighting-dark-447e42e69aaa9833c0ba1b986f430b20.css" rel="stylesheet" id="quarto-text-highlighting-styles">
 <script src="../../site_libs/bootstrap/bootstrap.min.js"></script>
 <link href="../../site_libs/bootstrap/bootstrap-icons.css" rel="stylesheet">
-<link href="../../site_libs/bootstrap/bootstrap-cb68e0b77819771736e520b02605167b.min.css" rel="stylesheet" append-hash="true" id="quarto-bootstrap" data-mode="dark">
+<link href="../../site_libs/bootstrap/bootstrap-9884857990eb9878dda76d36205e43b7.min.css" rel="stylesheet" append-hash="true" id="quarto-bootstrap" data-mode="dark">
 <script id="quarto-search-options" type="application/json">{
   "location": "navbar",
   "copy-button": false,
@@ -951,6 +951,7 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
   <li><a href="#axolotl.monkeypatch.utils.get_cu_seqlens" id="toc-axolotl.monkeypatch.utils.get_cu_seqlens" class="nav-link" data-scroll-target="#axolotl.monkeypatch.utils.get_cu_seqlens">get_cu_seqlens</a></li>
   <li><a href="#axolotl.monkeypatch.utils.get_cu_seqlens_from_pos_ids" id="toc-axolotl.monkeypatch.utils.get_cu_seqlens_from_pos_ids" class="nav-link" data-scroll-target="#axolotl.monkeypatch.utils.get_cu_seqlens_from_pos_ids">get_cu_seqlens_from_pos_ids</a></li>
   <li><a href="#axolotl.monkeypatch.utils.get_max_seqlen_in_batch" id="toc-axolotl.monkeypatch.utils.get_max_seqlen_in_batch" class="nav-link" data-scroll-target="#axolotl.monkeypatch.utils.get_max_seqlen_in_batch">get_max_seqlen_in_batch</a></li>
+  <li><a href="#axolotl.monkeypatch.utils.set_layer_forward" id="toc-axolotl.monkeypatch.utils.set_layer_forward" class="nav-link" data-scroll-target="#axolotl.monkeypatch.utils.set_layer_forward">set_layer_forward</a></li>
   </ul></li>
   </ul></li>
   </ul>
@@ -992,6 +993,10 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
 <td><a href="#axolotl.monkeypatch.utils.get_max_seqlen_in_batch">get_max_seqlen_in_batch</a></td>
 <td>Token counts for each packed sub-sequence in a multipack attention mask.</td>
 </tr>
+<tr class="odd">
+<td><a href="#axolotl.monkeypatch.utils.set_layer_forward">set_layer_forward</a></td>
+<td>Assign <code>forward</code> and re-apply the checkpointing wrapper 5.24 adds at class creation.</td>
+</tr>
 </tbody>
 </table>
 <section id="axolotl.monkeypatch.utils.cu_seqlens_from_position_ids" class="level3">
@@ -1025,6 +1030,11 @@ document, flattened across the batch.</p>
 <code>int(mask.max().item())</code> as a Python loop bound, which forced a
 device-&gt;host sync and broke torch.compile. This variant computes segment
 boundaries with tensor ops only.</p>
+</section>
+<section id="axolotl.monkeypatch.utils.set_layer_forward" class="level3">
+<h3 class="anchored" data-anchor-id="axolotl.monkeypatch.utils.set_layer_forward">set_layer_forward</h3>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb5"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a>monkeypatch.utils.set_layer_forward(layer_cls, forward)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<p>Assign <code>forward</code> and re-apply the checkpointing wrapper 5.24 adds at class creation.</p>
 
 
 </section>

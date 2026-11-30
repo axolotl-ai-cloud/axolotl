@@ -81,7 +81,7 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <link href="../../site_libs/quarto-html/quarto-syntax-highlighting-dark-447e42e69aaa9833c0ba1b986f430b20.css" rel="stylesheet" id="quarto-text-highlighting-styles">
 <script src="../../site_libs/bootstrap/bootstrap.min.js"></script>
 <link href="../../site_libs/bootstrap/bootstrap-icons.css" rel="stylesheet">
-<link href="../../site_libs/bootstrap/bootstrap-cb68e0b77819771736e520b02605167b.min.css" rel="stylesheet" append-hash="true" id="quarto-bootstrap" data-mode="dark">
+<link href="../../site_libs/bootstrap/bootstrap-9884857990eb9878dda76d36205e43b7.min.css" rel="stylesheet" append-hash="true" id="quarto-bootstrap" data-mode="dark">
 <script id="quarto-search-options" type="application/json">{
   "location": "navbar",
   "copy-button": false,
@@ -1005,7 +1005,7 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
 <section id="limitations" class="level2">
 <h2 class="anchored" data-anchor-id="limitations">Limitations</h2>
 <ul>
-<li><strong>Flash Attention</strong>: FA2 (max head_dim=256) and FA4 (max head_dim=128) cannot serve Gemma 4’s <code>global_head_dim=512</code> on their own. Use <code>flex_attention</code>, or <code>gemma4_hybrid_attn_impl: true</code> to run the sliding-window layers under FA2 and the global (head_dim=512) layers under <code>sdpa</code> (requires <code>attn_implementation: flash_attention_2</code> and a flash-attn build for your GPU arch).</li>
+<li><strong>Flash Attention</strong>: FA2 (max head_dim=256) and FA4 (max head_dim=128) cannot serve Gemma 4’s <code>global_head_dim=512</code> on their own. Use <code>flex_attention</code>, or <code>gemma4_hybrid_attn_impl: true</code> to run the sliding-window layers under FA2 and the global (head_dim=512) layers under <code>sdpa</code> (requires <code>attn_implementation: flash_attention_2</code> and a flash-attn build for your GPU arch). The hybrid is text-only: flash attention ignores the bidirectional image-token mask, so leave it off for vision training.</li>
 <li><strong>LoRA kernels</strong>: Not supported for models with KV-sharing layers.</li>
 <li><strong>lora_target_linear</strong>: Incompatible for multimodal models; use <code>lora_target_modules</code> with a regex to restrict LoRA to the text backbone.</li>
 </ul>
