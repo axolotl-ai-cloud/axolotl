@@ -282,21 +282,25 @@ def _compute_dora_scale(
     Returns:
         mag_norm_scale: [out_features] tensor = magnitude / ||W + s * B @ A||_2
     """
-    # Check cache on magnitude tensor (avoids expensive norm recomputation)
-    cache_key = (_OPTIMIZER_STEPS, A._version, B._version)
-    cache = getattr(magnitude, "_dora_cache", None)
-    if cache is not None:
-        cached_key, cached_norm = cache
-        if cached_key == cache_key:
-            return magnitude.to(dtype) / cached_norm
+    # Uncached under torch.compile: the key forces a recompile per step and the
+    # cache side effect can break tracing.
+    use_cache = not torch.compiler.is_compiling()
+    if use_cache:
+        cache_key = (_OPTIMIZER_STEPS, A._version, B._version)
+        cache = getattr(magnitude, "_dora_cache", None)
+        if cache is not None:
+            cached_key, cached_norm = cache
+            if cached_key == cache_key:
+                return magnitude.to(dtype) / cached_norm
 
     # Full recomputation - try Triton first
     if _should_use_triton_dora() and W.is_cuda:
         from .dora import triton_dora_scale
 
         result = triton_dora_scale(W, W_quant, A, B, s, magnitude, dtype)
-        weight_norm = (magnitude.to(dtype) / result).detach()
-        magnitude._dora_cache = (cache_key, weight_norm)
+        if use_cache:
+            weight_norm = (magnitude.to(dtype) / result).detach()
+            magnitude._dora_cache = (cache_key, weight_norm)
         return result
 
     # PyTorch fallback
@@ -306,7 +310,8 @@ def _compute_dora_scale(
     weight_norm = torch.linalg.norm(combined, dim=1).to(dtype)
     weight_norm = weight_norm.detach()
 
-    magnitude._dora_cache = (cache_key, weight_norm)
+    if use_cache:
+        magnitude._dora_cache = (cache_key, weight_norm)
 
     return magnitude.to(dtype) / weight_norm
 
