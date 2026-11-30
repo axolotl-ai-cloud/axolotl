@@ -139,14 +139,14 @@ def test_native_frozen_adapter_state_ignores_base_parameters(monkeypatch):
 
     monkeypatch.setattr(fsdp_utils, "_get_model_state_dict", original)
     monkeypatch.setattr(checkpoint_state, "get_model_state_dict", get_state)
-    import peft
+    from axolotl.monkeypatch.accelerate import fsdp2_checkpoint
 
     monkeypatch.setattr(
-        peft,
-        "get_peft_model_state_dict",
-        lambda _model, state_dict, adapter_name: {
+        fsdp2_checkpoint,
+        "select_adapter_state",
+        lambda _model, state, _adapter: {
             key: value
-            for key, value in state_dict.items()
+            for key, value in state.items()
             if "lora_" in key or "modules_to_save" in key
         },
     )

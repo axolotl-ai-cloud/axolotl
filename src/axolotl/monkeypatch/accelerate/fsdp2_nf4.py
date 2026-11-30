@@ -295,13 +295,18 @@ def patch_nf4_adapter_state() -> None:
     from types import SimpleNamespace
 
     from accelerate.utils import fsdp_utils
-    from peft import get_peft_model_state_dict
     from torch.distributed.checkpoint.state_dict import (
         StateDictOptions,
         get_model_state_dict,
         set_model_state_dict,
     )
 
+    from axolotl.monkeypatch.accelerate.fsdp2_checkpoint import (
+        patch_sharded_adapter_state,
+        select_adapter_state,
+    )
+
+    patch_sharded_adapter_state()
     original_get = fsdp_utils._get_model_state_dict
     original_set = fsdp_utils._set_model_state_dict
     if getattr(original_get, "_axolotl_nf4", False):
@@ -339,9 +344,7 @@ def patch_nf4_adapter_state() -> None:
         state = get_model_state_dict(
             model, options=replace(sd_options, ignore_frozen_params=True)
         )
-        return get_peft_model_state_dict(
-            model, state_dict=state, adapter_name=model.active_adapter
-        )
+        return select_adapter_state(model, state, model.active_adapter)
 
     @wraps(original_set)
     def set_state(model, state_dict, adapter_only=False, sd_options=None):
@@ -354,9 +357,7 @@ def patch_nf4_adapter_state() -> None:
             model, options=StateDictOptions(ignore_frozen_params=True)
         )
         names = {name.replace(f".{adapter}.", "."): name for name in local_state}
-        adapter_state = get_peft_model_state_dict(
-            model, state_dict=local_state, adapter_name=adapter
-        )
+        adapter_state = select_adapter_state(model, local_state, adapter)
         targets = {names[name]: local_state[names[name]] for name in adapter_state}
         state = {names[name]: value for name, value in state_dict.items()}
         target = next(iter(targets.values()))
