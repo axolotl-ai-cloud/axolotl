@@ -234,6 +234,8 @@ def lora_package(optmoe_package, monkeypatch):
     lora.LoraExperts = LoraExperts
     lora.registered = []
     lora.register_layer = lambda entry, cache: lora.registered.append((entry, cache))
+    lora.unregistered = []
+    lora.unregister_layer = lora.unregistered.append
     monkeypatch.setitem(sys.modules, "optmoe.lora", lora)
     optmoe_package.lora = lora
     yield lora
@@ -293,23 +295,15 @@ class TestState:
         assert len(lora_package.registered) == 1
         state.close()
 
-    def test_close_drops_the_package_registry_entries(self, lora_package):
-        lora_package._LAYERS = {}
-
-        def register(entry, cache):
-            entry.key = len(lora_package._LAYERS)
-            lora_package._LAYERS[entry.key] = (entry, cache)
-
-        lora_package.register_layer = register
-        other = SimpleNamespace(key=99)
-        lora_package._LAYERS[99] = (other, None)
+    def test_close_unregisters_its_layers(self, lora_package):
         state = fused_lora.FusedLoraState()
         model = _qwen3_model()
-        _adapt(model)
+        experts = _adapt(model)
         assert state.prepare_layers(model) == 1
-        assert len(lora_package._LAYERS) == 2
+        layer = state.layers[id(experts)]
+        assert lora_package.unregistered == []
         state.close()
-        assert list(lora_package._LAYERS) == [99]
+        assert lora_package.unregistered == [layer]
 
     def test_package_without_register_layer_still_builds(self, lora_package):
         del lora_package.register_layer

@@ -248,17 +248,12 @@ def register_layer(module: str, entry, cache) -> None:
         register(entry, cache)
 
 
-def unregister_layers(entries) -> None:
-    """Drop the package's registry entries for these layers: it holds each layer and its cache
+def unregister_layers(module: str, entries) -> None:
+    """Release these layers from the package's registry: it holds each layer and its cache
     strongly, and an ``nvfp4_lora`` layer owns the packed experts on the GPU."""
-    try:
-        registry = getattr(importlib.import_module("optmoe.lora"), "_LAYERS", None)
-    except ImportError:
-        return
-    if registry is None:
-        return
+    unregister = importlib.import_module(module).unregister_layer
     for entry in entries:
-        registry.pop(getattr(entry, "key", None), None)
+        unregister(entry)
 
 
 class Nvfp4LoraState:
@@ -291,7 +286,7 @@ class Nvfp4LoraState:
 
     def close(self) -> None:
         self._hook.remove()
-        unregister_layers(self.layers.values())
+        unregister_layers("optmoe.nvfp4_lora", self.layers.values())
         self.layers.clear()
         self.cache.invalidate()
 

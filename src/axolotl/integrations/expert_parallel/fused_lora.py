@@ -94,7 +94,7 @@ class FusedLoraState:
 
     def close(self) -> None:
         self._hook.remove()
-        unregister_layers(self.layers.values())
+        unregister_layers("optmoe.lora", self.layers.values())
         self.layers.clear()
         self.cache.invalidate()
 

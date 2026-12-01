@@ -138,6 +138,8 @@ def nvfp4_lora_package(optmoe_package, monkeypatch):
     module = types.ModuleType("optmoe.nvfp4_lora")
     module.RequantCache = RequantCache
     module.Nvfp4LoraExperts = Nvfp4LoraExperts
+    module.unregistered = []
+    module.unregister_layer = module.unregistered.append
     monkeypatch.setitem(sys.modules, "optmoe.nvfp4_lora", module)
     optmoe_package.nvfp4_lora = module
     yield module
@@ -571,7 +573,9 @@ class TestPrepareLayers:
         assert registered == [(layer, state.cache)]
         assert state.layer(experts, scaling=2.0) is layer
         assert len(registered) == 1
+        assert nvfp4_lora_package.unregistered == []
         state.close()
+        assert nvfp4_lora_package.unregistered == [layer]
 
     def test_package_without_register_layer_still_builds(
         self, nvfp4_lora_package, on_gpu
