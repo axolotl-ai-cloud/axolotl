@@ -14,6 +14,7 @@ from typing import Dict, Optional, Tuple, Union
 import safetensors
 import safetensors.torch
 import torch
+from accelerate.utils.memory import clear_device_cache
 from huggingface_hub import snapshot_download
 from peft import LoraConfig
 from peft.utils.other import get_pattern_key
@@ -3552,8 +3553,8 @@ def merge_lora_sharded_efficient(
                 total_size_bytes += tensor.numel() * tensor.element_size()
 
             del tensor, merged_tensors, shard_tensors
-            if device != "cpu" and torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            if device != "cpu":
+                clear_device_cache()
             gc.collect()
             if on_shard_merged is not None:
                 on_shard_merged(shard_path)
