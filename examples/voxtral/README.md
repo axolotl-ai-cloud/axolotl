@@ -19,8 +19,7 @@ uv pip install 'axolotl>=0.16.1'
 
 ```bash
 # audio
-uv pip install librosa==0.11.0
-uv pip install 'mistral_common[audio]==1.8.3'
+uv pip install 'axolotl[audio]'
 ```
 
 3. Download sample dataset files
