@@ -405,7 +405,7 @@ def _require(
         if not callable(getattr(modeling, name, None)):
             raise SeamMissing(f"{modeling.__name__} has no {name}")
         for cls in mixer_classes:
-            if not loads_global(cls.forward, name):
+            if not loads_global(cls.forward, name, modeling):
                 raise SeamMissing(
                     f"{cls.__name__}.forward does not call the module's {name} "
                     "(an older transformers, or a replaced forward)"
