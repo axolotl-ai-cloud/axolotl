@@ -1042,7 +1042,7 @@ AXOLOTL_CONFIG_CLI_OPTIONS = (
         ("--use-kernels/--no-use-kernels",),
         None,
         None,
-        "Use custom kernels, e.g. MegaBlocks.",
+        "Kernelize supported layers with Hugging Face Hub kernels (transformers `use_kernels`). Off unless set.",
     ),
     (
         ("--model-quantization-config",),

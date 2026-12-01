@@ -104,6 +104,25 @@ class TestModelsUtils:
                 is True
             )
 
+    @pytest.mark.parametrize(
+        "use_kernels,expected", [(None, False), (False, False), (True, True)]
+    )
+    def test_hub_kernels_are_opt_in(self, monkeypatch, use_kernels, expected):
+        self.cfg.use_kernels = use_kernels
+        for step in (
+            "_set_auto_model_loader",
+            "_set_device_map_config",
+            "_set_quantization_config",
+            "_set_attention_config",
+            "_check_model_requirements",
+            "_patch_quantized_init",
+        ):
+            monkeypatch.setattr(self.model_loader, step, lambda: None)
+
+        self.model_loader._apply_pre_model_load_setup()
+
+        assert self.model_loader.model_kwargs["use_kernels"] is expected
+
     def test_message_property_mapping(self):
         """Test message property mapping configuration validation"""
         from axolotl.utils.schemas.datasets import SFTDataset

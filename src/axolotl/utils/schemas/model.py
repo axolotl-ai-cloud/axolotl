@@ -90,7 +90,9 @@ class ModelInputConfig(BaseModel):
 
     use_kernels: bool | None = Field(
         default=None,
-        json_schema_extra={"description": "Use custom kernels, e.g. MegaBlocks."},
+        json_schema_extra={
+            "description": "Kernelize supported layers with Hugging Face Hub kernels (transformers `use_kernels`). Off unless set."
+        },
     )
 
     model_quantization_config: Literal["Mxfp4Config", "FineGrainedFP8Config"] | None = (
