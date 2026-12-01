@@ -389,6 +389,8 @@ class BailingMoeV3KimiDeltaAttention(nn.Module):
         if cache_layer is not None:
             for idx, conv_state in enumerate((conv_q, conv_k, conv_v)):
                 cache_layer.update_conv_state(conv_state, state_idx=idx)
+            # the cache counts the conv input's width, here the final state's
+            cache_layer.cumulative_length_linear.add_(q_len - conv_q.shape[-1])
             cache_layer.update_recurrent_state(recurrent_state)
 
         out = self.o_norm(out, self._output_gate(hidden_states))
