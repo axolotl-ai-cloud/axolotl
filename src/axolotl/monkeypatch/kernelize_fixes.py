@@ -2,6 +2,10 @@
 
 transformers hands ``kernels.kernelize`` the kernels library's own ``Device``,
 which kernels >= 0.18 reads an ``index`` off; it gets the device type instead.
+
+transformers 5.25's ``kernelize`` caches the first ``device_map`` value and reads
+``.type`` off it, so an accelerator index (``{"": local_rank}``) crashes every rank
+but the first; it gets a ``torch.device`` instead.
 """
 
 import functools
@@ -15,6 +19,7 @@ LOG = get_logger(__name__)
 
 _ORIG_KERNELIZE = None
 _ORIG_KERNEL_MAPPING = None
+_ORIG_HF_KERNELIZE = None
 
 
 def _with_compatible_kernel_versions(mapping):
@@ -56,10 +61,28 @@ def _kernelize_with_device_type(kernelize):
     return wrapper
 
 
+def _as_device(value):
+    if isinstance(value, int) and not isinstance(value, bool):
+        accelerator = torch.accelerator.current_accelerator()
+        return torch.device(accelerator.type if accelerator else "cuda", value)
+    return value
+
+
+def _kernelize_with_device_indices(kernelize):
+    @functools.wraps(kernelize)
+    def wrapper(model, *args, device_map=None, **kwargs):
+        if isinstance(device_map, dict):
+            device_map = {key: _as_device(value) for key, value in device_map.items()}
+        return kernelize(model, *args, device_map=device_map, **kwargs)
+
+    return wrapper
+
+
 def patch_kernelize_fixes() -> bool:
-    global _ORIG_KERNELIZE, _ORIG_KERNEL_MAPPING
+    global _ORIG_KERNELIZE, _ORIG_KERNEL_MAPPING, _ORIG_HF_KERNELIZE
     if _ORIG_KERNELIZE is not None:
         return True
+    from transformers import modeling_utils
     from transformers.integrations import hub_kernels
 
     # only bound when transformers accepts the installed kernels release
@@ -72,17 +95,25 @@ def patch_kernelize_fixes() -> bool:
     )
     hub_kernels._kernels_kernelize = _kernelize_with_device_type(kernelize)
     _ORIG_KERNELIZE = kernelize
+    # modeling_utils imported transformers' kernelize by name
+    _ORIG_HF_KERNELIZE = hub_kernels.kernelize
+    hub_kernels.kernelize = modeling_utils.kernelize = _kernelize_with_device_indices(
+        _ORIG_HF_KERNELIZE
+    )
     LOG.info("kernelize_fixes: patched transformers' kernels.kernelize call")
     return True
 
 
 def unpatch_kernelize_fixes() -> None:
-    global _ORIG_KERNELIZE, _ORIG_KERNEL_MAPPING
+    global _ORIG_KERNELIZE, _ORIG_KERNEL_MAPPING, _ORIG_HF_KERNELIZE
     if _ORIG_KERNELIZE is None:
         return
+    from transformers import modeling_utils
     from transformers.integrations import hub_kernels
 
     hub_kernels._kernels_kernelize = _ORIG_KERNELIZE
+    hub_kernels.kernelize = modeling_utils.kernelize = _ORIG_HF_KERNELIZE
+    _ORIG_HF_KERNELIZE = None
     hub_kernels.get_kernel_mapping_transformers = _ORIG_KERNEL_MAPPING
     _ORIG_KERNELIZE = None
     _ORIG_KERNEL_MAPPING = None
