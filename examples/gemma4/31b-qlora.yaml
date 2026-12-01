@@ -51,7 +51,7 @@ adam_beta2: 0.995
 max_grad_norm: 0.1
 
 bf16: auto
-tf32: true
+tf32: auto
 
 activation_checkpointing:
   enabled: true

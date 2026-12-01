@@ -54,7 +54,7 @@ weight_decay: 0.0
 
 train_on_inputs: false
 bf16: auto
-tf32: true
+tf32: auto
 
 activation_checkpointing:
   enabled: true

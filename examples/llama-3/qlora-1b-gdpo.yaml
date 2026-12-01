@@ -50,7 +50,7 @@ weight_decay: 0.01
 warmup_steps: 10
 
 bf16: auto
-tf32: true
+tf32: auto
 
 activation_checkpointing:
   enabled: true

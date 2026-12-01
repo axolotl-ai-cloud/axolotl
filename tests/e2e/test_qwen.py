@@ -61,7 +61,7 @@ class TestE2eQwen:
                 "lr_scheduler": "cosine",
                 "flash_attention": True,
                 "bf16": "auto",
-                "tf32": True,
+                "tf32": "auto",
                 "activation_checkpointing": True,
                 "save_first_step": False,
             }

@@ -58,7 +58,7 @@ learning_rate: 1.0e-3
 warmup_steps: 0
 
 bf16: true
-tf32: true
+tf32: auto
 
 fsdp_version: 2
 fsdp_config:

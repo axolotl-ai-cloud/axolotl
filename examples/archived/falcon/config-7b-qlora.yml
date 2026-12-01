@@ -65,7 +65,7 @@ lr_scheduler: cosine
 # - 1e-4 for 33b & 64b
 learning_rate: 0.0002
 bf16: auto
-tf32: true
+tf32: auto
 activation_checkpointing: true
 # stop training after this many evaluation losses have increased in a row
 # https://huggingface.co/transformers/v4.2.2/_modules/transformers/trainer_callback.html#EarlyStoppingCallback
