@@ -21,7 +21,7 @@ RUN git fetch origin +$IMAGE_REF && \
 
 RUN uv pip install packaging==26.3 setuptools==84.2.1
 RUN uv pip uninstall causal_conv1d
-RUN uv pip install "huggingface_hub>=1.5.0" "httpx<1" "kernels-data"
+RUN uv pip install "huggingface_hub>=2.4.0" "httpx<1" "kernels-data"
 # pin the base image's torch build so an extra with an unbounded torch (e.g. blackwell) cannot swap it
 RUN TORCH_PIN="torch==$(python -c 'import torch; print(torch.__version__)')" && \
     if [ "$AXOLOTL_EXTRAS" != "" ] ; then \
@@ -32,7 +32,7 @@ RUN TORCH_PIN="torch==$(python -c 'import torch; print(torch.__version__)')" && 
 
 # Override with nightly HF packages for nightly builds
 RUN if [ "$NIGHTLY_BUILD" = "true" ] ; then \
-        uv pip install "kernels>=0.18.2,<0.19"; \
+        uv pip install "kernels>=0.19.1,<0.20"; \
         uv pip install --no-deps \
             "transformers @ git+https://github.com/huggingface/transformers.git@main" \
             "peft @ git+https://github.com/huggingface/peft.git@main" \
