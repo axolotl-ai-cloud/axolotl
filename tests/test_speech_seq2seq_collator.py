@@ -8,8 +8,9 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import torch
+from transformers.audio_utils import load_audio as hf_load_audio
 
-librosa = pytest.importorskip("librosa")
+pytest.importorskip("soxr")
 soundfile = pytest.importorskip("soundfile")
 
 from axolotl.utils.collators import speech_seq2seq  # noqa: E402
@@ -184,7 +185,7 @@ def test_features_cast_to_compute_dtype(make_collator):
 @pytest.mark.parametrize("orig_sr", [8000, 44100])
 @pytest.mark.parametrize("source", ["array", "stereo_array", "bytes", "path"])
 def test_load_audio_sources(tmp_path, orig_sr, source):
-    # 22051 samples at 44.1 kHz resample to 8000.36, which librosa rounds up
+    # 22051 samples at 44.1 kHz resample to 8000.36, which load_audio rounds up
     mono = _tone(0.50003, orig_sr)
     stereo = np.stack([mono, mono], axis=1)
     if source in ("bytes", "path"):
@@ -200,7 +201,9 @@ def test_load_audio_sources(tmp_path, orig_sr, source):
         audio = {"array": array, "sampling_rate": orig_sr}
 
     decoded = load_audio(audio, SR)
-    expected = librosa.resample(mono, orig_sr=orig_sr, target_sr=SR)
+    reference = tmp_path / "reference.wav"
+    soundfile.write(reference, mono, orig_sr, subtype="FLOAT")
+    expected = hf_load_audio(str(reference), SR, backend="soundfile")
     assert decoded.ndim == 1
     assert audio_num_samples(audio, SR) == len(decoded)
     np.testing.assert_allclose(decoded, expected, atol=1e-5)

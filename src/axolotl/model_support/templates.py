@@ -55,7 +55,7 @@ def _refuse_speech_seq2seq_inference(context: ModelHookContext) -> None:
 def _validate_speech_seq2seq(context: ModelHookContext) -> None:
     cfg = context.cfg
     model_type = cfg.model_config_type
-    if find_spec("librosa") is None or find_spec("soundfile") is None:
+    if find_spec("soundfile") is None or find_spec("soxr") is None:
         raise ImportError(
             "Speech seq2seq training requires the audio extra: "
             "uv pip install 'axolotl[audio]'"
