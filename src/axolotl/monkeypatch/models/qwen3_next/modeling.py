@@ -225,6 +225,8 @@ def patch_qwen3_next_gateddelta_layer():
             and seq_len == 1
             and not cache.layers[self.layer_idx].record_past
         ):
+            # the in-place conv update bypasses the cache's token count
+            cache.increase_count(self.layer_idx, 0)
             conv_state = cache.layers[self.layer_idx].conv_states[0]
             mixed_qkv = kernelized_copy(self, modeling.causal_conv1d_update)(
                 mixed_qkv,

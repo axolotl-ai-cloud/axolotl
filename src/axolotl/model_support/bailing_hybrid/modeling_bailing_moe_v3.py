@@ -19,12 +19,16 @@ from einops import rearrange
 from torch import nn
 from transformers.cache_utils import Cache, DynamicCache
 from transformers.generation import GenerationMixin
-from transformers.masking_utils import create_causal_mask
+from transformers.masking_utils import (
+    create_causal_mask,
+    find_first_full_attention_index,
+)
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import (
     BaseModelOutputWithPast,
     CausalLMOutputWithPast,
 )
+from transformers.modeling_rope_utils import yarn_get_mscale
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from transformers.models.deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3Experts,
@@ -35,7 +39,6 @@ from transformers.models.deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3TopkRouter,
     apply_rotary_pos_emb_interleave,
     eager_attention_forward,
-    yarn_get_mscale,
 )
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs, can_return_tuple
@@ -464,7 +467,6 @@ class BailingMoeV3PreTrainedModel(PreTrainedModel):
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_attention_backend = True
-    _is_stateful = True
     _keep_in_fp32_modules_strict = ["e_score_correction_bias"]
     _can_record_outputs = {"hidden_states": BailingMoeV3DecoderLayer}
 
@@ -537,8 +539,13 @@ class BailingMoeV3Model(BailingMoeV3PreTrainedModel):
         if use_cache and past_key_values is None:
             past_key_values = DynamicCache(config=self.config)
         if position_ids is None:
+            # the KDA layers cache final conv states, so only attention layers count tokens
             past_seen_tokens = (
-                past_key_values.get_seq_length() if past_key_values is not None else 0
+                past_key_values.get_seq_length(
+                    find_first_full_attention_index(past_key_values)
+                )
+                if past_key_values is not None
+                else 0
             )
             position_ids = (
                 torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device)

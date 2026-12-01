@@ -1186,7 +1186,6 @@ class KimiPreTrainedModel(PreTrainedModel):
         "hidden_states": KimiDecoderLayer,
         "attentions": KimiMLAAttention,
     }
-    _is_stateful = True
 
     def _init_weights(self, module):
         std = self.config.initializer_range
