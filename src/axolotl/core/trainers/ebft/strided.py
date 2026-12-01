@@ -19,6 +19,7 @@ import copy
 
 import torch
 import torch.nn.functional as F
+from accelerate.utils.memory import clear_device_cache
 from transformers import Trainer
 
 from axolotl.core.trainers.ebft.kernels import (  # noqa: F401 — available for future use
@@ -644,8 +645,7 @@ class AxolotlStridedEBFTTrainer(
         model_dtype = next(model.parameters()).dtype
 
         # Free generation-phase memory before training forward pass
-        if torch.accelerator.is_available():
-            torch.accelerator.empty_cache()
+        clear_device_cache()
 
         attn_mask, pos_ids = self._build_strided_mask(
             full_seq_len,
@@ -775,8 +775,7 @@ class AxolotlStridedEBFTTrainer(
             )
 
         del attn_mask, pos_ids
-        if torch.accelerator.is_available():
-            torch.accelerator.empty_cache()
+        clear_device_cache()
 
         # --- Step 5: Compute advantages ---
         advantages_per_block = self._compute_advantages(

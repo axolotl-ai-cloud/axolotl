@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gc
 import json
 import os
 import traceback
@@ -17,6 +16,7 @@ import torch
 import torch.distributed as dist
 import wandb
 import yaml
+from accelerate.utils.memory import clear_device_cache
 from datasets import load_dataset
 from tqdm import tqdm
 from transformers import (
@@ -879,7 +879,7 @@ class SaveAxolotlConfigtoWandBCallback(TrainerCallback):
 
 
 class GCCallback(TrainerCallback):
-    """Runs ``gc.collect()`` + ``torch.accelerator.empty_cache()`` on
+    """Runs ``gc.collect()`` + device cache release on
     ``gc_collect_steps`` intervals and on eval/save/epoch boundaries that
     the Trainer's native ``torch_empty_cache_steps`` doesn't cover. The two
     settings are complementary; overlapping intervals just double-clear.
@@ -892,9 +892,7 @@ class GCCallback(TrainerCallback):
         self.next_gc_on_begin_step: int = -1
 
     def _gc(self):
-        gc.collect()
-        if torch.accelerator.is_available():
-            torch.accelerator.empty_cache()
+        clear_device_cache(garbage_collection=True)
 
     def on_train_begin(
         self,

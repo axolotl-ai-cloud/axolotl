@@ -18,6 +18,7 @@ from typing import Any, Dict
 
 import torch
 import transformers.modelcard
+from accelerate.utils.memory import clear_device_cache
 from datasets import Dataset
 from huggingface_hub.errors import OfflineModeIsEnabled
 from peft import PeftConfig, PeftModel
@@ -717,8 +718,7 @@ def train(
     execute_training(cfg, trainer, resume_from_checkpoint)
 
     # clear cache
-    if torch.accelerator.is_available():
-        torch.accelerator.empty_cache()
+    clear_device_cache()
 
     # Save the trained model and cleanup
     if cfg.checkpoint_mirror:

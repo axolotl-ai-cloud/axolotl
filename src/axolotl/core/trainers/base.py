@@ -18,6 +18,7 @@ import datasets
 import safetensors
 import torch
 from accelerate.state import AcceleratorState, PartialState
+from accelerate.utils.memory import clear_device_cache
 from datasets import Dataset
 from peft import PeftModel
 from torch.utils.data import (
@@ -1396,9 +1397,7 @@ class AxolotlTrainer(
                     engine.save_checkpoint = previous
 
         # Reclaim VRAM held by the FSDP full-state-dict gather.
-        gc.collect()
-        if torch.accelerator.is_available():
-            torch.accelerator.empty_cache()
+        clear_device_cache(garbage_collection=True)
 
         return result
 
