@@ -38,7 +38,7 @@ def _loader(base_model_path, **overrides):
     )
     loader = ModelLoader(cfg, tokenizer=None)
     loader.model = LlamaForCausalLM.from_pretrained(
-        str(base_model_path), dtype=torch.bfloat16
+        str(base_model_path), dtype=torch.bfloat16, use_kernels=False
     )
     return loader
 

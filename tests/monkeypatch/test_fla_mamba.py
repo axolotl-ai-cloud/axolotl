@@ -53,7 +53,9 @@ def test_fla_checkpoint_roundtrip(family, tied, tmp_path, monkeypatch):
     assert not any("fla_mixer" in key for key in model.state_dict())
     model.save_pretrained(tmp_path)
     config = load_model_config(DictDefault(base_model=str(tmp_path)))
-    restored = MambaModelLoader.from_pretrained(tmp_path, config=config)
+    restored = MambaModelLoader.from_pretrained(
+        tmp_path, config=config, use_kernels=False
+    )
     assert restored.config.mamba_backend == "fla"
     assert (restored.lm_head.weight is restored.backbone.embeddings.weight) is tied
     for name, value in model.state_dict().items():
@@ -689,7 +691,9 @@ def test_legacy_fla_mamba2_norm_survives_native_checkpoint_roundtrip(
     restored_config = load_model_config(DictDefault(base_model=str(tmp_path)))
     assert restored_config.architectures == ["Mamba2ForCausalLM"]
     assert restored_config.fla_mamba_legacy_norm
-    restored = MambaModelLoader.from_pretrained(tmp_path, config=restored_config)
+    restored = MambaModelLoader.from_pretrained(
+        tmp_path, config=restored_config, use_kernels=False
+    )
     torch.testing.assert_close(restored(input_ids=ids).logits, before)
 
 

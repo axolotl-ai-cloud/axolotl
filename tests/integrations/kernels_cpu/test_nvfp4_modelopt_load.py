@@ -162,7 +162,7 @@ def test_modelopt_nvfp4_scales_load_exactly(
     )
 
     model, info = BeamForCausalLM.from_pretrained(
-        path, dtype=torch.bfloat16, output_loading_info=True
+        path, dtype=torch.bfloat16, output_loading_info=True, use_kernels=False
     )
     assert not info["missing_keys"]
 

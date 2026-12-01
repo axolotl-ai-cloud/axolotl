@@ -109,7 +109,7 @@ class TestBailingHybridModeling:
         config.save_pretrained(tmp_path)
 
         reloaded = BailingMoeV3ForCausalLM.from_pretrained(
-            tmp_path, dtype=torch.float32
+            tmp_path, dtype=torch.float32, use_kernels=False
         )
 
         expected = model.state_dict()

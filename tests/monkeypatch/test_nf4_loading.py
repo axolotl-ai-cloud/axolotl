@@ -135,7 +135,9 @@ def test_transformers_load_and_peft(backend, tmp_path, monkeypatch):
     with monkeypatch.context() as scoped:
         scoped.setattr(loading, "ThreadPoolExecutor", reject_prefetch)
         with staged_nf4_loading(cfg, device="cpu"):
-            model = LlamaForCausalLM.from_pretrained(tmp_path, device_map={"": "cpu"})
+            model = LlamaForCausalLM.from_pretrained(
+                tmp_path, device_map={"": "cpu"}, use_kernels=False
+            )
     assert parametrize.is_parametrized(model.model.layers[0].self_attn.q_proj, "weight")
     assert not parametrize.is_parametrized(model.lm_head, "weight")
     model.requires_grad_(False)
@@ -158,7 +160,7 @@ def test_transformers_load_and_peft(backend, tmp_path, monkeypatch):
     )
 
     merged.save_pretrained(tmp_path / "merged")
-    reloaded = LlamaForCausalLM.from_pretrained(tmp_path / "merged")
+    reloaded = LlamaForCausalLM.from_pretrained(tmp_path / "merged", use_kernels=False)
     torch.testing.assert_close(
         reloaded(input_ids=tokens).logits, expected, atol=1e-5, rtol=1e-5
     )
@@ -829,7 +831,7 @@ def test_checkpoint_merge_matches_loaded_model(backend, dtype, tmp_path):
         nf4_skips=nf4_skip_modules("llama", quantization),
         nf4_dtype=dtype,
     )
-    actual = LlamaForCausalLM.from_pretrained(merged, dtype=dtype)
+    actual = LlamaForCausalLM.from_pretrained(merged, dtype=dtype, use_kernels=False)
     tokens = torch.arange(8).reshape(1, 8)
     torch.testing.assert_close(
         actual(input_ids=tokens).logits, model(input_ids=tokens).logits, rtol=0, atol=0
@@ -2445,7 +2447,9 @@ def test_staged_loading_does_not_reinitialize_quantized_weights(backend, tmp_pat
         return sum(drawn)
 
     baseline = measure(
-        lambda: LlamaForCausalLM.from_pretrained(checkpoint, dtype=torch.float32)
+        lambda: LlamaForCausalLM.from_pretrained(
+            checkpoint, dtype=torch.float32, use_kernels=False
+        )
     )
     staged = measure(
         lambda: load_nf4_model(
@@ -2568,7 +2572,7 @@ def test_staged_loading_adopts_prequantized_checkpoint(tmp_path, device):
     checkpoint = _save_prequantized_checkpoint(
         LlamaForCausalLM(config).to(torch.bfloat16), tmp_path / "base"
     )
-    model_config = type(config).from_pretrained(checkpoint)
+    model_config = type(config).from_pretrained(checkpoint, use_kernels=False)
     model = load_nf4_model(
         LlamaForCausalLM,
         model_config,
@@ -2681,7 +2685,7 @@ def test_staged_loading_rejects_dtype_that_reinterprets_packed_storage(tmp_path)
     checkpoint = _save_prequantized_checkpoint(
         LlamaForCausalLM(config).to(torch.bfloat16), tmp_path / "base"
     )
-    model_config = type(config).from_pretrained(checkpoint)
+    model_config = type(config).from_pretrained(checkpoint, use_kernels=False)
     with pytest.raises(ValueError, match="bnb_4bit_quant_storage"):
         load_nf4_model(
             LlamaForCausalLM,
@@ -2719,7 +2723,7 @@ def test_staged_loading_rejects_skipping_a_prequantized_module(tmp_path):
     checkpoint = _save_prequantized_checkpoint(
         LlamaForCausalLM(config).to(torch.bfloat16), tmp_path / "base"
     )
-    model_config = type(config).from_pretrained(checkpoint)
+    model_config = type(config).from_pretrained(checkpoint, use_kernels=False)
     quantization = dict(model_config.quantization_config)
     quantization["llm_int8_skip_modules"] = ["lm_head", "q_proj"]
     with pytest.raises(ValueError, match="q_proj"):

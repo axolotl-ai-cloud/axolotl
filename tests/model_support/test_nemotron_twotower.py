@@ -569,7 +569,11 @@ def test_loads_released_per_expert_checkpoint(tmp_path):
     assert config.model_type == "nemotron_h_twotower"
     assert config.mask_token_id == MASK
     loaded = _model_class().from_pretrained(
-        str(tmp_path), config=config, dtype=torch.float32, trust_remote_code=True
+        str(tmp_path),
+        config=config,
+        dtype=torch.float32,
+        trust_remote_code=True,
+        use_kernels=False,
     )
     assert isinstance(loaded, NemotronHTwoTowerForDiffusion)
     expected = source.state_dict()
