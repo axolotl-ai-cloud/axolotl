@@ -968,7 +968,7 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
 <section id="axolotl.integrations.expert_parallel.plugin" class="level1">
 <h1>integrations.expert_parallel.plugin</h1>
 <p><code>integrations.expert_parallel.plugin</code></p>
-<p>Expert-Parallel plugin for axolotl (DeepEP or torch all-to-all dispatch).</p>
+<p>Expert-Parallel plugin for axolotl (DeepEP, torch all-to-all or optmoe).</p>
 <section id="classes" class="level2">
 <h2 class="anchored" data-anchor-id="classes">Classes</h2>
 <table class="caption-top table">
@@ -1004,6 +1004,10 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
 <td>Pre-wrap each Experts module (or the expert-LoRA ParamWrapper enclosing it) with</td>
 </tr>
 <tr class="even">
+<td><a href="#axolotl.integrations.expert_parallel.plugin.ExpertParallelPlugin.get_distributed_env">get_distributed_env</a></td>
+<td><code>NCCL_MAX_CTAS</code> sized to the SMs <code>optmoe</code> leaves free, so FSDP collectives</td>
+</tr>
+<tr class="odd">
 <td><a href="#axolotl.integrations.expert_parallel.plugin.ExpertParallelPlugin.post_model_load">post_model_load</a></td>
 <td>Propagate DDP-ignored params to the outermost model wrapper.</td>
 </tr>
@@ -1024,12 +1028,21 @@ so experts become FSDPModules and the auto-wrap walker skips them.
 Inherits the outer wrap’s policy (mp, offload, reshard) so inner/outer
 collective dtypes line up; only <code>mesh</code> is overridden.</p>
 </section>
+<section id="axolotl.integrations.expert_parallel.plugin.ExpertParallelPlugin.get_distributed_env" class="level5">
+<h5 class="anchored" data-anchor-id="axolotl.integrations.expert_parallel.plugin.ExpertParallelPlugin.get_distributed_env">get_distributed_env</h5>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb3"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>integrations.expert_parallel.plugin.ExpertParallelPlugin.get_distributed_env(</span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>    cfg,</span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<p><code>NCCL_MAX_CTAS</code> sized to the SMs <code>optmoe</code> leaves free, so FSDP collectives
+cannot deadlock behind the persistent kernels. Pure: no CUDA or process group.
+Nothing is exported once the config alone rules the fused mode out.</p>
+</section>
 <section id="axolotl.integrations.expert_parallel.plugin.ExpertParallelPlugin.post_model_load" class="level5">
 <h5 class="anchored" data-anchor-id="axolotl.integrations.expert_parallel.plugin.ExpertParallelPlugin.post_model_load">post_model_load</h5>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb3"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>integrations.expert_parallel.plugin.ExpertParallelPlugin.post_model_load(</span>
-<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>    cfg,</span>
-<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>    model,</span>
-<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb4"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a>integrations.expert_parallel.plugin.ExpertParallelPlugin.post_model_load(</span>
+<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a>    cfg,</span>
+<span id="cb4-3"><a href="#cb4-3" aria-hidden="true" tabindex="-1"></a>    model,</span>
+<span id="cb4-4"><a href="#cb4-4" aria-hidden="true" tabindex="-1"></a>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>Propagate DDP-ignored params to the outermost model wrapper.</p>
 <p><code>post_model_build</code> set <code>_ddp_params_and_buffers_to_ignore</code> on the inner
 model. After PEFT wraps it (in <code>PeftModel</code>), DDP wraps <code>PeftModel</code>, but
@@ -1065,7 +1078,7 @@ DDP looks for the attribute on the top-level module — which is now
 </table>
 <section id="axolotl.integrations.expert_parallel.plugin.expert_fsdp_mesh" class="level3">
 <h3 class="anchored" data-anchor-id="axolotl.integrations.expert_parallel.plugin.expert_fsdp_mesh">expert_fsdp_mesh</h3>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb4"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a>integrations.expert_parallel.plugin.expert_fsdp_mesh(mesh)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb5"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a>integrations.expert_parallel.plugin.expert_fsdp_mesh(mesh)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>The mesh the routed experts FSDP-shard on under EP composition, or <code>None</code>.</p>
 <p>Every non-<code>ep</code> data axis (<code>dp_shard</code> and <code>cp</code>) is flattened into one shard
 dim: cp ranks hold different halves of the same sequences, so their expert grads must
@@ -1073,7 +1086,7 @@ be reduced exactly like dp_shard’s. <code>dp_replicate</code> stays a separate
 </section>
 <section id="axolotl.integrations.expert_parallel.plugin.expert_shard_axis" class="level3">
 <h3 class="anchored" data-anchor-id="axolotl.integrations.expert_parallel.plugin.expert_shard_axis">expert_shard_axis</h3>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb5"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a>integrations.expert_parallel.plugin.expert_shard_axis(mesh_dim_names)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb6"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a>integrations.expert_parallel.plugin.expert_shard_axis(mesh_dim_names)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>The non-<code>ep</code> mesh axis the routed experts FSDP-shard on under EP composition, or <code>None</code>.</p>
 <p>Prefers <code>dp_shard</code> (EP×dp_shard: experts shard on the data axis); falls back to <code>cp</code> (EP×cp,
 where the cp ranks of an ep-group hold the SAME experts since cp shards the sequence, not the
@@ -1083,7 +1096,7 @@ paths don’t pre-wrap the experts here.</p>
 </section>
 <section id="axolotl.integrations.expert_parallel.plugin.per_rank_expert_mesh" class="level3">
 <h3 class="anchored" data-anchor-id="axolotl.integrations.expert_parallel.plugin.per_rank_expert_mesh">per_rank_expert_mesh</h3>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb6"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a>integrations.expert_parallel.plugin.per_rank_expert_mesh(mesh, device_type)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb7"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a>integrations.expert_parallel.plugin.per_rank_expert_mesh(mesh, device_type)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>The mesh the routed experts FSDP-wrap on when EP has no shard axis (pure EP, or
 <code>dp_replicate x ep</code>): a fresh <code>(dp_replicate?, ep, dp_shard=1)</code> mesh whose size-1
 <code>dp_shard</code> dim keeps each rank’s expert slice whole (the all-gather is a no-op) while

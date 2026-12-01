@@ -999,11 +999,51 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
 <tbody>
 <tr class="odd">
 <td><a href="#axolotl.integrations.expert_parallel.args.ExpertParallelArgs.expert_parallel_backend">expert_parallel_backend</a></td>
-<td>Token dispatch backend. <code>deep_ep</code>: DeepEP fused kernels (NVLink/RDMA). <code>torch</code>: plain <code>all_to_all_single</code> over the EP process group (any NCCL/gloo setup). <code>auto</code>: <code>deep_ep</code> when importable, else <code>torch</code>.</td>
+<td>Token dispatch backend. <code>deep_ep</code>: DeepEP fused kernels (NVLink/RDMA). <code>torch</code>: plain <code>all_to_all_single</code> over the EP process group (any NCCL/gloo setup). <code>optmoe</code>: the optmoe package over NVLink symmetric memory on one node, in the mode <code>expert_parallel_optmoe_mode</code> picks (fused persistent kernels, or peer dispatch/combine around the configured local experts kernel). <code>auto</code>: <code>deep_ep</code> when importable, else <code>torch</code>; it never selects <code>optmoe</code>.</td>
 </tr>
 <tr class="even">
 <td><a href="#axolotl.integrations.expert_parallel.args.ExpertParallelArgs.expert_parallel_dispatch_chunks">expert_parallel_dispatch_chunks</a></td>
 <td><code>torch</code> backend only: split each MoE forward’s tokens into this many chunks and pipeline them, so chunk <code>i+1</code>’s dispatch all-to-all overlaps chunk <code>i</code>’s expert GEMMs. <code>1</code> keeps the unchunked path. Overlaps the forward only. Each chunk adds collective and launch overhead, so this can be slower than <code>1</code>; benchmark before raising it past <code>2</code>.</td>
+</tr>
+<tr class="odd">
+<td><a href="#axolotl.integrations.expert_parallel.args.ExpertParallelArgs.expert_parallel_optmoe_bounded">expert_parallel_optmoe_bounded</a></td>
+<td>With <code>expert_parallel_optmoe_compact</code>: receive into a bound from each layer’s high-water routed count (filled to SonicMoE’s own row bucket) and read the count only after the local kernel was issued, so the dispatch never stalls the stream on it. Outputs and gradients are bitwise those of the compact rows; a count above the bound re-runs that layer exactly.</td>
+</tr>
+<tr class="even">
+<td><a href="#axolotl.integrations.expert_parallel.args.ExpertParallelArgs.expert_parallel_optmoe_compact">expert_parallel_optmoe_compact</a></td>
+<td>Dispatch mode only: hand the local experts kernel just the routed receive rows instead of the fixed <code>ep_size * tokens_per_rank</code> layout. Costs one device-to-host count per MoE layer (<code>optmoe::peer_count_to_host</code>, saved under activation checkpointing like the torch backend’s split counts); smaller receive buffers and less row-count-sized work in the local kernel.</td>
+</tr>
+<tr class="odd">
+<td><a href="#axolotl.integrations.expert_parallel.args.ExpertParallelArgs.expert_parallel_optmoe_fused_lora">expert_parallel_optmoe_fused_lora</a></td>
+<td>Fused mode with a LoRA adapter on BF16 experts: train it on the fused kernels (<code>bf16_lora</code> / <code>mxfp8_lora</code> on SM100: the frozen base merged with the adapter once per optimizer step, adapter gradients from rank-r GEMMs on the backward’s pools). Needs <code>adapter: lora</code> on <code>experts.gate_up_proj</code> and <code>experts.down_proj</code> (<code>lora_target_parameters</code>), <code>use_sonicmoe: true</code>, <code>lora_dropout: 0</code> and no DoRA. <code>false</code> keeps today’s behavior: an adapter runs the dispatch mode with the local kernel.</td>
+</tr>
+<tr class="even">
+<td><a href="#axolotl.integrations.expert_parallel.args.ExpertParallelArgs.expert_parallel_optmoe_lora_merged_cache">expert_parallel_optmoe_lora_merged_cache</a></td>
+<td>Fused LoRA precisions (<code>bf16_lora</code>, <code>mxfp8_lora</code>): when the merged BF16 expert weights are built (exported as <code>OPTMOE_LORA_MERGED_CACHE</code>). <code>layer</code> merges one layer right before its forward and again before its backward when evicted, keeping the last two layers resident; <code>all</code> merges every layer once per optimizer step and holds the merges across the step (one BF16 copy of the routed experts more memory).</td>
+</tr>
+<tr class="odd">
+<td><a href="#axolotl.integrations.expert_parallel.args.ExpertParallelArgs.expert_parallel_optmoe_mode">expert_parallel_optmoe_mode</a></td>
+<td>How the <code>optmoe</code> backend runs. <code>fused</code>: one persistent kernel per direction fusing dispatch, SwiGLU experts and combine (Hopper/Blackwell, full fine-tuning of plain SwiGLU experts only; the local experts implementation is not used). <code>dispatch</code>: optmoe’s peer dispatch and combine feed whichever local experts kernel the config names (<code>use_sonicmoe</code>, <code>use_scattermoe</code>, <code>experts_implementation</code>), so LoRA, quantized experts, biases, other activations and clamped SwiGLU all work. <code>auto</code>: <code>fused</code> when the config and model support it, otherwise <code>dispatch</code>, otherwise <code>expert_parallel_fallback_on_unsupported</code>.</td>
+</tr>
+<tr class="even">
+<td><a href="#axolotl.integrations.expert_parallel.args.ExpertParallelArgs.expert_parallel_optmoe_nvfp4_headroom_log2">expert_parallel_optmoe_nvfp4_headroom_log2</a></td>
+<td><code>nvfp4_lora</code> precision: headroom of the merged NVFP4 weights over the base expert’s largest magnitude, as a power of two (exported as <code>OPTMOE_NVFP4_LORA_HEADROOM_LOG2</code>). <code>0</code> keeps the checkpoint’s per-tensor scale, so a merged weight clamps at the base’s largest magnitude; <code>k</code> raises that clamp <code>2**k</code> times at the cost of resolution for the smallest blocks.</td>
+</tr>
+<tr class="odd">
+<td><a href="#axolotl.integrations.expert_parallel.args.ExpertParallelArgs.expert_parallel_optmoe_nvfp4_merged_cache">expert_parallel_optmoe_nvfp4_merged_cache</a></td>
+<td><code>nvfp4_lora</code> precision: when the merged NVFP4 expert weights (frozen base plus the current adapter) are requantized (exported as <code>OPTMOE_NVFP4_MERGED_CACHE</code>). <code>layer</code> builds one layer’s forms right before its forward and again before its backward and keeps only the last two layers’ forms resident; <code>all</code> builds every layer’s forms once per optimizer step and holds them across the step (more memory, fewer requant launches).</td>
+</tr>
+<tr class="even">
+<td><a href="#axolotl.integrations.expert_parallel.args.ExpertParallelArgs.expert_parallel_optmoe_precision">expert_parallel_optmoe_precision</a></td>
+<td>Compute precision of the <code>optmoe</code> backend’s fused mode. <code>auto</code>: <code>bf16</code> on SM90, <code>mxfp8</code> on SM100, and <code>nvfp4_lora</code> on SM100 when the experts load as packed NVFP4 and a LoRA adapter targets them. <code>fp8</code> is blockwise E4M3 forward and backward (SM90); <code>fp8_bwd</code> is BF16 forward with blockwise FP8 backward. <code>nvfp4_lora</code> keeps the packed NVFP4 experts frozen and trains a PEFT <code>lora_target_parameters</code> adapter on them (SM100; <code>adapter: lora</code> with <code>use_sonicmoe: true</code>, <code>nvfp4_merge_aware: false</code> and <code>lora_dropout: 0</code>). With an expert LoRA adapter on a BF16 base, <code>auto</code>, <code>bf16</code> and <code>mxfp8</code> select <code>bf16_lora</code> / <code>mxfp8_lora</code> (see <code>expert_parallel_optmoe_fused_lora</code>); <code>fp8_lora</code> is not implemented yet. Master weights stay in their own dtype. The dispatch mode moves BF16 rows and leaves compute precision to the local kernel.</td>
+</tr>
+<tr class="odd">
+<td><a href="#axolotl.integrations.expert_parallel.args.ExpertParallelArgs.expert_parallel_optmoe_stored_context">expert_parallel_optmoe_stored_context</a></td>
+<td>Fused mode on SM100: let the activation-checkpoint recompute of a MoE layer store its gate/up pre-activations so that layer’s backward skips recomputing them (exported as <code>OPTMOE_STORED_CONTEXT</code>). <code>auto</code>: only where the backward is GEMM-bound (hidden x moe intermediate &gt;= 4096 x 1536) and the buffer (sized from the routed-row high-water mark, about 1-2 GB per rank) fits in free memory with headroom; one log line says which. <code>recompute</code> forces it, <code>always</code> stores in every forward, <code>off</code> never. It only acts when the fused op is recomputed, i.e.&nbsp;activation checkpointing without <code>selective</code> (which saves the fused op’s output instead).</td>
+</tr>
+<tr class="even">
+<td><a href="#axolotl.integrations.expert_parallel.args.ExpertParallelArgs.expert_parallel_optmoe_workspace_bound">expert_parallel_optmoe_workspace_bound</a></td>
+<td>Fused mode on SM100: size the backward’s per-rank row pools from the rows each layer’s forward actually routed to this rank (exported as <code>OPTMOE_WORKSPACE_BOUND</code>). <code>auto</code> starts at 1.25 x tokens x top-k and grows on demand, so no tuning is needed; <code>max</code> restores the worst-case sizing (every token of every rank routed here).</td>
 </tr>
 <tr class="odd">
 <td><a href="#axolotl.integrations.expert_parallel.args.ExpertParallelArgs.expert_parallel_save_dispatch">expert_parallel_save_dispatch</a></td>

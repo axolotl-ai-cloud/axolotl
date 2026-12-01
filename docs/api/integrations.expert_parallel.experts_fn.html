@@ -967,7 +967,10 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
 <p>Dispatches tokens to the ranks owning their experts (DeepEP or torch all-to-all), runs
 whichever experts implementation the user configured on the received rows, and combines
 the results back. Slots owned by another rank reach the local implementation as expert id
-<code>num_experts</code> with weight 0.</p>
+<code>num_experts</code> with weight 0. The <code>optmoe</code> backend has two modes: <code>fused</code> replaces
+all three stages with one persistent kernel per direction, so the local implementation
+does not apply; <code>dispatch</code> moves the rows over NVLink symmetric memory and runs the
+local implementation like the other backends.</p>
 <section id="functions" class="level2">
 <h2 class="anchored" data-anchor-id="functions">Functions</h2>
 <table class="caption-top table">

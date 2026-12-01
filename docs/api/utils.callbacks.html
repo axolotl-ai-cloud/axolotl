@@ -979,7 +979,7 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
 <tbody>
 <tr class="odd">
 <td><a href="#axolotl.utils.callbacks.GCCallback">GCCallback</a></td>
-<td>Runs <code>gc.collect()</code> + <code>torch.cuda.empty_cache()</code> on</td>
+<td>Runs <code>gc.collect()</code> + device cache release on</td>
 </tr>
 <tr class="even">
 <td><a href="#axolotl.utils.callbacks.LossWatchDogCallback">LossWatchDogCallback</a></td>
@@ -1002,7 +1002,7 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
 <section id="axolotl.utils.callbacks.GCCallback" class="level3">
 <h3 class="anchored" data-anchor-id="axolotl.utils.callbacks.GCCallback">GCCallback</h3>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb1"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a>utils.callbacks.GCCallback(gc_collect_steps<span class="op">=-</span><span class="dv">1</span>, gc_steps<span class="op">=</span><span class="va">None</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<p>Runs <code>gc.collect()</code> + <code>torch.cuda.empty_cache()</code> on
+<p>Runs <code>gc.collect()</code> + device cache release on
 <code>gc_collect_steps</code> intervals and on eval/save/epoch boundaries that
 the Trainer’s native <code>torch_empty_cache_steps</code> doesn’t cover. The two
 settings are complementary; overlapping intervals just double-clear.</p>
