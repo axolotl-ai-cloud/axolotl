@@ -814,9 +814,6 @@ class TestTiedEmbeddings:
 class TestQuantizedModels:
     """Test kernels with quantized base weights."""
 
-    @pytest.mark.skip_xpu(
-        reason="NF4 dequantize calls torch._C._cuda_getCurrentRawStream, which XPU builds lack"
-    )
     def test_nf4_qlora_forward_backward(self):
         """NF4 QLoRA with kernel patches."""
         from peft import PeftModelForCausalLM
