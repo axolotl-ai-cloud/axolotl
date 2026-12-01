@@ -6,7 +6,7 @@ This guide shows how to fine-tune it with Axolotl's speech-to-text (encoder-deco
 
 ## Getting Started
 
-1. Install Axolotl from main following the [installation guide](https://docs.axolotl.ai/docs/installation.html#sec-edge-build), including the `audio` extra (`librosa` and `soundfile`, required for audio decoding and feature extraction):
+1. Install Axolotl from main following the [installation guide](https://docs.axolotl.ai/docs/installation.html#sec-edge-build), including the `audio` extra (`soundfile` and `soxr`, required for audio decoding and resampling):
 
     ```bash
     # from a source checkout

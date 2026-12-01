@@ -6,7 +6,7 @@ import math
 import numpy as np
 import pytest
 
-pytest.importorskip("librosa")
+pytest.importorskip("soxr")
 soundfile = pytest.importorskip("soundfile")
 
 from datasets import Audio, Dataset  # noqa: E402
