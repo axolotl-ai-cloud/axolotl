@@ -14,6 +14,7 @@ import contextlib
 
 import torch
 import torch.nn as nn
+from accelerate.utils.memory import clear_device_cache
 from transformers import Trainer
 
 from axolotl.utils.logging import get_logger
@@ -113,7 +114,7 @@ class LayerOffloadManager:
         self._offload_all()
 
         # Release cached memory blocks back to the driver
-        torch.cuda.empty_cache()
+        clear_device_cache()
 
     def _offload_all(self):
         """Move all frozen params in all decoder layers to CPU."""

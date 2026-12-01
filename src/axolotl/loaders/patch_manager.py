@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 import addict
 import torch
+from accelerate.utils.memory import clear_device_cache
 from transformers import (
     PretrainedConfig,
     PreTrainedModel,
@@ -1113,24 +1114,19 @@ class PatchManager:
 
     def _finalize_moe_expert_quantization(self, model: PreTrainedModel):
         """Log quantization results and set model flag for downstream use."""
-        import torch
-
         model._moe_experts_quantized = False
         if self.cfg.quantize_moe_experts:
             from axolotl.monkeypatch.moe_quant import get_moe_quantized_count
 
             count = get_moe_quantized_count()
             if count > 0:
-                import gc
-
                 model._moe_experts_quantized = True
                 LOG.info(
                     "Quantized %d MoE expert parameter(s) to %s during model loading",
                     count,
                     "4-bit" if self.cfg.load_in_4bit else "8-bit",
                 )
-                gc.collect()
-                torch.cuda.empty_cache()
+                clear_device_cache(garbage_collection=True)
 
     def _apply_tiled_mlp(self, model_type: str):
         if self.cfg.tiled_mlp:

@@ -23,7 +23,7 @@ def _relu2_backward(grad, x, out, count, BLOCK: tl.constexpr):
 
 
 def relu2_forward(x: torch.Tensor) -> torch.Tensor:
-    if not x.is_cuda:
+    if not (x.is_cuda or x.is_xpu):
         return x.clamp_min(0).square()
     x = x.contiguous()
     result = torch.empty_like(x)
@@ -32,7 +32,7 @@ def relu2_forward(x: torch.Tensor) -> torch.Tensor:
 
 
 def relu2_backward(grad: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-    if not x.is_cuda:
+    if not (x.is_cuda or x.is_xpu):
         return grad * (2 * x.clamp_min(0))
     result = torch.empty_like(x)
     _relu2_backward[(triton.cdiv(x.numel(), 1024),)](

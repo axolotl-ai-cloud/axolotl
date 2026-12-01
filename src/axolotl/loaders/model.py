@@ -4,7 +4,6 @@ Model loader class implementation for loading, configuring, and patching various
 
 from __future__ import annotations
 
-import gc
 import math
 import os
 from collections.abc import Iterator
@@ -20,6 +19,7 @@ import transformers
 import transformers.modeling_utils
 from accelerate import init_empty_weights
 from accelerate.parallelism_config import ParallelismConfig
+from accelerate.utils.memory import clear_device_cache
 from peft import (
     PeftConfig,
     PeftMixedModel,
@@ -956,8 +956,7 @@ class ModelLoader:
             log_gpu_memory_usage(LOG, "after adapters", self.model.device)
 
         for _ in range(3):
-            gc.collect()
-            torch.cuda.empty_cache()
+            clear_device_cache(garbage_collection=True)
 
     def _set_parallel_config(self):
         """Set parallelism configuration (DP, FSDP, TP, CP) in PartialState/Accelerator"""
