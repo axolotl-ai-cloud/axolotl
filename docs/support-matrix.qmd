@@ -127,7 +127,7 @@ Only **one** cross-entropy optimization may be enabled at a time (CCE / Liger CE
 |---|---|---|---|
 | ScatterMoE | `use_kernels: true` + `use_scattermoe: true` | any CUDA (Triton) | LoRA on experts (fused into grouped GEMM); **composes with EP** |
 | SonicMoE | `use_kernels: true` + `use_sonicmoe: true` | Hopper/Blackwell, CUDA 12.9+ | LoRA; NVFP4 W4A4 incl. lossless merge via [`nvfp4_merge_aware`](nvfp4_lora.qmd). Local EP routing handles received NVFP4 experts; end-to-end DeepEP + FSDP2 remains unqualified. |
-| OPTMoE fused EP kernels 🟡 | `expert_parallel_backend: optmoe` | EP group on one NVLink node; fused mode on Hopper/Blackwell (H100, H200, B200), dispatch mode on SM80+; `pip install axolotl[optmoe]` then `python -m optmoe.install_kernels` | With Expert Parallel only. Fused dispatch + expert GEMMs + combine for plain SwiGLU experts: full fine-tune, expert LoRA (`bf16_lora` / `fp8_lora` on Hopper, `mxfp8_lora` on Blackwell) and LoRA on packed NVFP4 experts (`nvfp4_lora`, Blackwell). `expert_parallel_optmoe_mode: dispatch` covers everything else around the local kernel. See the [expert parallel README](https://github.com/axolotl-ai-cloud/axolotl/blob/main/src/axolotl/integrations/expert_parallel/README.md#optmoe-backend). |
+| OPTMoE fused EP kernels 🟡 | `expert_parallel_backend: optmoe` | EP group on one NVLink node; fused mode on Hopper/Blackwell (H100, H200, B200), dispatch mode on SM80+; `pip install 'axolotl[optmoe]'`, plus `python -m optmoe.install_kernels` for the fused mode | With Expert Parallel only. Fused dispatch + expert GEMMs + combine for plain SwiGLU experts: full fine-tune, expert LoRA (`bf16_lora` / `fp8_lora` on Hopper, `mxfp8_lora` on Blackwell) and LoRA on packed NVFP4 experts (`nvfp4_lora`, Blackwell). `expert_parallel_optmoe_mode: dispatch` covers everything else around the local kernel. See the [expert parallel README](https://github.com/axolotl-ai-cloud/axolotl/blob/main/src/axolotl/integrations/expert_parallel/README.md#optmoe-backend). |
 | DSv4 fused kernels | `use_dsv4_kernels: true` | SM90+ | DeepSeek-V4 attention/RoPE/MLP |
 | GLM-DSA kernels | `use_glm_dsa_kernels: true` | SM90+ | GLM-4.7/5.2 sparse-MLA (DSA) attention |
 | Grouped-GEMM backend | `moe_grouped_backend: auto\|marlin\|cutlass\|deepgemm` | capability-selected | fp4 grouped experts |
@@ -254,7 +254,7 @@ The dense corner. This is why, for example, DeepSeek-V4 (which ships in NVFP4) c
 | Feature | Requires |
 |---|---|
 | QLoRA | `load_in_4bit: true` |
-| Expert Parallel | FSDP2 (`fsdp_version: 2` + `fsdp_config`, not DDP/DeepSpeed) with `fsdp_config.state_dict_type: FULL_STATE_DICT`; `deep_ep` backend (Ampere/Hopper/Blackwell, NVLink), `torch` backend (any NCCL/gloo fabric) or `optmoe` backend (Hopper/Blackwell, one NVLink node per EP group, the `optmoe` extra and its kernel extension) |
+| Expert Parallel | FSDP2 (`fsdp_version: 2` + `fsdp_config`, not DDP/DeepSpeed) with `fsdp_config.state_dict_type: FULL_STATE_DICT`; `deep_ep` backend (Ampere/Hopper/Blackwell, NVLink), `torch` backend (any NCCL/gloo fabric) or `optmoe` backend (one NVLink node per EP group and the `optmoe` extra; fused mode needs Hopper/Blackwell and the kernel extension, dispatch mode runs on SM80+ without it) |
 | Context parallel | Ulysses: SDPA or Flash Attention; Ring/USP training: Flash Attention |
 | SonicMoE | Hopper/Blackwell + CUDA 12.9 (else auto-falls back to ScatterMoE) |
 | FP8 attention | SM90+ and PyTorch >= 2.11 |
