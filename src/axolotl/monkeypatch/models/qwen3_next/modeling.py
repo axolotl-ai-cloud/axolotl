@@ -10,6 +10,7 @@ from axolotl.monkeypatch.models.gated_delta_net_ops import (
     init_fla_compiled_ops as _init_fla_compiled_ops,
 )
 from axolotl.monkeypatch.models.mamba_utils import kernelized_copy
+from axolotl.monkeypatch.models.recurrent_support import reject_past_recording
 from axolotl.monkeypatch.utils import set_layer_forward
 from axolotl.utils.logging import get_logger
 
@@ -158,6 +159,7 @@ def patch_qwen3_next_gateddelta_layer():
         position_ids: Optional[torch.LongTensor] = None,
         **kwargs,
     ):
+        reject_past_recording(cache, self.layer_idx, type(self).__name__)
         hidden_states = modeling.apply_mask_to_padding_states(
             hidden_states, attention_mask
         )

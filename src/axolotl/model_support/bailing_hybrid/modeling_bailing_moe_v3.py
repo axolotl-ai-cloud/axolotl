@@ -50,6 +50,7 @@ from tree_recurrence.components.kda import kda_scan, short_convolution
 from axolotl.model_support.bailing_hybrid.configuration_bailing_moe_v3 import (
     BailingMoeV3Config,
 )
+from axolotl.monkeypatch.models.recurrent_support import reject_past_recording
 from axolotl.monkeypatch.utils import cu_seqlens_from_position_ids, get_unpad_data
 from axolotl.utils.logging import get_logger
 
@@ -305,6 +306,7 @@ class BailingMoeV3KimiDeltaAttention(nn.Module):
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         batch_size, q_len, _ = hidden_states.shape
+        reject_past_recording(past_key_values, self.layer_idx, type(self).__name__)
         cache_layer = (
             None if past_key_values is None else past_key_values.layers[self.layer_idx]
         )

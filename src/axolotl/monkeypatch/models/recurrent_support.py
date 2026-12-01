@@ -108,3 +108,16 @@ def validate_recurrent_model_config(cfg, model_config=None) -> None:
             "would leak across packed samples. Train it with synchronous GRPO "
             "(without `trl.async_prefetch`)."
         )
+
+
+def reject_past_recording(cache, layer_idx: int, owner: str) -> None:
+    """Refuse a cache that records past states for a later ``crop`` (assisted,
+    prompt-lookup and MTP decoding): ``owner``'s forward keeps only the final
+    recurrent state, so a rollback would restore the wrong one."""
+    is_recording_past = getattr(cache, "is_recording_past", None)
+    if is_recording_past is not None and is_recording_past(layer_idx):
+        raise ValueError(
+            f"{owner} under Axolotl does not support assisted, prompt-lookup or MTP "
+            "decoding: its recurrent layers cannot roll their state back. Generate "
+            "without an assistant model or prompt lookup."
+        )

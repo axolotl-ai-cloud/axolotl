@@ -24,6 +24,7 @@ import torch.nn.functional as F
 from transformers.integrations.accelerate import force_accelerate_hooks
 
 from axolotl.monkeypatch.models.mamba_utils import kernelized_copy
+from axolotl.monkeypatch.models.recurrent_support import reject_past_recording
 from axolotl.monkeypatch.utils import set_layer_forward
 from axolotl.utils.logging import get_logger
 
@@ -185,6 +186,7 @@ def _make_gated_delta_forward(module, fla_causal_conv1d, fla_chunk_gated_delta_r
         cu_seqlens: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        reject_past_recording(cache, self.layer_idx, type(self).__name__)
         hidden_states = module.apply_mask_to_padding_states(
             hidden_states, attention_mask
         )
