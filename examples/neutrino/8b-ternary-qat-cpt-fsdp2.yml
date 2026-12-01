@@ -56,7 +56,7 @@ adam_beta2: 0.95
 max_grad_norm: 1.0
 
 bf16: true
-tf32: true
+tf32: auto
 
 logging_steps: 1
 save_steps: 10

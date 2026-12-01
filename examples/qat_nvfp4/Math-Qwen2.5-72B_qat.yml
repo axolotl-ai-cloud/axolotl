@@ -47,7 +47,7 @@ learning_rate: 5e-6
 eta_min: 7e-7
 
 bf16: true
-tf32: true
+tf32: auto
 
 resume_from_checkpoint:
 logging_steps: 1
