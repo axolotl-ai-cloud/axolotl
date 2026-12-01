@@ -19,8 +19,7 @@ uv pip install 'axolotl>=0.16.1'
 
 ```bash
 # audio
-uv pip install librosa==0.11.0
-uv pip install 'mistral_common[audio]==1.8.3'
+uv pip install 'axolotl[audio]'
 
 # Install CCE https://docs.axolotl.ai/docs/custom_integrations.html#cut-cross-entropy
 python scripts/cutcrossentropy_install.py | sh

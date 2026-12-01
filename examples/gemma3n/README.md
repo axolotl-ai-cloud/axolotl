@@ -19,7 +19,7 @@ uv pip install 'axolotl>=0.16.1'
 uv pip install timm==1.0.17
 
 # for loading audio data
-uv pip install librosa==0.11.0
+uv pip install 'axolotl[audio]'
 ```
 
 3. Download sample dataset files
