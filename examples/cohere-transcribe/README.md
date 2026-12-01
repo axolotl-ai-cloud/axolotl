@@ -6,19 +6,13 @@ This guide shows how to fine-tune it with Axolotl's speech-to-text (encoder-deco
 
 ## Getting Started
 
-1. Install Axolotl from main following the [installation guide](https://docs.axolotl.ai/docs/installation.html#sec-edge-build), including the `audio` extra (`soundfile` and `soxr`, required for audio decoding and resampling):
+1. Install Axolotl with the `audio` extra (`soundfile` and `soxr`, required for audio decoding and resampling):
 
     ```bash
-    # from a source checkout
-    uv pip install -e '.[audio]'
-
-    # or, from the next release onward
     uv pip install 'axolotl[audio]'
     ```
 
-2. Request access to the [model repo](https://huggingface.co/CohereLabs/cohere-transcribe-03-2026) and log in with `hf auth login`.
-
-3. Run the fine-tuning example:
+2. Run the fine-tuning example:
 
     ```bash
     axolotl train examples/cohere-transcribe/cohere-transcribe-03-2026-lora.yaml
