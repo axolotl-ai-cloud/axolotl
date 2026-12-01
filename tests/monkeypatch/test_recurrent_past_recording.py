@@ -34,10 +34,14 @@ def _tiny_qwen3_next():
 
 
 @pytest.fixture(name="patched_gdn")
-def fixture_patched_gdn():
+def fixture_patched_gdn(monkeypatch):
+    from axolotl.monkeypatch.models.qwen3_next import modeling
     from axolotl.monkeypatch.models.qwen3_next.modeling import (
         patch_qwen3_next_gateddelta_layer,
     )
+
+    # rows are unpacked; with position_ids routed in, FLA's Triton conv would run on CPU
+    monkeypatch.setattr(modeling, "get_cu_seqlens", lambda position_ids: None)
 
     unpatch = patch_qwen3_next_gateddelta_layer()
     yield
