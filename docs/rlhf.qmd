@@ -361,6 +361,10 @@ ORPO supports the following types with the following dataset format:
 }
 ```
 
+#### chat_template.default and chat_template.argilla_chat
+
+Same dataset formats and options as the DPO `chat_template.default` and `chat_template.argilla_chat` types above, except that the chosen/rejected columns must be named `chosen` and `rejected`.
+
 ### KTO
 
 ```yaml
@@ -484,6 +488,41 @@ KTO supports the following types with the following dataset format:
     "system": "...", // optional
     "prompt": "...",
     "completion": "..."
+}
+```
+
+#### chat_template.default
+
+```yaml
+rl: kto
+datasets:
+  - path: ...
+    split: train
+    type: chat_template.default
+    field_messages: "messages"  # field_tools, message_property_mappings and roles work as for DPO
+```
+
+```json
+{
+    "messages": [
+        {"role": "user", "content": "..."}
+    ],
+    "completion": {"role": "assistant", "content": "..."},
+    "label": true
+}
+```
+
+#### chat_template.argilla_chat
+
+The last message of `completion` is the labeled response; the earlier ones are the prompt.
+
+```json
+{
+    "completion": [
+        {"role": "user", "content": "..."},
+        {"role": "assistant", "content": "..."}
+    ],
+    "label": true
 }
 ```
 
