@@ -10,6 +10,7 @@ from datasets import Dataset
 from transformers import AutoTokenizer
 
 from axolotl.prompt_strategies.dpo.chat_template import argilla_chat, default
+from axolotl.utils.chat_templates import get_chat_template
 from axolotl.utils.dict import DictDefault
 from axolotl.utils.schemas.datasets import DPODataset
 
@@ -500,6 +501,35 @@ class TestDPOChatTemplateToolCalling:
             in (result["prompt"])
         )
         assert RENDERED_WEATHER_CALL in result["prompt"]
+
+
+class TestDPOChatTemplateReasoning:
+    """prompt + chosen reproduces the template's render when its generation prompt opens a think block."""
+
+    def test_default_keeps_chosen_reasoning(self, qwen3_tokenizer):
+        sample = {
+            "messages": [{"role": "user", "content": "2+2?"}],
+            "chosen": {
+                "role": "assistant",
+                "content": "4",
+                "reasoning_content": "Add them.",
+            },
+            "rejected": {"role": "assistant", "content": "5"},
+        }
+        transform_fn, _ = default(
+            DictDefault(
+                {"chat_template": "qwen3", "datasets": [{"type": "chat_template"}]}
+            )
+        )
+        result = transform_fn(sample, tokenizer=qwen3_tokenizer)
+
+        rendered = qwen3_tokenizer.apply_chat_template(
+            sample["messages"] + [sample["chosen"]],
+            chat_template=get_chat_template("qwen3"),
+            tokenize=False,
+        )
+        assert result["prompt"] + result["chosen"] == rendered.rstrip()
+        assert "Add them." in result["chosen"]
 
 
 class TestDPODatasetSchema:

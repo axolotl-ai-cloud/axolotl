@@ -2,6 +2,7 @@
 DPO prompt strategies for using tokenizer chat templates.
 """
 
+import os
 from functools import lru_cache, partial
 from typing import Any, Callable
 
@@ -91,17 +92,16 @@ def chat_template_setup(cfg, ds_cfg) -> Callable:
     return setup
 
 
-def _completion_after_prompt(render, dummy_user_message, rendered, content):
-    """The assistant completion inside a rendering of ``[dummy_user, assistant]``.
+def split_completions(render, history, responses) -> tuple[str, list[str]]:
+    """Render ``history`` with each response and cut all at their common prefix.
 
-    Strip the rendered dummy turn plus generation prompt, so a template with a thinking
-    channel keeps the reasoning that precedes the content; fall back to the first
-    occurrence of the content when the template does not render that prefix verbatim.
+    Like TRL's ``apply_chat_template``, so ``prompt + completion`` is the template's own
+    render even when the generation prompt differs from a rendered turn (thinking tags).
     """
-    prefix = render([dummy_user_message], add_generation_prompt=True)
-    if prefix and rendered.startswith(prefix):
-        return rendered[len(prefix) :].rstrip()
-    return rendered[rendered.find(content) :].rstrip()
+    prompt = render(history, add_generation_prompt=True)
+    rendered = [render(history + [r], add_generation_prompt=False) for r in responses]
+    split = len(os.path.commonprefix([prompt, *rendered]))
+    return prompt[:split], [r[split:].rstrip() for r in rendered]
 
 
 def _last_message(raw):
@@ -131,18 +131,10 @@ def default(cfg, dataset_idx=0, **kwargs):
             # TRL renders vision samples with the processor at collate time.
             return {"prompt": messages, "chosen": [chosen], "rejected": [rejected]}
 
-        dummy_user_message = {"role": "user", "content": "[[dummy_message]]"}
-
-        result = {}
-        result["prompt"] = render(messages, add_generation_prompt=True)
-        for key, response in (("chosen", chosen), ("rejected", rejected)):
-            result[key] = _completion_after_prompt(
-                render,
-                dummy_user_message,
-                render([dummy_user_message, response], add_generation_prompt=False),
-                response.get("content", ""),
-            )
-        return result
+        prompt, (chosen_text, rejected_text) = split_completions(
+            render, messages, [chosen, rejected]
+        )
+        return {"prompt": prompt, "chosen": chosen_text, "rejected": rejected_text}
 
     return transform_fn, {"remove_columns": [field_messages]}
 
@@ -204,20 +196,9 @@ def argilla_chat(
                 "rejected": [rejected_response],
             }
 
-        dummy_user_message = {"role": "user", "content": "[[dummy_message]]"}
-
-        result = {}
-        result["prompt"] = render(chosen_messages, add_generation_prompt=True)
-        for key, response in (
-            ("chosen", chosen_response),
-            ("rejected", rejected_response),
-        ):
-            result[key] = _completion_after_prompt(
-                render,
-                dummy_user_message,
-                render([dummy_user_message, response], add_generation_prompt=False),
-                response.get("content", ""),
-            )
-        return result
+        prompt, (chosen_text, rejected_text) = split_completions(
+            render, chosen_messages, [chosen_response, rejected_response]
+        )
+        return {"prompt": prompt, "chosen": chosen_text, "rejected": rejected_text}
 
     return transform_fn, {"remove_columns": [field_chosen, field_rejected]}
