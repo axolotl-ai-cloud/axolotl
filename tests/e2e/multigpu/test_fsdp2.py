@@ -952,3 +952,67 @@ class TestFSDP2:
         )
 
         verify_training_success(temp_dir)
+
+    @pytest.mark.parametrize(
+        "extra_cfg",
+        [
+            {},
+            {"activation_checkpointing": {"enabled": True, "implementation": "fsdp"}},
+            {"torch_compile": True},
+        ],
+        ids=["no_ac", "fsdp_ac", "torch_compile"],
+    )
+    def test_evaluate_without_training(self, temp_dir, extra_cfg):
+        """A standalone eval runs on a sharded FSDP2 model, also when transformers would
+        only prepare it in evaluation mode (torch_compile)."""
+        cfg = fsdp2_training_config(
+            {
+                "base_model": "axolotl-ai-co/tiny-qwen2-129m",
+                "sequence_len": 1024,
+                "val_set_size": 0.05,
+                "datasets": [
+                    {
+                        "path": "tatsu-lab/alpaca",
+                        "type": "alpaca",
+                        "split": "train[:1%]",
+                    },
+                ],
+                "micro_batch_size": 2,
+                "learning_rate": 2e-4,
+                "output_dir": temp_dir,
+                "flash_attention": True,
+                "fsdp_version": 2,
+                "fsdp_config": {
+                    "cpu_ram_efficient_loading": True,
+                    "transformer_layer_cls_to_wrap": "Qwen2DecoderLayer",
+                    "state_dict_type": "FULL_STATE_DICT",
+                    "auto_wrap_policy": "TRANSFORMER_BASED_WRAP",
+                    "reshard_after_forward": True,
+                },
+                "bf16": True,
+                **extra_cfg,
+            }
+        )
+
+        Path(temp_dir).mkdir(parents=True, exist_ok=True)
+        with open(Path(temp_dir) / "config.yaml", "w", encoding="utf-8") as fout:
+            fout.write(yaml.dump(cfg.to_dict(), Dumper=yaml.Dumper))
+
+        execute_subprocess_async(
+            [
+                "axolotl",
+                "evaluate",
+                str(Path(temp_dir) / "config.yaml"),
+                "--",
+                "--num-processes",
+                "2",
+                "--main_process_port",
+                f"{get_torch_dist_unique_port()}",
+            ]
+        )
+
+        summary = (Path(temp_dir) / "eval_summary.csv").read_text(encoding="utf-8")
+        loss = next(row for row in summary.splitlines() if row.startswith("loss,"))
+        train_loss, eval_loss = (float(value) for value in loss.split(",")[1:3])
+        assert 0 < train_loss < 5.0
+        assert 0 < eval_loss < 5.0

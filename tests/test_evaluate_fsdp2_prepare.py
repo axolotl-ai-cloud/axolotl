@@ -1,7 +1,9 @@
-"""Tests for preparing the model and optimizer together under FSDP2 before evaluation."""
+"""Tests for sharding the model under FSDP2 before a standalone evaluation."""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+
+import pytest
 
 from axolotl.evaluate import prepare_fsdp2_model_for_eval
 
@@ -11,96 +13,70 @@ def _make_trainer(is_fsdp_enabled=True, fsdp_version=2, prepared_models=()):
     trainer.is_fsdp_enabled = is_fsdp_enabled
     trainer.model = object()
     trainer.model_wrapped = trainer.model
-    trainer.optimizer = None
-
-    optimizer = object()
-
-    def create_optimizer():
-        trainer.optimizer = optimizer
-
-    trainer.create_optimizer.side_effect = create_optimizer
 
     accelerator = trainer.accelerator
     accelerator._models = list(prepared_models)
     plugin = SimpleNamespace(fsdp_version=fsdp_version) if fsdp_version else None
     accelerator.state = SimpleNamespace(fsdp_plugin=plugin)
-
-    sharded_model = object()
-    prepared_optimizer = object()
-    accelerator.prepare.return_value = (sharded_model, prepared_optimizer)
-
-    return trainer, optimizer, sharded_model, prepared_optimizer
+    accelerator.prepare.return_value = object()
+    return trainer
 
 
-def test_fsdp2_prepares_model_with_optimizer():
-    trainer, optimizer, sharded_model, prepared_optimizer = _make_trainer()
+def test_fsdp2_prepares_the_model_alone():
+    trainer = _make_trainer()
     original_model = trainer.model
 
     prepare_fsdp2_model_for_eval(trainer)
 
-    trainer.create_optimizer.assert_called_once_with()
-    trainer.accelerator.prepare.assert_called_once_with(original_model, optimizer)
-    assert trainer.model is sharded_model
-    assert trainer.model_wrapped is sharded_model
-    assert trainer.optimizer is prepared_optimizer
-
-
-def test_fsdp2_skips_when_model_already_prepared():
-    trainer, *_ = _make_trainer(prepared_models=(object(),))
-
-    prepare_fsdp2_model_for_eval(trainer)
-
+    trainer.accelerator.prepare.assert_called_once_with(original_model)
     trainer.create_optimizer.assert_not_called()
-    trainer.accelerator.prepare.assert_not_called()
+    trainer._set_signature_columns_if_needed.assert_called_once_with()
+    assert trainer.model is trainer.accelerator.prepare.return_value
+    assert trainer.model_wrapped is trainer.model
 
 
-def test_fsdp1_leaves_eval_loop_to_prepare_model():
-    trainer, *_ = _make_trainer(fsdp_version=1)
-
-    prepare_fsdp2_model_for_eval(trainer)
-
-    trainer.create_optimizer.assert_not_called()
-    trainer.accelerator.prepare.assert_not_called()
-
-
-def test_no_fsdp_is_untouched():
-    trainer, *_ = _make_trainer(is_fsdp_enabled=False, fsdp_version=None)
+@pytest.mark.parametrize(
+    "trainer_kwargs",
+    [
+        {"prepared_models": (object(),)},
+        {"fsdp_version": 1},
+        {"is_fsdp_enabled": False, "fsdp_version": None},
+    ],
+    ids=["already_prepared", "fsdp1", "no_fsdp"],
+)
+def test_leaves_the_model_to_the_eval_loop(trainer_kwargs):
+    trainer = _make_trainer(**trainer_kwargs)
     original_model = trainer.model
 
     prepare_fsdp2_model_for_eval(trainer)
 
-    trainer.create_optimizer.assert_not_called()
     trainer.accelerator.prepare.assert_not_called()
+    trainer._set_signature_columns_if_needed.assert_not_called()
     assert trainer.model is original_model
 
 
-def test_callbacks_can_switch_on_their_forward_for_evaluation():
-    from types import SimpleNamespace
+def test_signature_columns_come_from_the_unprepared_model():
+    """accelerate returns a compiled module under torch_compile; its forward(*args,
+    **kwargs) would make the dataloaders drop input_ids."""
+    from transformers import Trainer
 
-    from axolotl.evaluate import enable_callbacks_for_evaluation
+    class Model:
+        def forward(self, input_ids=None, attention_mask=None, labels=None):
+            pass
 
-    class Gated:
-        enabled = False
+    class Compiled:
+        def forward(self, *args, **kwargs):
+            pass
 
-        def enable_for_evaluation(self):
-            self.enabled = True
-
-    gated = Gated()
-    trainer = SimpleNamespace(
-        callback_handler=SimpleNamespace(callbacks=[object(), gated])
+    trainer = _make_trainer()
+    trainer.model = Model()
+    trainer._signature_columns = None
+    trainer.label_names = []
+    trainer._set_signature_columns_if_needed = lambda: (
+        Trainer._set_signature_columns_if_needed(trainer)
     )
-    assert enable_callbacks_for_evaluation(trainer) == ["Gated"]
-    assert gated.enabled
-    assert enable_callbacks_for_evaluation(SimpleNamespace()) == []
+    trainer.accelerator.prepare.return_value = Compiled()
 
+    prepare_fsdp2_model_for_eval(trainer)
 
-def test_merge_aware_schedule_enables_for_evaluation(monkeypatch):
-    from axolotl.integrations.kernels import merge_aware_callback as mac
-    from axolotl.integrations.kernels.libs import sonicmoe
-
-    calls = []
-    monkeypatch.setattr(sonicmoe, "set_merge_aware_enabled", calls.append)
-    callback = mac.MergeAwareScheduleCallback(start_step=0.5)
-    callback.enable_for_evaluation()
-    callback.enable_for_evaluation()
-    assert calls == [True]
+    assert {"input_ids", "attention_mask", "labels"} <= set(trainer._signature_columns)
