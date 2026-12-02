@@ -798,6 +798,7 @@ class TestCheckpointingDefault:
     ):
         from torch.utils.checkpoint import CheckpointPolicy
 
+        import axolotl.monkeypatch.selective_checkpointing as sac
         from axolotl.monkeypatch.selective_checkpointing import (
             has_registered_saves,
             registered_save_policy,
@@ -810,8 +811,16 @@ class TestCheckpointingDefault:
         assert not _sac_installed(model)
         # FSDP2's checkpoint wrapper installs a policy exactly when saves are registered
         assert has_registered_saves() is saves
+        # the saves are confined to the MoE block, so a policy can skip the rest
+        assert sac._confined_scope() == ([model.mlp] if saves else [])
         expected = CheckpointPolicy.MUST_SAVE if saves else None
-        for name in ("optmoe::persistent_forward", "optmoe::lora_forward"):
+        for scope in sac._MANDATORY_SAVES.scoped:
+            scope.depth += 1
+        for name in (
+            "optmoe::persistent_forward",
+            "optmoe::lora_forward",
+            "aten::topk",
+        ):
             op = SimpleNamespace(name=lambda name=name: name)
             assert registered_save_policy(op, {}) == expected
         assert ExpertParallelPlugin._optmoe_fused_plain_checkpointing(cfg) is not saves

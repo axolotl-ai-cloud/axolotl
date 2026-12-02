@@ -197,8 +197,9 @@ class _ModuleScope:
     def __init__(self, saves: _SaveRegistry, modules: Iterable[torch.nn.Module]):
         self.saves = saves
         self.depth = 0
+        self.modules = list(modules)
         self.handles: list[Any] = []
-        for module in modules:
+        for module in self.modules:
             self.handles.append(module.register_forward_pre_hook(self._enter))
             self.handles.append(
                 module.register_forward_hook(self._exit, always_call=True)
@@ -236,6 +237,14 @@ _PREFERRED_SAVES = _SaveRegistry()
 # the call (CPU-copy kwargs, module scopes). Cleared whenever a registry changes.
 _PER_CALL = object()
 _registered_decisions: dict[Any, Any] = {}
+# the modules every registered save is confined to (see _confined_scope), cached the same way
+_UNSET = object()
+_confined: list[Any] = [_UNSET]
+
+
+def _registries_changed() -> None:
+    _registered_decisions.clear()
+    _confined[0] = _UNSET
 
 
 def register_mandatory_save(
@@ -258,7 +267,7 @@ def register_mandatory_save(
     modules must run inside the checkpointed regions (a module enclosing them is in
     scope for the forward but never for the recompute).
     """
-    _registered_decisions.clear()
+    _registries_changed()
     if within is not None:
         saves = _SaveRegistry(set(ops), set(namespaces), cpu_copies)
         _MANDATORY_SAVES.scoped.append(_ModuleScope(saves, within))
@@ -273,13 +282,13 @@ def register_preferred_save(
 ) -> None:
     """Save ops in every SAC policy to skip their recompute (a memory/speed trade,
     not a correctness requirement). Consulted after the mandatory saves."""
-    _registered_decisions.clear()
+    _registries_changed()
     _PREFERRED_SAVES.ops.update(ops)
     _PREFERRED_SAVES.namespaces.update(namespaces)
 
 
 def clear_registered_saves() -> None:
-    _registered_decisions.clear()
+    _registries_changed()
     for registry in (_MANDATORY_SAVES, _PREFERRED_SAVES):
         registry.clear()
 
@@ -1017,6 +1026,109 @@ def run_rule_diagnostics(state: SacPolicyState) -> None:
         _warn_dead_rule_saves(state)
 
 
+def _confined_scope() -> list[torch.nn.Module] | None:
+    """The modules every registered save is confined to (``within=``), or None when a
+    registered save can match anywhere in a region."""
+    if _confined[0] is _UNSET:
+        if (
+            _MANDATORY_SAVES.ops
+            or _MANDATORY_SAVES.namespaces
+            or _MANDATORY_SAVES.cpu_copies
+            or _PREFERRED_SAVES
+        ):
+            _confined[0] = None
+        else:
+            modules: dict[int, torch.nn.Module] = {}
+            for scope in _MANDATORY_SAVES.scoped:
+                for module in scope.modules:
+                    modules.setdefault(id(module), module)
+            _confined[0] = list(modules.values())
+    return _confined[0]
+
+
+# checkpoint regions whose SAC mode runs only inside the scope modules
+_SCOPED_REGIONS: list[_ScopedRegion] = []
+
+
+class _ScopedRegion:
+    """One pass of a checkpoint region whose SAC dispatch mode is entered only while a
+    scope module runs.
+
+    With an empty save list and every registered save confined to modules, the policy
+    recomputes every op outside them, so running those ops without the mode saves the
+    same tensors without its per-op Python cost. Module hooks fire in the forward and
+    again in the recompute, so both passes enter the mode around the same ops."""
+
+    def __init__(self, mode) -> None:
+        self.mode = mode
+        self.depth = 0
+        self.entered = False
+
+    def __enter__(self):
+        self.entered = False
+        _SCOPED_REGIONS.append(self)
+        return self
+
+    def enter_mode(self) -> None:
+        if self.entered:
+            # torch's recompute mode resets its per-op counters on __enter__; a second
+            # scope module in the same pass must continue them
+            TorchDispatchMode.__enter__(self.mode)
+        else:
+            self.entered = True
+            self.mode.__enter__()
+
+    def __exit__(self, *exc):
+        if self.depth:
+            self.depth = 0
+            self.mode.__exit__(None, None, None)
+        _SCOPED_REGIONS.remove(self)
+        return False
+
+
+def _enter_scoped_mode(_module, _args) -> None:
+    if _SCOPED_REGIONS:
+        region = _SCOPED_REGIONS[-1]
+        region.depth += 1
+        if region.depth == 1:
+            region.enter_mode()
+
+
+def _exit_scoped_mode(_module, _args, _output) -> None:
+    if _SCOPED_REGIONS:
+        region = _SCOPED_REGIONS[-1]
+        if region.depth:
+            region.depth -= 1
+            if region.depth == 0:
+                region.mode.__exit__(None, None, None)
+
+
+def _hook_scope_modules(modules: list[torch.nn.Module]) -> None:
+    for module in modules:
+        if getattr(module, "_axolotl_sac_scope_hooked", False):
+            continue
+        module._axolotl_sac_scope_hooked = True
+        module.register_forward_pre_hook(_enter_scoped_mode)
+        module.register_forward_hook(_exit_scoped_mode, always_call=True)
+
+
+def _scoped_contexts(contexts: tuple[Any, Any]) -> tuple[Any, Any] | None:
+    """``contexts`` entered only inside the confined scope modules, or None."""
+    forward_ctx, recompute_ctx = contexts
+    scope = _confined_scope()
+    if (
+        scope is None
+        or torch.compiler.is_compiling()
+        or not isinstance(forward_ctx, _CachingTorchDispatchMode)
+        or not isinstance(recompute_ctx, _CachedTorchDispatchMode)
+    ):
+        return None
+    _hook_scope_modules(scope)
+    # torch's checkpoint sets this on a caching mode it is handed directly
+    forward_ctx.respect_saved_tensors_hooks = False
+    return _ScopedRegion(forward_ctx), _ScopedRegion(recompute_ctx)
+
+
 def build_sac_context_fn(
     save: list[str] | None = None,
     save_sliding_window: bool = False,
@@ -1038,12 +1150,18 @@ def build_sac_context_fn(
         save_matmul_min_k=save_matmul_min_k,
     )
 
+    # with nothing saved through the list or the rules, only registered saves remain
+    confinable = not save and not save_modules and not save_matmul_min_k
+
     def context_fn():
         state.regions_seen += 1
         run_rule_diagnostics(state)
-        return wrap_sac_contexts(
+        contexts = wrap_sac_contexts(
             create_selective_checkpoint_contexts(policy_fn), policy_fn
         )
+        if confinable:
+            return _scoped_contexts(contexts) or contexts
+        return contexts
 
     return context_fn
 

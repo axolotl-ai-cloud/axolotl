@@ -482,15 +482,13 @@ class ExpertParallelPlugin(BasePlugin):
             register_preferred_save,
         )
 
-        # the optmoe compact dispatch has the same one host count per layer
-        register_mandatory_save(
-            ops={"axolotl::ep_to_host", "optmoe::peer_count_to_host"}
-        )
         routing_blocks = cls._routing_blocks(model) if model is not None else []
-        if routing_blocks:
-            register_mandatory_save(ops={"aten::topk"}, within=routing_blocks)
-        else:
-            register_mandatory_save(ops={"aten::topk"})
+        # the optmoe compact dispatch has the same one host count per layer; both run
+        # inside the MoE block, so confining them lets a policy skip the rest of the layer
+        register_mandatory_save(
+            ops={"axolotl::ep_to_host", "optmoe::peer_count_to_host", "aten::topk"},
+            within=routing_blocks or None,
+        )
         if getattr(cfg, "expert_parallel_save_dispatch", False):
             # wait_tensor aliases the collective's storage; a replayed wait is a no-op
             register_preferred_save(
@@ -1073,7 +1071,11 @@ class ExpertParallelPlugin(BasePlugin):
         # the op saves only its inputs and recomputes in its own backward; a selective
         # policy keeps its output instead of replaying a collective kernel
         if not self._optmoe_fused_plain_checkpointing(cfg):
-            register_mandatory_save(ops={runtime.forward_op, *OPTMOE_LORA_FORWARD_OPS})
+            register_mandatory_save(
+                ops={runtime.forward_op, *OPTMOE_LORA_FORWARD_OPS},
+                within=(self._routing_blocks(model) if model is not None else None)
+                or None,
+            )
         precision = getattr(runtime, "precision", None) or getattr(
             cfg, "expert_parallel_optmoe_precision", None
         )
