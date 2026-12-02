@@ -253,16 +253,17 @@ def _wrap(mapping, fp32_norms=None):
         if isinstance(module, FSDPModule)
     }
     logits = model(torch.randint(0, 64, (1, 8))).logits
-    return units, logits.dtype, plugin.mixed_precision_policy
+    applied = getattr(model, "_axolotl_fsdp2_default_mp_policy", None)
+    return units, logits.dtype, plugin.mixed_precision_policy, applied
 
 
 DEFAULT = (BF16, BF16, BF16, True)
 
 
 @pytest.mark.parametrize(
-    "mapping, expected, logits_dtype",
+    "mapping, expected, logits_dtype, applied_default",
     [
-        (None, {"": DEFAULT, "model.layers.0": DEFAULT}, BF16),
+        (None, {"": DEFAULT, "model.layers.0": DEFAULT}, BF16, None),
         (
             {
                 "overrides": [
@@ -278,20 +279,30 @@ DEFAULT = (BF16, BF16, BF16, True)
                 "model.layers.1": (BF16, BF16, None, True),
             },
             FP32,
+            DEFAULT,
         ),
         (
             TOP_FP32_OUT,
             {"": (BF16, BF16, FP32, True), "model.layers.0": DEFAULT},
             FP32,
+            DEFAULT,
+        ),
+        (
+            {"param_dtype": "float32"},
+            {"": (FP32, BF16, BF16, True), "model.layers.0": (FP32, BF16, BF16, True)},
+            BF16,
+            (FP32, BF16, BF16, True),
         ),
     ],
-    ids=["no_mapping", "overrides", "top_level_output"],
+    ids=["no_mapping", "overrides", "top_level_output", "top_level_param"],
 )
-def test_wrap(gloo, mapping, expected, logits_dtype):
-    units, dtype, plugin_policy = _wrap(mapping)
+def test_wrap(gloo, mapping, expected, logits_dtype, applied_default):
+    units, dtype, plugin_policy, applied = _wrap(mapping)
     assert {name: units[name] for name in expected} == expected
     assert dtype == logits_dtype
+    # the accelerate plugin is shared with models prepared later, so it stays unchanged
     assert _fields(plugin_policy) == DEFAULT
+    assert (applied and _fields(applied)) == applied_default
     if mapping is None:
         assert set(units.values()) == {_fields(plugin_policy)}
 

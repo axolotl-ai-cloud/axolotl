@@ -560,15 +560,14 @@ class ExpertParallelPlugin(BasePlugin):
         # the dtype the fused forward sees: FSDP2 casts to the mixed-precision param dtype
         # unless the LoRA FP32-gradient policy keeps the loaded dtypes
         fsdp_plugin = getattr(trainer.accelerator.state, "fsdp_plugin", None)
-        policy = getattr(fsdp_plugin, "mixed_precision_policy", None)
+        unwrapped = trainer.accelerator.unwrap_model(model)
+        policy = getattr(
+            unwrapped, "_axolotl_fsdp2_default_mp_policy", None
+        ) or getattr(fsdp_plugin, "mixed_precision_policy", None)
         cast = (
             getattr(fsdp_plugin, "fsdp_version", 1) == 2
             and getattr(policy, "param_dtype", None) is not None
-            and not getattr(
-                trainer.accelerator.unwrap_model(model),
-                "_axolotl_lora_fp32_gradients",
-                False,
-            )
+            and not getattr(unwrapped, "_axolotl_lora_fp32_gradients", False)
         )
 
         def forward_dtype(param, default):

@@ -6,7 +6,6 @@ import contextlib
 import copy
 import functools
 import os
-from dataclasses import replace
 
 import torch
 import torch.distributed as dist
@@ -20,7 +19,6 @@ from axolotl.utils.bench import log_gpu_memory_usage
 from axolotl.utils.fp32_norms import get_fp32_norm_patterns, shard_norms_fp32
 from axolotl.utils.logging import get_logger
 from axolotl.utils.precision.fsdp2 import (
-    default_fields,
     plan_override_units,
     resolve_policies,
 )
@@ -757,10 +755,9 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
         lora_fp32_gradients=getattr(model, "_axolotl_lora_fp32_gradients", False),
     )
     if precision is not None:
-        fsdp2_plugin.mixed_precision_policy = replace(
-            fsdp2_kwargs["mp_policy"], **default_fields(model._axolotl_fsdp2_mp_policy)
-        )
         fsdp2_kwargs["mp_policy"], precision_overrides, root_policy = precision
+        # on the model, not the shared plugin: models prepared later keep their own policy
+        model._axolotl_fsdp2_default_mp_policy = fsdp2_kwargs["mp_policy"]
     elif getattr(model, "_axolotl_lora_fp32_gradients", False):
         from axolotl.utils.lora_precision import lora_fsdp2_precision_policy
 
