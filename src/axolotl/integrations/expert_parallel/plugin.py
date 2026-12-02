@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 import os
 import time
@@ -133,6 +134,13 @@ def per_rank_expert_mesh(mesh, device_type: str):
     return root[("dp_replicate", "dp_shard")] if replicate > 1 else root["dp_shard"]
 
 
+def _probe_device(module) -> torch.device:
+    for tensor in itertools.chain(module.parameters(), module.buffers()):
+        if tensor.device.type != "meta":
+            return tensor.device
+    return torch.device("cpu")
+
+
 def _apply_gate_is_plain(experts, clamp: float | None = None) -> bool:
     """Whether ``_apply_gate`` computes ``act_fn(gate) * up``, with ``gate`` and ``up``
     clamped to ``clamp`` before the activation when it is given.
@@ -144,10 +152,16 @@ def _apply_gate_is_plain(experts, clamp: float | None = None) -> bool:
     act_fn = getattr(experts, "act_fn", None)
     if act_fn is None:
         return False
+    # a hub-kernelized act_fn only runs on the device it was kernelized for
+    device = _probe_device(experts)
     # Span far past any plausible clamp so a clamped or saturating gate cannot pass by luck.
-    tail = torch.logspace(1, 4, 16, dtype=torch.float32)
+    tail = torch.logspace(1, 4, 16, dtype=torch.float32, device=device)
     values = torch.cat(
-        [torch.linspace(-8.0, 8.0, 32, dtype=torch.float32), -tail, tail]
+        [
+            torch.linspace(-8.0, 8.0, 32, dtype=torch.float32, device=device),
+            -tail,
+            tail,
+        ]
     )
     # gate and up both cover large values of either sign
     probe = torch.cat([values, values.flip(0)]).reshape(1, -1)

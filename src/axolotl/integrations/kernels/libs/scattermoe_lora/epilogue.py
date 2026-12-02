@@ -10,6 +10,7 @@ compare the two numerically rather than by model type.
 
 from __future__ import annotations
 
+import itertools
 import math
 
 import torch
@@ -26,6 +27,13 @@ def _scattermoe_gate(experts, gate_up: torch.Tensor) -> torch.Tensor:
     return experts.act_fn(gate) * up
 
 
+def _probe_device(module) -> torch.device:
+    for tensor in itertools.chain(module.parameters(), module.buffers()):
+        if tensor.device.type != "meta":
+            return tensor.device
+    return torch.device("cpu")
+
+
 def scattermoe_epilogue_mismatch(experts) -> str | None:
     """Why scattermoe would miscompute ``experts``' gate, or None when it matches."""
     from .experts import _is_gptoss_layout
@@ -40,6 +48,8 @@ def scattermoe_epilogue_mismatch(experts) -> str | None:
     scale = 3.0 * max(finite, default=2.0)
     generator = torch.Generator().manual_seed(0)
     probe = torch.randn(256, _PROBE_WIDTH, generator=generator) * scale
+    # a hub-kernelized act_fn only runs on the device it was kernelized for
+    probe = probe.to(_probe_device(experts))
     try:
         with torch.no_grad():
             want = experts._apply_gate(probe)
