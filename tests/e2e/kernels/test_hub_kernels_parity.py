@@ -1,5 +1,5 @@
-"""GPU check: `use_kernels: true` swaps RMSNorm for liger's hub kernel and RoPE for
-kernels-community/rotary in training. With Axolotl's RoPE/norm patches on top, the
+"""GPU check: `use_kernels: true` swaps RMSNorm for liger's hub kernel, RoPE for
+kernels-community/rotary and SiLU for kernels-community/activation in training. With Axolotl's RoPE/norm patches on top, the
 kernelized model must still match the plain one on packed rows."""
 
 import pytest
@@ -98,10 +98,11 @@ def _run(path, use_kernels):
 
 
 def _hub_modules(model):
+    # hub kernels load as private modules, e.g. `_activation_cuda_<hash>.layers`
     return {
         type(module).__name__
         for module in model.modules()
-        if "kernels" in (getattr(module.forward, "__module__", "") or "")
+        if (getattr(module.forward, "__module__", "") or "").startswith("_")
     }
 
 
@@ -118,7 +119,8 @@ def test_kernelized_model_matches_plain(case, tmp_path, monkeypatch):
     assert kernelized.use_kernels and not plain.use_kernels
     assert not _hub_modules(plain)
     if case == "llama":
-        assert "LlamaRMSNorm" in _hub_modules(kernelized)
+        # transformers 5.25.1 also maps the activation kernels in training
+        assert {"LlamaRMSNorm", "SiLUActivation"} <= _hub_modules(kernelized)
     torch.testing.assert_close(logits, plain_logits, atol=2e-4, rtol=2e-4)
     for name, grad in plain_grads.items():
         torch.testing.assert_close(grads[name], grad, atol=2e-4, rtol=2e-3)
