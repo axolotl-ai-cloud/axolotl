@@ -137,6 +137,7 @@ def test_orpo_argilla_keeps_reasoning_after_thinking_generation_prompt(
     rendered = qwen3_tokenizer.apply_chat_template(
         sample["chosen"], chat_template=get_chat_template("qwen3"), tokenize=False
     )
+    assert out["prompt"].endswith("<|im_start|>assistant\n<think>\n")
     assert out["prompt"] + out["chosen"] == rendered.rstrip()
 
 

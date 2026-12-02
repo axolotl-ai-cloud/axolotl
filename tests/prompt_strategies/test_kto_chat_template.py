@@ -8,6 +8,7 @@ from axolotl.utils.schemas.datasets import KTODataset
 CFG = DictDefault({"chat_template": "qwen3", "datasets": [{"type": "chat_template"}]})
 HISTORY = [{"role": "user", "content": "2+2?"}]
 COMPLETION = {"role": "assistant", "content": "4", "reasoning_content": "Add them."}
+GENERATION_PROMPT = "<|im_start|>assistant\n<think>\n"
 
 
 def _rendered(tokenizer, messages):
@@ -23,6 +24,7 @@ def test_kto_default(qwen3_tokenizer):
         tokenizer=qwen3_tokenizer,
     )
 
+    assert result["prompt"].endswith(GENERATION_PROMPT)
     assert result["prompt"] + result["completion"] == _rendered(
         qwen3_tokenizer, HISTORY + [COMPLETION]
     )
@@ -31,12 +33,14 @@ def test_kto_default(qwen3_tokenizer):
 
 
 def test_kto_argilla_chat(qwen3_tokenizer):
-    transform_fn, _ = load("chat_template.argilla_chat", CFG, dataset_idx=0)
+    transform_fn, map_kwargs = load("chat_template.argilla_chat", CFG, dataset_idx=0)
     result = transform_fn(
         {"completion": HISTORY + [COMPLETION], "label": False},
         tokenizer=qwen3_tokenizer,
     )
 
+    assert map_kwargs == {"remove_columns": ["completion"]}
+    assert result["prompt"].endswith(GENERATION_PROMPT)
     assert result["prompt"] + result["completion"] == _rendered(
         qwen3_tokenizer, HISTORY + [COMPLETION]
     )
