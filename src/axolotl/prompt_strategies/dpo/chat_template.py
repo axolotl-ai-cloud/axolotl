@@ -36,29 +36,11 @@ def _render(
     return tokenizer.apply_chat_template(messages, tokenize=False, **kwargs)
 
 
-def _completion_after_prompt(render, dummy_user_message, rendered, content):
-    """The assistant completion inside a rendering of ``[dummy_user, assistant]``.
-
-    Strip the rendered dummy turn plus generation prompt, so a template with a thinking
-    channel keeps the reasoning that precedes the content; fall back to the first
-    occurrence of the content when the template does not render that prefix verbatim.
-    """
-    prefix = render([dummy_user_message], add_generation_prompt=True)
-    if prefix and rendered.startswith(prefix):
-        return rendered[len(prefix) :].rstrip()
-    return rendered[rendered.find(content) :].rstrip()
-
-
-def default(cfg, dataset_idx=0, **kwargs):
-    ds_cfg = cfg["datasets"][dataset_idx]
-    ds_cfg = handle_legacy_message_fields_logic(ds_cfg)
-
+def chat_template_setup(cfg, ds_cfg) -> Callable:
+    """Build ``setup(sample, tokenizer) -> (to_message, render)`` for a dataset config."""
     chat_template_choice, chat_template_jinja = extract_chat_template_args(
         cfg=cfg, ds_cfg=ds_cfg
     )
-    field_messages = ds_cfg.get("field_messages", "messages")
-    field_chosen = ds_cfg.get("field_chosen", "chosen")
-    field_rejected = ds_cfg.get("field_rejected", "rejected")
     field_tools = ds_cfg.get("field_tools") or "tools"
     chat_template_kwargs = DictDefault(cfg.get("chat_template_kwargs") or {}).to_dict()
     message_property_mappings = ds_cfg.get(
@@ -82,13 +64,12 @@ def default(cfg, dataset_idx=0, **kwargs):
         for source in sources:
             role_map[source] = target
 
-    def transform_fn(sample, tokenizer=None):
+    def setup(sample, tokenizer):
         chat_template_string = get_chat_template(
             user_choice=chat_template_choice,
             jinja_template=chat_template_jinja,
             tokenizer=tokenizer,
         )
-
         msg_variables = _template_msg_variables(chat_template_string)
         render = partial(
             _render,
@@ -98,45 +79,53 @@ def default(cfg, dataset_idx=0, **kwargs):
             chat_template_kwargs=chat_template_kwargs,
         )
 
-        messages = sample[field_messages]
-        if isinstance(messages, str):
-            messages = [
-                {
-                    message_property_mappings["role"]: "user",
-                    message_property_mappings["content"]: messages,
-                }
-            ]
-
-        def to_message(m):
+        def to_message(m, role="assistant"):
+            if isinstance(m, str):
+                return {"role": role, "content": m}
             return transform_chat_message(
                 m, message_property_mappings, role_map, msg_variables
             )
 
-        messages = [to_message(m) for m in messages]
+        return to_message, render
 
-        chosen_raw = sample[field_chosen]
-        if isinstance(chosen_raw, str):
-            chosen_msg = {
-                message_property_mappings["role"]: "assistant",
-                message_property_mappings["content"]: chosen_raw,
-            }
-        elif isinstance(chosen_raw, dict):
-            chosen_msg = chosen_raw
-        else:
-            chosen_msg = chosen_raw[-1]
-        chosen = to_message(chosen_msg)
+    return setup
 
-        rejected_raw = sample[field_rejected]
-        if isinstance(rejected_raw, str):
-            rejected_msg = {
-                message_property_mappings["role"]: "assistant",
-                message_property_mappings["content"]: rejected_raw,
-            }
-        elif isinstance(rejected_raw, dict):
-            rejected_msg = rejected_raw
-        else:
-            rejected_msg = rejected_raw[-1]
-        rejected = to_message(rejected_msg)
+
+def _completion_after_prompt(render, dummy_user_message, rendered, content):
+    """The assistant completion inside a rendering of ``[dummy_user, assistant]``.
+
+    Strip the rendered dummy turn plus generation prompt, so a template with a thinking
+    channel keeps the reasoning that precedes the content; fall back to the first
+    occurrence of the content when the template does not render that prefix verbatim.
+    """
+    prefix = render([dummy_user_message], add_generation_prompt=True)
+    if prefix and rendered.startswith(prefix):
+        return rendered[len(prefix) :].rstrip()
+    return rendered[rendered.find(content) :].rstrip()
+
+
+def _last_message(raw):
+    return raw[-1] if isinstance(raw, list) else raw
+
+
+def default(cfg, dataset_idx=0, **kwargs):
+    ds_cfg = cfg["datasets"][dataset_idx]
+    ds_cfg = handle_legacy_message_fields_logic(ds_cfg)
+
+    field_messages = ds_cfg.get("field_messages", "messages")
+    field_chosen = ds_cfg.get("field_chosen", "chosen")
+    field_rejected = ds_cfg.get("field_rejected", "rejected")
+    setup = chat_template_setup(cfg, ds_cfg)
+
+    def transform_fn(sample, tokenizer=None):
+        to_message, render = setup(sample, tokenizer)
+
+        messages = sample[field_messages]
+        if isinstance(messages, str):
+            messages = [messages]
+        messages = [to_message(m, role="user") for m in messages]
+        chosen = to_message(_last_message(sample[field_chosen]))
+        rejected = to_message(_last_message(sample[field_rejected]))
 
         if is_vision_dataset(sample.keys()):
             # TRL renders vision samples with the processor at collate time.
@@ -146,27 +135,13 @@ def default(cfg, dataset_idx=0, **kwargs):
 
         result = {}
         result["prompt"] = render(messages, add_generation_prompt=True)
-
-        result["chosen"] = render(
-            [dummy_user_message, chosen], add_generation_prompt=False
-        )
-        result["chosen"] = _completion_after_prompt(
-            render,
-            dummy_user_message,
-            result["chosen"],
-            chosen.get("content", ""),
-        )
-
-        result["rejected"] = render(
-            [dummy_user_message, rejected], add_generation_prompt=False
-        )
-        result["rejected"] = _completion_after_prompt(
-            render,
-            dummy_user_message,
-            result["rejected"],
-            rejected.get("content", ""),
-        )
-
+        for key, response in (("chosen", chosen), ("rejected", rejected)):
+            result[key] = _completion_after_prompt(
+                render,
+                dummy_user_message,
+                render([dummy_user_message, response], add_generation_prompt=False),
+                response.get("content", ""),
+            )
         return result
 
     return transform_fn, {"remove_columns": [field_messages]}
@@ -207,54 +182,12 @@ def argilla_chat(
     ds_cfg = cfg["datasets"][dataset_idx]
     ds_cfg = handle_legacy_message_fields_logic(ds_cfg)
 
-    chat_template_choice, chat_template_jinja = extract_chat_template_args(
-        cfg=cfg, ds_cfg=ds_cfg
-    )
     field_chosen = ds_cfg.get("field_chosen", "chosen")
     field_rejected = ds_cfg.get("field_rejected", "rejected")
-    field_tools = ds_cfg.get("field_tools") or "tools"
-    chat_template_kwargs = DictDefault(cfg.get("chat_template_kwargs") or {}).to_dict()
-    message_property_mappings = ds_cfg.get(
-        "message_property_mappings",
-        {
-            "role": "role",
-            "content": "content",
-        },
-    )
-    role_map_inv = ds_cfg.get(
-        "roles",
-        {
-            "user": ["user"],
-            "assistant": ["assistant"],
-            "system": ["system"],
-            "tool": ["tool"],
-        },
-    )
-    role_map = {}
-    for target, sources in role_map_inv.items():
-        for source in sources:
-            role_map[source] = target
+    setup = chat_template_setup(cfg, ds_cfg)
 
     def transform_fn(sample, tokenizer=None):
-        chat_template_string = get_chat_template(
-            user_choice=chat_template_choice,
-            jinja_template=chat_template_jinja,
-            tokenizer=tokenizer,
-        )
-
-        msg_variables = _template_msg_variables(chat_template_string)
-        render = partial(
-            _render,
-            tokenizer,
-            chat_template_string,
-            tools=parse_tools(sample.get(field_tools)),
-            chat_template_kwargs=chat_template_kwargs,
-        )
-
-        def to_message(m):
-            return transform_chat_message(
-                m, message_property_mappings, role_map, msg_variables
-            )
+        to_message, render = setup(sample, tokenizer)
 
         chosen_raw = sample[field_chosen]
         rejected_raw = sample[field_rejected]
@@ -275,27 +208,16 @@ def argilla_chat(
 
         result = {}
         result["prompt"] = render(chosen_messages, add_generation_prompt=True)
-
-        result["chosen"] = render(
-            [dummy_user_message, chosen_response], add_generation_prompt=False
-        )
-        result["chosen"] = _completion_after_prompt(
-            render,
-            dummy_user_message,
-            result["chosen"],
-            chosen_response.get("content", ""),
-        )
-
-        result["rejected"] = render(
-            [dummy_user_message, rejected_response], add_generation_prompt=False
-        )
-        result["rejected"] = _completion_after_prompt(
-            render,
-            dummy_user_message,
-            result["rejected"],
-            rejected_response.get("content", ""),
-        )
-
+        for key, response in (
+            ("chosen", chosen_response),
+            ("rejected", rejected_response),
+        ):
+            result[key] = _completion_after_prompt(
+                render,
+                dummy_user_message,
+                render([dummy_user_message, response], add_generation_prompt=False),
+                response.get("content", ""),
+            )
         return result
 
     return transform_fn, {"remove_columns": [field_chosen, field_rejected]}
