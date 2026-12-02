@@ -41,11 +41,7 @@ def load(tokenizer, cfg, ds_cfg: Optional[Dict[str, Any]] = None, **kwargs):
     tokenizer.chat_template = chat_template_string
 
     return ORPOTokenizingStrategy(
-        ORPOPrompter(
-            chat_template_string,
-            tokenizer,
-            DictDefault(cfg.get("chat_template_kwargs") or {}).to_dict(),
-        ),
+        ORPOPrompter(chat_template_string, tokenizer),
         tokenizer,
         cfg.train_on_inputs,
         cfg.sequence_len,
