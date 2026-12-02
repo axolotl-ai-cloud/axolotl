@@ -102,7 +102,7 @@ class ChatTemplatePrompter(Prompter):
             }
 
         self._chat_template_msg_variables = self.get_chat_template_msg_variables(
-            chat_template, field_messages
+            chat_template
         )
         self.message_property_mappings = message_property_mappings
         self.message_field_training = message_field_training
@@ -342,11 +342,9 @@ class ChatTemplatePrompter(Prompter):
 
         return adjusted_details
 
-    def get_chat_template_msg_variables(
-        self, chat_template: str, field_messages: str
-    ) -> Set[str]:
+    def get_chat_template_msg_variables(self, chat_template: str) -> Set[str]:
         template_analyzer = JinjaTemplateAnalyzer(chat_template)
-        return template_analyzer.get_message_vars(field_messages)
+        return template_analyzer.get_message_vars()
 
 
 class ChatTemplateStrategy(PromptTokenizingStrategy):
