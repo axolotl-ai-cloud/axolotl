@@ -5,7 +5,6 @@ from typing import Any, Dict, Generator, List, Optional, Tuple
 from pydantic import BaseModel
 
 from axolotl.prompt_strategies.dpo import chat_template as dpo_chat_template
-from axolotl.prompt_strategies.dpo.chat_template import split_completions
 from axolotl.prompt_tokenizers import IGNORE_INDEX, PromptTokenizingStrategy
 from axolotl.prompters import Prompter
 from axolotl.utils.chat_templates import get_chat_template_from_config
@@ -281,7 +280,7 @@ def argilla(cfg, **kwargs):
         history = [msg.to_chat() for msg in dataset_parser.get_prompt(sample).messages]
         chosen = dataset_parser.get_chosen(sample).messages[-1].to_chat()
         rejected = dataset_parser.get_rejected(sample).messages[-1].to_chat()
-        prompt, (chosen_text, rejected_text) = split_completions(
+        prompt, (chosen_text, rejected_text) = dpo_chat_template.split_completions(
             prompter._render, history, [chosen, rejected]
         )
         return {"prompt": prompt, "chosen": chosen_text, "rejected": rejected_text}
