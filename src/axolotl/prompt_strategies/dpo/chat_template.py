@@ -92,16 +92,29 @@ def chat_template_setup(cfg, ds_cfg) -> Callable:
     return setup
 
 
-def split_completions(render, history, responses) -> tuple[str, list[str]]:
-    """Render ``history`` with each response and cut all at their common prefix.
+def _completion_after_dummy_turn(render, response) -> str:
+    dummy_user_message = {"role": "user", "content": "[[dummy_message]]"}
+    prefix = render([dummy_user_message], add_generation_prompt=True)
+    rendered = render([dummy_user_message, response], add_generation_prompt=False)
+    if prefix and rendered.startswith(prefix):
+        return rendered[len(prefix) :].rstrip()
+    return rendered[rendered.find(response.get("content", "")) :].rstrip()
 
-    Like TRL's ``apply_chat_template``, so ``prompt + completion`` is the template's own
-    render even when the generation prompt differs from a rendered turn (thinking tags).
-    """
+
+def split_completions(render, history, responses) -> tuple[str, list[str]]:
+    """Cut ``history`` rendered with each response at their common prefix, so
+    ``prompt + completion`` is the rstripped render even when the generation prompt
+    differs from a rendered turn (thinking tags)."""
     prompt = render(history, add_generation_prompt=True)
     rendered = [render(history + [r], add_generation_prompt=False) for r in responses]
     split = len(os.path.commonprefix([prompt, *rendered]))
-    return prompt[:split], [r[split:].rstrip() for r in rendered]
+    if split == len(prompt) or split >= len(
+        os.path.commonprefix([render(history, add_generation_prompt=False), prompt])
+    ):
+        return prompt[:split], [r[split:].rstrip() for r in rendered]
+    # the history itself renders differently once a reply follows (Mistral v0.3 moves
+    # the system prompt), so keep the generation prompt and render replies on their own
+    return prompt, [_completion_after_dummy_turn(render, r) for r in responses]
 
 
 def _last_message(raw):

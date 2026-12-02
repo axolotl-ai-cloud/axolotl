@@ -531,6 +531,29 @@ class TestDPOChatTemplateReasoning:
         assert result["prompt"] + result["chosen"] == rendered.rstrip()
         assert "Add them." in result["chosen"]
 
+    def test_default_keeps_system_prompt_on_last_turn_templates(self, qwen3_tokenizer):
+        """Mistral v0.3 renders the system prompt only while the user turn is last."""
+        sample = {
+            "messages": [
+                {"role": "system", "content": "Be terse."},
+                {"role": "user", "content": "hi"},
+            ],
+            "chosen": {"role": "assistant", "content": "Yes"},
+            "rejected": {"role": "assistant", "content": "No"},
+        }
+        transform_fn, _ = default(
+            DictDefault(
+                {
+                    "chat_template": "mistral_v2v3",
+                    "datasets": [{"type": "chat_template"}],
+                }
+            )
+        )
+        result = transform_fn(sample, tokenizer=qwen3_tokenizer)
+
+        assert result["prompt"].endswith("[INST] Be terse.\n\nhi[/INST]")
+        assert result["chosen"] == " Yes" + qwen3_tokenizer.eos_token
+
 
 class TestDPODatasetSchema:
     """Chat template fields survive the DPO dataset schema."""
