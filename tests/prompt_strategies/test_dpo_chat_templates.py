@@ -10,6 +10,7 @@ from transformers import AutoTokenizer
 
 from axolotl.prompt_strategies.dpo.chat_template import argilla_chat, default
 from axolotl.utils.dict import DictDefault
+from axolotl.utils.schemas.datasets import DPODataset
 
 from tests.hf_offline_utils import enable_hf_offline
 
@@ -416,6 +417,20 @@ class TestDPOChatTemplateToolRole:
         result = transform_fn(dataset[0], tokenizer=llama3_tokenizer)
         assert "and?" in result["prompt"]
         assert '"name": "f"' in result["prompt"]
+
+
+class TestDPODatasetSchema:
+    """Chat template fields survive the DPO dataset schema."""
+
+    def test_dpo_dataset_schema_keeps_chat_template_fields(self):
+        fields = {
+            "field_tools": "functions",
+            "message_property_mappings": {"role": "from", "content": "value"},
+            "roles": {"user": ["human"], "assistant": ["gpt"]},
+        }
+        ds = DPODataset(path="x", type="chat_template.default", **fields)
+
+        assert ds.model_dump(include=set(fields)) == fields
 
 
 class TestDPOChatTemplateVision:
