@@ -103,6 +103,12 @@ class GRPOStrategy:
         return kwargs
 
     @classmethod
+    def get_chat_template_kwargs(cls, cfg: DictDefault) -> dict[str, Any] | None:
+        """Top-level `chat_template_kwargs`, overridden per key by the `trl:` block's."""
+        trl_kwargs = cfg.trl.chat_template_kwargs if cfg.trl else None
+        return {**(cfg.chat_template_kwargs or {}), **(trl_kwargs or {})} or None
+
+    @classmethod
     def set_training_args_kwargs(cls, cfg: DictDefault) -> dict[str, Any]:
         grpo_args_kwargs: dict[str, Any] = {}
 
@@ -241,6 +247,10 @@ class GRPOStrategy:
                 trl.vllm_merge_check_interval
             )
 
+        chat_template_kwargs = cls.get_chat_template_kwargs(cfg)
+        if chat_template_kwargs:
+            grpo_args_kwargs["chat_template_kwargs"] = chat_template_kwargs
+
         return grpo_args_kwargs
 
     @classmethod
@@ -267,7 +277,7 @@ class GRPOStrategy:
             "top_k": trl.top_k,
             "min_p": trl.min_p,
             "repetition_penalty": trl.repetition_penalty,
-            "chat_template_kwargs": trl.chat_template_kwargs,
+            "chat_template_kwargs": cls.get_chat_template_kwargs(cfg),
             "loss_type": trl.loss_type,
             "epsilon": trl.epsilon,
             "epsilon_high": trl.epsilon_high,
