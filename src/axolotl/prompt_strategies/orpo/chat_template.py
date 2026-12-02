@@ -4,6 +4,7 @@ from typing import Any, Dict, Generator, List, Optional, Tuple
 
 from pydantic import BaseModel
 
+from axolotl.prompt_strategies.dpo import chat_template as dpo_chat_template
 from axolotl.prompt_strategies.dpo.chat_template import split_completions
 from axolotl.prompt_tokenizers import IGNORE_INDEX, PromptTokenizingStrategy
 from axolotl.prompters import Prompter
@@ -292,3 +293,13 @@ def argilla(cfg, **kwargs):
     # the source chosen/rejected columns are message lists; datasets keeps a column's
     # feature when a map returns the same name, so rebuild them from the rendered strings
     return transform_fn, {"remove_columns": ["chosen", "rejected"]}
+
+
+def default(cfg, dataset_idx=0, **kwargs):
+    """Conversation plus chosen/rejected messages, as DPO ``chat_template.default``."""
+    return dpo_chat_template.default(cfg, dataset_idx=dataset_idx, **kwargs)
+
+
+def argilla_chat(cfg, dataset_idx=0, **kwargs):
+    """Full chosen/rejected conversations, as DPO ``chat_template.argilla_chat``."""
+    return dpo_chat_template.argilla_chat(cfg, dataset_idx=dataset_idx, **kwargs)
