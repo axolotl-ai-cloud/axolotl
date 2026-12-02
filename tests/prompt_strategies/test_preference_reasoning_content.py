@@ -110,3 +110,31 @@ def test_orpo_argilla_rebuilds_the_rendered_columns():
     assert out["chosen"].startswith("[think:why]good") and out["rejected"].startswith(
         "bad"
     )
+
+
+def test_orpo_argilla_keeps_reasoning_after_thinking_generation_prompt(
+    qwen3_tokenizer,
+):
+    from axolotl.prompt_strategies.orpo.chat_template import argilla
+    from axolotl.utils.chat_templates import get_chat_template
+    from axolotl.utils.dict import DictDefault
+
+    transform, _ = argilla(
+        DictDefault({"chat_template": "qwen3", "datasets": [{"path": "x"}]})
+    )
+    sample = {
+        "chosen": [
+            {"role": "user", "content": "2+2?"},
+            {"role": "assistant", "content": "4", "reasoning_content": "Add them."},
+        ],
+        "rejected": [
+            {"role": "user", "content": "2+2?"},
+            {"role": "assistant", "content": "5"},
+        ],
+    }
+    out = transform(sample, tokenizer=qwen3_tokenizer)
+
+    rendered = qwen3_tokenizer.apply_chat_template(
+        sample["chosen"], chat_template=get_chat_template("qwen3"), tokenize=False
+    )
+    assert out["prompt"] + out["chosen"] == rendered.rstrip()

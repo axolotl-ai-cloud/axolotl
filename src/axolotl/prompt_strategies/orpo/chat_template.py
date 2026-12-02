@@ -4,6 +4,7 @@ from typing import Any, Dict, Generator, List, Optional, Tuple
 
 from pydantic import BaseModel
 
+from axolotl.prompt_strategies.dpo.chat_template import split_completions
 from axolotl.prompt_tokenizers import IGNORE_INDEX, PromptTokenizingStrategy
 from axolotl.prompters import Prompter
 from axolotl.utils.chat_templates import get_chat_template_from_config
@@ -271,8 +272,6 @@ def argilla(cfg, **kwargs):
     dataset_parser = ORPODatasetParsingStrategy()
 
     def transform_fn(sample, tokenizer=None):
-        res = {}
-
         chat_template_string = get_chat_template_from_config(
             cfg=cfg, tokenizer=tokenizer
         )
@@ -282,21 +281,13 @@ def argilla(cfg, **kwargs):
             DictDefault(cfg.get("chat_template_kwargs") or {}).to_dict(),
         )
 
-        res["prompt"] = prompter._render(
-            [msg.to_chat() for msg in dataset_parser.get_prompt(sample).messages],
-            add_generation_prompt=True,
+        history = [msg.to_chat() for msg in dataset_parser.get_prompt(sample).messages]
+        chosen = dataset_parser.get_chosen(sample).messages[-1].to_chat()
+        rejected = dataset_parser.get_rejected(sample).messages[-1].to_chat()
+        prompt, (chosen_text, rejected_text) = split_completions(
+            prompter._render, history, [chosen, rejected]
         )
-        prompt_str_len = len(res["prompt"])
-        res["chosen"] = prompter._render(
-            [msg.to_chat() for msg in dataset_parser.get_chosen(sample).messages],
-            add_generation_prompt=False,
-        )[prompt_str_len:]
-        res["rejected"] = prompter._render(
-            [msg.to_chat() for msg in dataset_parser.get_rejected(sample).messages],
-            add_generation_prompt=False,
-        )[prompt_str_len:]
-
-        return res
+        return {"prompt": prompt, "chosen": chosen_text, "rejected": rejected_text}
 
     # the source chosen/rejected columns are message lists; datasets keeps a column's
     # feature when a map returns the same name, so rebuild them from the rendered strings
