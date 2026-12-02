@@ -1722,7 +1722,7 @@ The quick brown fox jumps over the loud dog</code></pre>
 <span id="cb15-13"><a href="#cb15-13" aria-hidden="true" tabindex="-1"></a><span class="fu">fsdp_version</span><span class="kw">:</span><span class="at"> </span><span class="dv">2</span></span>
 <span id="cb15-14"><a href="#cb15-14" aria-hidden="true" tabindex="-1"></a><span class="fu">fsdp_config</span><span class="kw">:</span></span>
 <span id="cb15-15"><a href="#cb15-15" aria-hidden="true" tabindex="-1"></a><span class="at">  </span><span class="fu">state_dict_type</span><span class="kw">:</span><span class="at"> FULL_STATE_DICT</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<p>Install the package with <code>pip install axolotl[optmoe]</code> (or <code>pip install optmoe</code>), then its compiled kernel extension with <code>python -m optmoe.install_kernels</code>, which fetches the wheel for this Python, torch and CUDA version or builds it from source. The <code>dispatch</code> mode needs only the package itself (Triton kernels and torch symmetric memory, no kernel extension).</p>
+<p>Install the package with <code>pip install 'axolotl[optmoe]'</code> (or <code>pip install optmoe</code>), then its compiled kernel extension with <code>python -m optmoe.install_kernels</code>, which fetches the wheel for this Python, torch and CUDA version or builds it from source. The <code>dispatch</code> mode needs only the package itself (Triton kernels and torch symmetric memory, no kernel extension).</p>
 <section id="fused-mode" class="level4">
 <h4 class="anchored" data-anchor-id="fused-mode">Fused mode</h4>
 <table class="caption-top table">

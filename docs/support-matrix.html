@@ -1337,7 +1337,7 @@ Note
 <tr class="odd">
 <td>Expert Parallel (EP) 🟡</td>
 <td><code>expert_parallel_size:</code></td>
-<td>Requires FSDP2 + <code>state_dict_type: FULL_STATE_DICT</code>; CP, HSDP (<code>deep_ep</code> or <code>torch</code> backend, <code>expert_parallel_backend:</code>)</td>
+<td>Requires FSDP2 + <code>state_dict_type: FULL_STATE_DICT</code>; CP, HSDP (<code>deep_ep</code>, <code>torch</code> or <code>optmoe</code> backend, <code>expert_parallel_backend:</code>)</td>
 </tr>
 <tr class="even">
 <td>N-D (HSDP, FSDP+CP, HSDP+CP, FSDP+EP+CP, HSDP+EP, HSDP+EP+CP) 🟡</td>
@@ -1416,18 +1416,24 @@ Note
 <td>LoRA; NVFP4 W4A4 incl.&nbsp;lossless merge via <a href="../docs/nvfp4_lora.html"><code>nvfp4_merge_aware</code></a>. Local EP routing handles received NVFP4 experts; end-to-end DeepEP + FSDP2 remains unqualified.</td>
 </tr>
 <tr class="odd">
+<td>OPTMoE fused EP kernels 🟡</td>
+<td><code>expert_parallel_backend: optmoe</code></td>
+<td>EP group on one NVLink node; fused mode on Hopper/Blackwell (H100, H200, B200), dispatch mode on SM80+; <code>pip install 'axolotl[optmoe]'</code>, plus <code>python -m optmoe.install_kernels</code> for the fused mode</td>
+<td>With Expert Parallel only. Fused dispatch + expert GEMMs + combine for plain SwiGLU experts: full fine-tune, expert LoRA (<code>bf16_lora</code> / <code>fp8_lora</code> on Hopper, <code>mxfp8_lora</code> on Blackwell) and LoRA on packed NVFP4 experts (<code>nvfp4_lora</code>, Blackwell). <code>expert_parallel_optmoe_mode: dispatch</code> covers everything else around the local kernel. See the <a href="https://github.com/axolotl-ai-cloud/axolotl/blob/main/src/axolotl/integrations/expert_parallel/README.md#optmoe-backend">expert parallel README</a>.</td>
+</tr>
+<tr class="even">
 <td>DSv4 fused kernels</td>
 <td><code>use_dsv4_kernels: true</code></td>
 <td>SM90+</td>
 <td>DeepSeek-V4 attention/RoPE/MLP</td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td>GLM-DSA kernels</td>
 <td><code>use_glm_dsa_kernels: true</code></td>
 <td>SM90+</td>
 <td>GLM-4.7/5.2 sparse-MLA (DSA) attention</td>
 </tr>
-<tr class="odd">
+<tr class="even">
 <td>Grouped-GEMM backend</td>
 <td><code>moe_grouped_backend: auto\|marlin\|cutlass\|deepgemm</code></td>
 <td>capability-selected</td>
@@ -1847,7 +1853,7 @@ Warning
 </tr>
 <tr class="even">
 <td>Expert Parallel</td>
-<td>FSDP2 (<code>fsdp_version: 2</code> + <code>fsdp_config</code>, not DDP/DeepSpeed) with <code>fsdp_config.state_dict_type: FULL_STATE_DICT</code>; <code>deep_ep</code> backend (Ampere/Hopper/Blackwell, NVLink) or <code>torch</code> backend (any NCCL/gloo fabric)</td>
+<td>FSDP2 (<code>fsdp_version: 2</code> + <code>fsdp_config</code>, not DDP/DeepSpeed) with <code>fsdp_config.state_dict_type: FULL_STATE_DICT</code>; <code>deep_ep</code> backend (Ampere/Hopper/Blackwell, NVLink), <code>torch</code> backend (any NCCL/gloo fabric) or <code>optmoe</code> backend (one NVLink node per EP group and the <code>optmoe</code> extra; fused mode needs Hopper/Blackwell and the kernel extension, dispatch mode runs on SM80+ without it)</td>
 </tr>
 <tr class="odd">
 <td>Context parallel</td>
@@ -1989,7 +1995,7 @@ Warning
 <li>Flash Attention 4</li>
 <li>Multimodal / VLM (“limited, no full feature parity”)</li>
 <li>N-D parallelism and Tensor Parallel</li>
-<li>Expert Parallel (<code>deep_ep</code> or <code>torch</code> backend)</li>
+<li>Expert Parallel (<code>deep_ep</code>, <code>torch</code> or <code>optmoe</code> backend)</li>
 <li>Native diffusion LMs (<code>diffusion_lm:</code>) and typed-decision training</li>
 </ul>
 </section>
