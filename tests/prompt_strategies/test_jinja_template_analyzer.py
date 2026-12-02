@@ -254,7 +254,7 @@ class TestJinjaTemplateAnalyzer:
         gemma4_vars = JinjaTemplateAnalyzer(
             (templates_dir / "gemma4.jinja").read_text(encoding="utf-8")
         ).get_message_vars()
-        assert {
+        assert gemma4_vars == {
             "role",
             "content",
             "reasoning",
@@ -263,18 +263,17 @@ class TestJinjaTemplateAnalyzer:
             "tool_responses",
             "name",
             "tool_call_id",
-        }.issubset(gemma4_vars)
-        assert "get" not in gemma4_vars
+        }
 
         exaone4_vars = JinjaTemplateAnalyzer(
             (templates_dir / "exaone4.jinja").read_text(encoding="utf-8")
         ).get_message_vars()
-        assert {
+        assert exaone4_vars == {
             "role",
             "content",
             "reasoning_content",
             "tool_calls",
-        }.issubset(exaone4_vars)
+        }
 
 
 if __name__ == "__main__":

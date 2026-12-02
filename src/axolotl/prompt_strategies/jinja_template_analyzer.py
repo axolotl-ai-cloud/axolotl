@@ -48,7 +48,8 @@ class JinjaTemplateAnalyzer:
     Attributes:
         env (jinja2.Environment): The Jinja2 environment used for parsing templates.
         property_access (Dict[str, Set[str]]): Tracks accessed properties for variables.
-        iteration_targets (Dict[str, str]): Maps iteration target variables to their sources.
+        iteration_targets (Dict[str, Set[str]]): Maps iterated sources to their loop targets.
+        variable_assignments (Dict[str, Set[str]]): Maps sources to the variables aliasing them.
 
     Methods:
         get_template_variables(template: str) -> Dict[str, Set[str]]:
@@ -89,7 +90,7 @@ class JinjaTemplateAnalyzer:
             and isinstance(node.node, nodes.Getattr)
             and node.node.attr == "get"
         ):
-            base_name = self._get_base_name(node.node.node)
+            base_name = self._get_alias_source(node.node.node)
             if (
                 base_name
                 and node.args
@@ -108,13 +109,13 @@ class JinjaTemplateAnalyzer:
 
         # Handle attribute access (dot notation)
         elif isinstance(node, nodes.Getattr):
-            base_name = self._get_base_name(node.node)
+            base_name = self._get_alias_source(node.node)
             if base_name:
                 self.property_access.setdefault(base_name, set()).add(node.attr)
 
         # Handle dictionary access (subscript notation)
         elif isinstance(node, nodes.Getitem):
-            base_name = self._get_base_name(node.node)
+            base_name = self._get_alias_source(node.node)
             if base_name and isinstance(node.arg, nodes.Const):
                 value = node.arg.value
                 if isinstance(value, (int, float)):
