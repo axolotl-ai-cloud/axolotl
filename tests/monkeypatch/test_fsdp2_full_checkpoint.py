@@ -413,3 +413,36 @@ def test_save_embedding_layers_is_explicit_without_hub_requests(
             with pytest.raises(AssertionError, match="Hub request"):
                 get_peft_model_state_dict(model)
     assert flag is expected
+
+
+def test_full_optimizer_state_reads_the_unwrapped_optimizer(monkeypatch):
+    """torch steps a stateless optimizer to initialize its state; given accelerate's
+    wrapper, that step would also advance the fp16 GradScaler."""
+    import torch
+    import torch.distributed.checkpoint.state_dict as dcp_state_dict
+    from accelerate.optimizer import AcceleratedOptimizer
+
+    from axolotl.monkeypatch.accelerate import fsdp2_checkpoint
+
+    model = torch.nn.Linear(2, 2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    wrapped = AcceleratedOptimizer.__new__(AcceleratedOptimizer)
+    wrapped.optimizer = optimizer
+    seen = []
+
+    def get_optimizer_state_dict(_model, optim, options=None):
+        seen.append(optim)
+        return {"state": {}, "param_groups": []}
+
+    monkeypatch.setattr(
+        dcp_state_dict, "get_optimizer_state_dict", get_optimizer_state_dict
+    )
+    monkeypatch.setattr(fsdp2_checkpoint.dist, "get_world_size", lambda: 1)
+    monkeypatch.setattr(fsdp2_checkpoint.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(
+        fsdp2_checkpoint.dist,
+        "all_gather_object",
+        lambda out, obj: out.__setitem__(0, obj),
+    )
+    fsdp2_checkpoint.full_optimizer_state(model, wrapped)
+    assert seen == [optimizer]
