@@ -2,6 +2,7 @@
 tests for chat_template prompt strategy
 """
 
+import json
 import unittest
 
 import pytest
@@ -417,6 +418,88 @@ class TestDPOChatTemplateToolRole:
         result = transform_fn(dataset[0], tokenizer=llama3_tokenizer)
         assert "and?" in result["prompt"]
         assert '"name": "f"' in result["prompt"]
+
+
+WEATHER_TOOLS = json.dumps(
+    [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Weather for a city.",
+                "parameters": json.dumps(
+                    {"type": "object", "properties": {"city": {"type": "string"}}}
+                ),
+            },
+        }
+    ]
+)
+WEATHER_CALL = {
+    "id": "c1",
+    "type": "function",
+    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+}
+RENDERED_WEATHER_CALL = (
+    '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n</tool_call>'
+)
+
+
+class TestDPOChatTemplateToolCalling:
+    """Unmapped message keys the template reads, tools and chat_template_kwargs reach the render."""
+
+    def test_default_renders_tools_and_tool_calls(self, qwen3_tokenizer):
+        sample = {
+            "messages": [
+                {"role": "user", "content": "Weather in Paris?"},
+                {"role": "assistant", "content": "", "tool_calls": [WEATHER_CALL]},
+                {"role": "tool", "content": "18C"},
+            ],
+            "chosen": {"role": "assistant", "content": "It's 18C."},
+            "rejected": {"role": "assistant", "content": "No idea."},
+            "tools": WEATHER_TOOLS,
+        }
+        transform_fn, _ = default(
+            DictDefault(
+                {
+                    "chat_template": "qwen3",
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "datasets": [{"type": "chat_template"}],
+                }
+            )
+        )
+        result = transform_fn(sample, tokenizer=qwen3_tokenizer)
+
+        assert (
+            '{"type": "function", "function": {"name": "get_weather"'
+            in (result["prompt"])
+        )
+        assert RENDERED_WEATHER_CALL in result["prompt"]
+        assert result["prompt"].endswith("<think>\n\n</think>\n\n")
+        assert result["chosen"] == "It's 18C.<|im_end|>"
+
+    def test_argilla_chat_keeps_tool_calls(self, qwen3_tokenizer):
+        history = [
+            {"role": "user", "content": "Weather in Paris?"},
+            {"role": "assistant", "content": "", "tool_calls": [WEATHER_CALL]},
+            {"role": "tool", "content": "18C"},
+        ]
+        sample = {
+            "chosen": history + [{"role": "assistant", "content": "It's 18C."}],
+            "rejected": history + [{"role": "assistant", "content": "No idea."}],
+            "tools": WEATHER_TOOLS,
+        }
+        transform_fn, _ = argilla_chat(
+            DictDefault(
+                {"chat_template": "qwen3", "datasets": [{"type": "chat_template"}]}
+            )
+        )
+        result = transform_fn(sample, tokenizer=qwen3_tokenizer)
+
+        assert (
+            '{"type": "function", "function": {"name": "get_weather"'
+            in (result["prompt"])
+        )
+        assert RENDERED_WEATHER_CALL in result["prompt"]
 
 
 class TestDPODatasetSchema:
