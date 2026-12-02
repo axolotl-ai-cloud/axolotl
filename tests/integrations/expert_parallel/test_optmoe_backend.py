@@ -746,6 +746,22 @@ class TestModelFallback:
         assert activation == "custom" and clamp is None
         assert "clamped gate" in reason
 
+    def test_two_argument_activation_is_refused_not_raised(self):
+        # Inkling2's softcapped SwiGLU is act_fn(gate, up)
+        class TwoArgSwiGLU(torch.nn.Module):
+            def forward(self, gate, up):
+                return torch.nn.functional.silu(gate) * up
+
+        def _apply_gate(self, gate_up):
+            return self.act_fn(*gate_up.chunk(2, dim=-1))
+
+        experts = self._with_gate(
+            _qwen3_model().mlp.experts, "TwoArgExperts", _apply_gate, limit=None
+        )
+        experts.act_fn = TwoArgSwiGLU()
+        activation, _, reason = ExpertParallelPlugin._expert_activation(experts)
+        assert activation == "custom" and "custom gated activation" in reason
+
     def test_limit_the_gate_ignores_is_refused(self):
         experts = _qwen3_model().mlp.experts
         experts.limit = 7.0

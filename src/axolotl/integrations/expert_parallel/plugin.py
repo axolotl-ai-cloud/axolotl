@@ -159,7 +159,11 @@ def _apply_gate_is_plain(experts, clamp: float | None = None) -> bool:
     gate, up = probe.chunk(2, dim=-1)
     if clamp is not None:
         gate, up = gate.clamp(max=clamp), up.clamp(min=-clamp, max=clamp)
-    want = act_fn(gate) * up
+    try:
+        # e.g. Inkling2's softcapped SwiGLU takes (gate, up), so it is not act_fn(gate) * up
+        want = act_fn(gate) * up
+    except (RuntimeError, TypeError, ValueError):
+        return False
     return tuple(got.shape) == tuple(want.shape) and torch.allclose(
         got.float(), want, atol=1e-5, rtol=1e-4
     )
