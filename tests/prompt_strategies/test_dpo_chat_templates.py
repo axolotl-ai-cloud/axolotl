@@ -583,6 +583,55 @@ class TestDPOChatTemplateReasoning:
         assert result["prompt"].endswith("[INST] Be terse.\n\nhi[/INST]")
         assert result["chosen"] == " Yes" + qwen3_tokenizer.eos_token
 
+    @pytest.mark.parametrize(
+        "chosen, expected",
+        [
+            (
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"function": {"name": "f"}}],
+                },
+                "<call>f</call></assistant>",
+            ),
+            (
+                {"role": "assistant", "content": "4", "reasoning_content": "Add."},
+                "<think>Add.</think>4</assistant>",
+            ),
+        ],
+        ids=["tool_call_only", "reasoning"],
+    )
+    def test_default_locates_reply_when_user_turn_closes_only_when_last(
+        self, qwen3_tokenizer, chosen, expected
+    ):
+        template = (
+            "{% for message in messages %}{% if message.role == 'user' %}"
+            "<user>{{ message.content }}{% if loop.last %}</user>{% endif %}"
+            "{% else %}<assistant>{% if message.reasoning_content %}"
+            "<think>{{ message.reasoning_content }}</think>{% endif %}"
+            "{{ message.content }}{% for call in message.tool_calls or [] %}"
+            "<call>{{ call.function.name }}</call>{% endfor %}</assistant>{% endif %}"
+            "{% endfor %}{% if add_generation_prompt %}<assistant>{% endif %}"
+        )
+        transform_fn, _ = default(
+            DictDefault(
+                {
+                    "chat_template": "jinja",
+                    "chat_template_jinja": template,
+                    "datasets": [{"type": "chat_template"}],
+                }
+            )
+        )
+        sample = {
+            "messages": [{"role": "user", "content": "2+2?"}],
+            "chosen": chosen,
+            "rejected": {"role": "assistant", "content": "5"},
+        }
+        result = transform_fn(sample, tokenizer=qwen3_tokenizer)
+
+        assert result["prompt"] == "<user>2+2?</user><assistant>"
+        assert result["chosen"] == expected
+
 
 class TestDPODatasetSchema:
     """Chat template fields survive the DPO dataset schema."""
