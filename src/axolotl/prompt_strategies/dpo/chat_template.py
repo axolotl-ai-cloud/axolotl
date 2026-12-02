@@ -107,7 +107,20 @@ def _completion_after_dummy_turn(render, response) -> str:
     rendered = render([dummy_user_message, response], add_generation_prompt=False)
     if prefix and rendered.startswith(prefix):
         return rendered[len(prefix) :].rstrip()
-    return rendered[rendered.find(response.get("content", "")) :].rstrip()
+    # the user turn renders differently once a reply follows, so resume after the
+    # generation prompt's own text instead of searching for the reply's content
+    user_turn = render([dummy_user_message], add_generation_prompt=False)
+    generation_prompt = prefix[len(os.path.commonprefix([prefix, user_turn])) :]
+    dummy_end = rendered.find(dummy_user_message["content"]) + len(
+        dummy_user_message["content"]
+    )
+    start = rendered.find(generation_prompt, dummy_end) if generation_prompt else -1
+    if start < 0:
+        raise ValueError(
+            "Could not locate the reply in the rendered chat template: the generation "
+            "prompt does not open the rendered assistant turn."
+        )
+    return rendered[start + len(generation_prompt) :].rstrip()
 
 
 def split_completions(render, history, responses) -> tuple[str, list[str]]:
