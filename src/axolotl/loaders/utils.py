@@ -361,8 +361,8 @@ def _cpu_storage_like(tensor: torch.Tensor) -> torch.Tensor | None:
 
 
 def materialize_trainable_meta_params(model: torch.nn.Module) -> list[str]:
-    """Gives meta-device trainable params real CPU storage, because accelerate's FSDP2 prepare keys
-    its optimizer parameter remap on `data_ptr()` and every meta tensor reports 0."""
+    """Gives meta-device trainable params real CPU storage, so every rank can hold its own
+    adapter draw: expert parallelism shards each rank's own expert adapter, not rank 0's."""
     from torch.distributed.tensor import DTensor
 
     replacements: dict[int, torch.nn.Parameter] = {}
@@ -402,7 +402,7 @@ def materialize_trainable_meta_params(model: torch.nn.Module) -> list[str]:
     if skipped:
         LOG.warning(
             f"{len(skipped)} trainable params are on meta and cannot be materialized on "
-            f"CPU; accelerate's FSDP2 optimizer remap may not reach them: {skipped[:5]}",
+            f"CPU; this rank cannot hold its own values for them: {skipped[:5]}",
             main_process_only=False,
         )
 
@@ -416,8 +416,7 @@ def materialize_trainable_meta_params(model: torch.nn.Module) -> list[str]:
                 module._parameters[attr] = replacements[id(param)]
 
     LOG.info(
-        f"materialized {len(materialized)} trainable meta params on CPU "
-        "for FSDP2 optimizer mapping",
+        f"materialized {len(materialized)} trainable meta params on CPU",
         main_process_only=False,
     )
 

@@ -1215,9 +1215,9 @@ def patch_move_missing_keys_meta_for_fsdp():
     fine-tune (rank-0 real DTensors vs non-rank-0 meta). LoRA/qLoRA carry no base optimizer state,
     so the gather never touches these params.
 
-    Trainable params created after the load (the adapters) must NOT stay on meta on non-rank-0 —
-    accelerate keys its FSDP2 optimizer param remap on ``data_ptr()``, which is 0 for every meta
-    tensor; see ``axolotl.loaders.utils.materialize_trainable_meta_params``."""
+    Trainable params created after the load (the adapters) must NOT stay on meta on non-rank-0:
+    each rank draws its own expert-parallel adapter into them; see
+    ``axolotl.loaders.utils.materialize_trainable_meta_params``."""
     from transformers import PreTrainedModel
     from transformers.integrations import (
         is_deepspeed_zero3_enabled,
