@@ -628,6 +628,31 @@ class TestDPOChatTemplateVision:
         }
         assert "images" not in map_kwargs["remove_columns"]
 
+    def test_default_keeps_tool_arguments_as_json_for_image_datasets(
+        self, qwen3_tokenizer
+    ):
+        call = {"type": "function", "function": {"name": "f", "arguments": '{"a":1}'}}
+        sample = {
+            "messages": [
+                {"role": "user", "content": [{"type": "image"}]},
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "content": "ok"},
+            ],
+            "chosen": {"role": "assistant", "content": "A cat."},
+            "rejected": {"role": "assistant", "content": "A dog."},
+            "images": ["cat.png"],
+        }
+        transform_fn, _ = default(
+            DictDefault(
+                {"chat_template": "qwen3", "datasets": [{"type": "chat_template"}]}
+            )
+        )
+
+        result = transform_fn(sample, tokenizer=qwen3_tokenizer)
+
+        arguments = result["prompt"][1]["tool_calls"][0]["function"]["arguments"]
+        assert json.loads(arguments) == {"a": 1}
+
 
 if __name__ == "__main__":
     unittest.main()

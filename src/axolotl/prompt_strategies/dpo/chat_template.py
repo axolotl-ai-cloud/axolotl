@@ -2,6 +2,7 @@
 DPO prompt strategies for using tokenizer chat templates.
 """
 
+import json
 import os
 from functools import lru_cache, partial
 from typing import Any, Callable
@@ -125,6 +126,19 @@ def split_completions(render, history, responses) -> tuple[str, list[str]]:
     return prompt, [_completion_after_dummy_turn(render, r) for r in responses]
 
 
+def _encode_tool_arguments(messages: list[dict]) -> list[dict]:
+    """Arguments stay JSON strings in conversational rows, so Arrow does not merge
+    every row's argument keys into one struct and fill the gaps with nulls."""
+    for message in messages:
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") or {}
+            if isinstance(function.get("arguments"), dict):
+                function["arguments"] = json.dumps(
+                    function["arguments"], ensure_ascii=False
+                )
+    return messages
+
+
 def _last_message(raw):
     return raw[-1] if isinstance(raw, list) else raw
 
@@ -150,6 +164,7 @@ def default(cfg, dataset_idx=0, **kwargs):
 
         if is_vision_dataset(sample.keys()):
             # TRL renders vision samples with the processor at collate time.
+            _encode_tool_arguments(messages + [chosen, rejected])
             return {"prompt": messages, "chosen": [chosen], "rejected": [rejected]}
 
         prompt, (chosen_text, rejected_text) = split_completions(
@@ -211,6 +226,9 @@ def argilla_chat(
         rejected_response = to_message(rejected_raw[-1])
 
         if is_vision_dataset(sample.keys()):
+            _encode_tool_arguments(
+                chosen_messages + [chosen_response, rejected_response]
+            )
             return {
                 "prompt": chosen_messages,
                 "chosen": [chosen_response],
