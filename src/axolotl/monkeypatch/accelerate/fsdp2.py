@@ -18,12 +18,12 @@ from axolotl.monkeypatch.accelerate.fsdp2_grouping import (
 )
 from axolotl.utils.bench import log_gpu_memory_usage
 from axolotl.utils.fp32_norms import get_fp32_norm_patterns, shard_norms_fp32
-from axolotl.utils.fsdp2_precision import (
+from axolotl.utils.logging import get_logger
+from axolotl.utils.precision.fsdp2 import (
     default_fields,
     plan_override_units,
     resolve_policies,
 )
-from axolotl.utils.logging import get_logger
 
 LOG = get_logger(__name__)
 

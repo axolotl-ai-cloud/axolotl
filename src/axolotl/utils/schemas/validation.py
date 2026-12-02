@@ -15,8 +15,8 @@ from pydantic import (
 from transformers.utils.import_utils import is_torch_npu_available
 
 from axolotl.utils.dict import DictDefault
-from axolotl.utils.fsdp2_precision import root_param_dtype
 from axolotl.utils.logging import get_logger
+from axolotl.utils.precision.fsdp2 import root_param_dtype
 from axolotl.utils.schemas.activation_checkpointing import (
     migrate_legacy_checkpointing_keys,
 )

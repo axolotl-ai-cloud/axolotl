@@ -9,7 +9,7 @@ from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy
 
 from axolotl.utils.config import validate_config
 from axolotl.utils.dict import DictDefault
-from axolotl.utils.fsdp2_precision import module_name, resolve_policies
+from axolotl.utils.precision.fsdp2 import module_name, resolve_policies
 
 BF16, FP32 = torch.bfloat16, torch.float32
 ROOT_FP32_OUT = {"overrides": [{"modules": ["$root"], "output_dtype": "float32"}]}

@@ -76,9 +76,9 @@ from axolotl.utils.fp32_norms import (
     get_fp32_norm_patterns,
     tag_model_fp32_norms,
 )
-from axolotl.utils.fsdp2_precision import policy_mapping
 from axolotl.utils.logging import get_logger
 from axolotl.utils.model_shard_quant import load_sharded_model_quant
+from axolotl.utils.precision.fsdp2 import policy_mapping
 from axolotl.utils.schemas.enums import RLType
 from axolotl.utils.schemas.peft import VALUE_INDEPENDENT_LORA_INIT
 
