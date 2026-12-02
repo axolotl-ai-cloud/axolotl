@@ -413,17 +413,19 @@ def fsdp2_load_full_state_dict(
         else:
             # Non-sharded parameters
             if _accelerator.is_main_process:
-                sharded_param = full_tensor.to(torch.device("cuda"))
+                # NCCL rejects non-contiguous tensors, e.g. an expanded buffer
+                sharded_param = full_tensor.to(_accelerator.device).contiguous()
             else:
                 # broadcast manually
                 sharded_param = torch.empty_like(
                     sharded_meta_param,
-                    device=torch.device("cuda"),
+                    device=_accelerator.device,
                     dtype=sharded_meta_param.dtype,
                 )
             dist.broadcast(sharded_param, src=0)
 
-        if offload_to_cpu:
+        # FSDP's offload policy only moves the parameters it manages back to the device in forward
+        if offload_to_cpu and hasattr(sharded_meta_param, "device_mesh"):
             sharded_param = sharded_param.cpu()
 
         if isinstance(sharded_meta_param, nn.Parameter):
