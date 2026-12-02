@@ -569,6 +569,29 @@ class TestDPODatasetSchema:
         assert ds.model_dump(include=set(fields)) == fields
 
 
+class TestDPOChatTemplateRoles:
+    """Roles outside the role map fail loudly instead of rendering a broken turn."""
+
+    @pytest.mark.parametrize(
+        "message",
+        [{"role": "human", "content": "hi"}, {"content": "hi"}],
+        ids=["unmapped_role", "missing_role"],
+    )
+    def test_default_rejects_unknown_roles(self, qwen3_tokenizer, message):
+        transform_fn, _ = default(
+            DictDefault(
+                {"chat_template": "qwen3", "datasets": [{"type": "chat_template"}]}
+            )
+        )
+        sample = {
+            "messages": [message],
+            "chosen": {"role": "assistant", "content": "Yes"},
+            "rejected": {"role": "assistant", "content": "No"},
+        }
+        with pytest.raises(ValueError, match="roles"):
+            transform_fn(sample, tokenizer=qwen3_tokenizer)
+
+
 class TestDPOChatTemplateVision:
     """Vision samples stay conversational so TRL renders them with the processor."""
 

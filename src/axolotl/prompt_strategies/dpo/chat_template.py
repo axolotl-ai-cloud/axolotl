@@ -64,6 +64,7 @@ def chat_template_setup(cfg, ds_cfg) -> Callable:
     for target, sources in role_map_inv.items():
         for source in sources:
             role_map[source] = target
+    target_roles = set(role_map.values())
 
     def setup(sample, tokenizer):
         chat_template_string = get_chat_template(
@@ -83,9 +84,16 @@ def chat_template_setup(cfg, ds_cfg) -> Callable:
         def to_message(m, role="assistant"):
             if isinstance(m, str):
                 return {"role": role, "content": m}
-            return transform_chat_message(
+            message = transform_chat_message(
                 m, message_property_mappings, role_map, msg_variables
             )
+            if message.get("role") not in target_roles:
+                raise ValueError(
+                    f"Message role {message.get('role')!r} is not one of "
+                    f"{sorted(target_roles)}; map it with `roles` or "
+                    "`message_property_mappings`."
+                )
+            return message
 
         return to_message, render
 
