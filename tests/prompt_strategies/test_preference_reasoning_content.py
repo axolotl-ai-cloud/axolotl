@@ -138,3 +138,32 @@ def test_orpo_argilla_keeps_reasoning_after_thinking_generation_prompt(
         sample["chosen"], chat_template=get_chat_template("qwen3"), tokenize=False
     )
     assert out["prompt"] + out["chosen"] == rendered.rstrip()
+
+
+def test_orpo_argilla_passes_chat_template_kwargs(qwen3_tokenizer):
+    from axolotl.prompt_strategies.orpo.chat_template import argilla
+    from axolotl.utils.dict import DictDefault
+
+    transform, _ = argilla(
+        DictDefault(
+            {
+                "chat_template": "qwen3",
+                "chat_template_kwargs": {"enable_thinking": False},
+                "datasets": [{"path": "x"}],
+            }
+        )
+    )
+    sample = {
+        "chosen": [
+            {"role": "user", "content": "2+2?"},
+            {"role": "assistant", "content": "4"},
+        ],
+        "rejected": [
+            {"role": "user", "content": "2+2?"},
+            {"role": "assistant", "content": "5"},
+        ],
+    }
+    out = transform(sample, tokenizer=qwen3_tokenizer)
+
+    assert out["prompt"].endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    assert out["chosen"] == "4<|im_end|>"
