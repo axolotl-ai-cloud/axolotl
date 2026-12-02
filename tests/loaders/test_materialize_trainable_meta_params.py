@@ -1,11 +1,10 @@
 """Regression tests for ``materialize_trainable_meta_params``.
 
 With ``fsdp_config.cpu_ram_efficient_loading`` under LoRA, non-rank-0 base params stay on
-meta and PEFT lands the freshly created adapter params there too. accelerate's
-``Accelerator._prepare_fsdp2`` then remaps the optimizer's params onto the new sharded
-DTensors by ``data_ptr()``, and every meta tensor reports 0 — so on those ranks every
-optimizer slot collapses onto one param and their LoRA shards never get stepped, leaving
-exactly ``1/world_size`` of each ``lora_B``'s rows nonzero in the saved adapter.
+meta and PEFT lands the freshly created adapter params there too. accelerate before 1.16
+remapped the optimizer's params onto the new sharded DTensors by ``data_ptr()``, which is 0
+for every meta tensor, so on those ranks every optimizer slot collapsed onto one param and
+their LoRA shards never got stepped.
 """
 
 import os
@@ -88,17 +87,13 @@ def test_second_call_is_a_no_op():
     assert materialize_trainable_meta_params(model) == []
 
 
-def test_data_ptr_keys_collide_on_meta_and_separate_after():
-    """Pins the accelerate mechanism the helper works around."""
+def test_accelerate_keys_meta_params_apart():
+    """accelerate >= 1.16 matches meta params to their sharded replacements by identity, so
+    the optimizer remap no longer collapses them; materializing keeps the keys apart too."""
     model = _NestedMetaAdapter()
 
     before = _accelerate_data_ptr_keys(model)
-    assert before["lora_A.weight"] == before["lora_B.weight"] == 0, (
-        "accelerate's Accelerator._prepare_fsdp2 keys its FSDP2 optimizer param remap on "
-        f"data_ptr(), and every meta tensor reports 0 — got {before}. If this assertion "
-        "fails, accelerate fixed the collision upstream and "
-        "materialize_trainable_meta_params may be droppable."
-    )
+    assert before["lora_A.weight"] != before["lora_B.weight"]
 
     assert sorted(materialize_trainable_meta_params(model)) == [
         "lora_A.weight",
@@ -106,11 +101,7 @@ def test_data_ptr_keys_collide_on_meta_and_separate_after():
     ]
 
     after = _accelerate_data_ptr_keys(model)
-    assert after["lora_A.weight"] != after["lora_B.weight"], (
-        "each trainable param needs its own data_ptr() once materialized on CPU — "
-        f"got {after}. accelerate's data_ptr-keyed FSDP2 optimizer remap otherwise maps "
-        "every slot onto the same param and those ranks' LoRA shards are never stepped."
-    )
+    assert after["lora_A.weight"] != after["lora_B.weight"]
     assert 0 not in after.values()
 
 
