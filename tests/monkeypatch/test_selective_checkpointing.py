@@ -1844,3 +1844,129 @@ class TestCachedDecisions:
         assert isinstance(recompute_mode(), selective_checkpointing._StackedContext)
         state.warned_dead_saves = True
         assert type(recompute_mode()) is torch.utils.checkpoint._CachedTorchDispatchMode
+
+
+class TestConfinedRegions:
+    """With an empty save list and every registered save confined to modules, the SAC
+    modes run only inside those modules and save exactly what full-region modes save."""
+
+    @pytest.fixture(autouse=True)
+    def _clean_registry(self):
+        selective_checkpointing.clear_registered_saves()
+        yield
+        selective_checkpointing.clear_registered_saves()
+
+    @staticmethod
+    def _recorded_run(model, monkeypatch, scoped):
+        decisions = []
+        build = selective_checkpointing.build_sac_policy
+
+        def recording_policy(*args, **kwargs):
+            policy = build(*args, **kwargs)
+
+            def spy(ctx, op, *a, **k):
+                result = policy(ctx, op, *a, **k)
+                decisions.append((selective_checkpointing._op_name(op), result))
+                return result
+
+            spy.observes_recompute = policy.observes_recompute
+            return spy
+
+        monkeypatch.setattr(
+            selective_checkpointing, "build_sac_policy", recording_policy
+        )
+        if not scoped:
+            monkeypatch.setattr(
+                selective_checkpointing, "_scoped_contexts", lambda contexts: None
+            )
+        grads = _run_stack(model, model.hidden, "cpu", build_sac_context_fn(save=[]))
+        monkeypatch.undo()
+        return decisions, grads
+
+    def test_same_saves_as_full_region_modes(self, monkeypatch):
+        torch.manual_seed(0)
+        model = _RoutedStack()
+        routers = [layer.router for layer in model.layers]
+        selective_checkpointing.register_mandatory_save(
+            ops={"aten::topk", "aten::mm"}, within=routers
+        )
+        assert selective_checkpointing._confined_scope() == routers
+        baseline = _run_stack(model, model.hidden, "cpu")
+        full, full_grads = self._recorded_run(model, monkeypatch, scoped=False)
+        scoped, scoped_grads = self._recorded_run(model, monkeypatch, scoped=True)
+
+        def saved(decisions):
+            return [d for d in decisions if d[1] != CheckpointPolicy.PREFER_RECOMPUTE]
+
+        assert saved(scoped) == saved(full)
+        assert {name for name, _ in saved(scoped)} == {"aten::topk", "aten::mm"}
+        # only the routers' ops pass through the modes
+        assert len(scoped) < len(full) / 3
+        _assert_grads_match(baseline, full_grads)
+        _assert_grads_match(baseline, scoped_grads)
+        assert not selective_checkpointing._SCOPED_REGIONS
+        assert not torch.utils._python_dispatch._get_current_dispatch_mode_stack()
+
+    def test_two_scope_modules_per_region(self, monkeypatch):
+        """The recompute mode is entered once per scope module: its op counters must
+        carry over, or the second module replays the first one's cached outputs."""
+
+        class _TwoRouterLayer(torch.nn.Module):
+            def __init__(self, hidden=32):
+                super().__init__()
+                self.first = _Router(hidden, 4)
+                self.mid = torch.nn.Linear(hidden, hidden)
+                self.second = _Router(hidden, 4)
+
+            def forward(self, x):
+                a = self.first(x)
+                x = self.mid(x) * a.sum(-1, keepdim=True)
+                b = self.second(x)
+                return x * b.sum(-1, keepdim=True)
+
+        torch.manual_seed(0)
+        model = _RoutedStack()
+        model.layers = torch.nn.ModuleList([_TwoRouterLayer(), _TwoRouterLayer()])
+        scopes = [
+            module for layer in model.layers for module in (layer.first, layer.second)
+        ]
+        selective_checkpointing.register_mandatory_save(
+            ops={"aten::topk", "aten::mm"}, within=scopes
+        )
+        baseline = _run_stack(model, model.hidden, "cpu")
+        full, full_grads = self._recorded_run(model, monkeypatch, scoped=False)
+        scoped, scoped_grads = self._recorded_run(model, monkeypatch, scoped=True)
+        saved = [d for d in scoped if d[1] != CheckpointPolicy.PREFER_RECOMPUTE]
+        assert saved == [d for d in full if d[1] != CheckpointPolicy.PREFER_RECOMPUTE]
+        assert len(saved) == 8  # topk and the gate's mm in four routers
+        _assert_grads_match(baseline, full_grads)
+        _assert_grads_match(baseline, scoped_grads)
+
+    @pytest.mark.parametrize(
+        "register",
+        [
+            dict(ops={"aten::topk"}),
+            dict(cpu_copies=True),
+        ],
+    )
+    def test_unconfined_save_keeps_full_region_modes(self, register):
+        torch.manual_seed(0)
+        model = _RoutedStack()
+        selective_checkpointing.register_mandatory_save(
+            ops={"aten::topk"}, within=[layer.router for layer in model.layers]
+        )
+        selective_checkpointing.register_mandatory_save(**register)
+        assert selective_checkpointing._confined_scope() is None
+        forward, _ = build_sac_context_fn(save=[])()
+        assert isinstance(forward, torch.utils.checkpoint._CachingTorchDispatchMode)
+
+    def test_save_list_keeps_full_region_modes(self):
+        torch.manual_seed(0)
+        model = _RoutedStack()
+        selective_checkpointing.register_mandatory_save(
+            ops={"aten::topk"}, within=[layer.router for layer in model.layers]
+        )
+        forward, _ = build_sac_context_fn(save=["attention"])()
+        assert isinstance(forward, torch.utils.checkpoint._CachingTorchDispatchMode)
+        forward, _ = build_sac_context_fn(save=[])()
+        assert isinstance(forward, selective_checkpointing._ScopedRegion)

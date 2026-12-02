@@ -203,7 +203,9 @@ forward and the recompute, so on a slow host or a small model that overhead can 
 saved attention. Most of it is torch's: its two selective-checkpoint dispatch modes add about
 8–10 µs per op on a 24-core x86 host, and Axolotl's policy, which decides each op once and reuses
 the decision, adds 1–2 µs on top. A layer with about 100 ops pays that twice per checkpointed
-step.
+step. With `save: []` and no `save_modules` / `save_matmul_min_k`, when every save a plugin
+registers is confined to modules (expert parallelism's MoE blocks), the modes run only while those
+modules execute and the rest of the layer is recomputed without them.
 
 This runs eagerly (no `torch.compile`) via torch's selective-checkpoint policy API. Ops are matched
 at the dispatcher level: SDPA and flash-attention are matched out of the box, and custom kernels
@@ -315,7 +317,7 @@ Plugins can register ops that every selective-checkpoint policy saves, ahead of 
 rules, through `axolotl.monkeypatch.selective_checkpointing`. `register_mandatory_save` is for
 correctness: ops whose recompute would diverge from the forward, such as a router's `topk` whose
 near-ties would re-route tokens, or a device-to-host copy that sizes a collective and would
-re-sync. Their outputs are cloned for the forward so an in-place edit (a router normalising its
+re-sync; `within=` confines a save to some modules' forwards. Their outputs are cloned for the forward so an in-place edit (a router normalising its
 `topk` weights) cannot corrupt the cached copy. `register_preferred_save` only trades memory for
 skipping an expensive recompute. FSDP2's checkpoint wrapper (`implementation: fsdp`) applies
 registered saves on its own; under transformers' checkpointing without `selective`, a plugin
