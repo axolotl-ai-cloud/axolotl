@@ -319,7 +319,10 @@ re-sync. Their outputs are cloned for the forward so an in-place edit (a router 
 `topk` weights) cannot corrupt the cached copy. `register_preferred_save` only trades memory for
 skipping an expensive recompute. FSDP2's checkpoint wrapper (`implementation: fsdp`) applies
 registered saves on its own; under transformers' checkpointing without `selective`, a plugin
-installs them with `apply_selective_checkpointing(model, save=[])`.
+installs them with `apply_selective_checkpointing(model, save=[])`. Expert parallelism does this
+for the `torch` backend and optmoe's peer `dispatch` mode. optmoe's fused mode registers its
+saves (the router `topk` and the fused MoE output) only when `selective` is set and otherwise
+checkpoints plainly; see the expert parallelism integration's README.
 
 ### Enabling Layer Offloading
 

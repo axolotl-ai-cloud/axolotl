@@ -2373,7 +2373,7 @@ class ModelCompatibilityValidationMixin:
         backend = self._resolved_expert_parallel_backend()
         if backend not in ("torch", "optmoe"):
             return self
-        # recompute has to replay the forward's routing through a SAC policy
+        # recompute has to replay the forward's routing (reentrant runs it under no_grad)
         checkpointing = self.activation_checkpointing
         if checkpointing.enabled and checkpointing.reentrant:
             raise ValueError(

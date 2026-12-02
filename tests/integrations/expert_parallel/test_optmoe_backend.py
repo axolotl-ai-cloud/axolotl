@@ -733,8 +733,6 @@ class TestModelFallback:
     def test_supported_model_keeps_backend(
         self, optmoe_package, cuda_capability, capability
     ):
-        from axolotl.monkeypatch.selective_checkpointing import has_registered_saves
-
         cuda_capability(capability)
         cfg = _cfg()
         plugin = ExpertParallelPlugin()
@@ -746,7 +744,136 @@ class TestModelFallback:
         assert plugin._optmoe_geometry == plugin_mod.OptMoEGeometry(
             num_experts=4, hidden=512, intermediate=1024, top_k=2, activation_clamp=None
         )
+
+
+def _gc_model():
+    """A model whose checkpointing enable method SAC can wrap."""
+    model = _qwen3_model()
+    model.gradient_checkpointing_enable = lambda gradient_checkpointing_kwargs=None: (
+        None
+    )
+    return model
+
+
+def _sac_installed(model) -> bool:
+    return getattr(model.gradient_checkpointing_enable, "_axolotl_sac", False)
+
+
+class TestCheckpointingDefault:
+    """Fused optmoe recomputes plainly unless ``selective`` is configured; the peer
+    dispatch mode keeps the policy that replays its host counts."""
+
+    @staticmethod
+    def _run(cfg, monkeypatch):
+        monkeypatch.setattr(
+            ExpertParallelPlugin, "_resolve_ep_group", staticmethod(lambda cfg: None)
+        )
+        model = _gc_model()
+        plugin = ExpertParallelPlugin()
+        plugin.post_model_build(cfg, model)
+        plugin.post_model_load(cfg, model)
+        return model
+
+    @pytest.mark.parametrize(
+        "checkpointing,saves",
+        [
+            ({"enabled": True}, False),
+            ({"enabled": True, "implementation": "fsdp"}, False),
+            ({"enabled": False}, False),
+            ({"enabled": True, "selective": {}}, True),
+            ({"enabled": True, "selective": {"save": []}}, True),
+            ({"enabled": True, "implementation": "fsdp", "selective": {}}, True),
+            (
+                {
+                    "enabled": True,
+                    "selective": {"save": ["attention"]},
+                    "offload": {"selective": "cpu"},
+                },
+                True,
+            ),
+        ],
+    )
+    def test_fused_mode(
+        self, optmoe_package, cuda_capability, monkeypatch, checkpointing, saves
+    ):
+        from torch.utils.checkpoint import CheckpointPolicy
+
+        from axolotl.monkeypatch.selective_checkpointing import (
+            has_registered_saves,
+            registered_save_policy,
+        )
+
+        cfg = _cfg(activation_checkpointing=checkpointing)
+        model = self._run(cfg, monkeypatch)
+        assert cfg.expert_parallel_optmoe_mode == "fused"
+        # an explicit `selective` is installed by the model loader, never the plugin
+        assert not _sac_installed(model)
+        # FSDP2's checkpoint wrapper installs a policy exactly when saves are registered
+        assert has_registered_saves() is saves
+        expected = CheckpointPolicy.MUST_SAVE if saves else None
+        for name in ("optmoe::persistent_forward", "optmoe::lora_forward"):
+            op = SimpleNamespace(name=lambda name=name: name)
+            assert registered_save_policy(op, {}) == expected
+        assert ExpertParallelPlugin._optmoe_fused_plain_checkpointing(cfg) is not saves
+
+    @pytest.mark.parametrize(
+        "checkpointing,installed",
+        [
+            ({"enabled": True}, True),
+            ({"enabled": True, "implementation": "fsdp"}, False),
+            ({"enabled": True, "selective": {}}, False),
+            ({"enabled": False}, False),
+        ],
+    )
+    def test_dispatch_mode_keeps_the_required_policy(
+        self, optmoe_package, cuda_capability, monkeypatch, checkpointing, installed
+    ):
+        from axolotl.monkeypatch.selective_checkpointing import has_registered_saves
+
+        cfg = _cfg(
+            expert_parallel_optmoe_mode="dispatch",
+            activation_checkpointing=checkpointing,
+        )
+        model = self._run(cfg, monkeypatch)
+        assert cfg.expert_parallel_optmoe_mode == "dispatch"
+        assert _sac_installed(model) is installed
         assert has_registered_saves()
+        assert not ExpertParallelPlugin._optmoe_fused_plain_checkpointing(cfg)
+
+    def test_torch_backend_is_not_affected(self):
+        cfg = _cfg(expert_parallel_backend="torch")
+        assert not ExpertParallelPlugin._optmoe_fused_plain_checkpointing(cfg)
+        model = _gc_model()
+        ExpertParallelPlugin._install_required_checkpoint_policy(cfg, model)
+        assert _sac_installed(model)
+
+    @pytest.mark.parametrize(
+        "legacy,plain",
+        [
+            ({"gradient_checkpointing": True}, True),
+            ({"gradient_checkpointing": True, "selective_checkpointing": True}, False),
+            (
+                {
+                    "gradient_checkpointing": True,
+                    "selective_checkpointing": {"save": ["attention"]},
+                },
+                False,
+            ),
+        ],
+    )
+    def test_legacy_keys(self, optmoe_package, legacy, plain):
+        from axolotl.utils.schemas.activation_checkpointing import (
+            ActivationCheckpointingConfig,
+            migrate_legacy_checkpointing_keys,
+        )
+
+        data = dict(legacy)
+        migrate_legacy_checkpointing_keys(data)
+        block = data["activation_checkpointing"]
+        if isinstance(block, dict):
+            block = ActivationCheckpointingConfig.model_validate(block).model_dump()
+        cfg = _cfg(activation_checkpointing=block)
+        assert ExpertParallelPlugin._optmoe_fused_plain_checkpointing(cfg) is plain
 
 
 class TestRuntimeLifecycle:
@@ -772,7 +899,6 @@ class TestRuntimeLifecycle:
         ],
     )
     def test_built_once_and_destroyed(self, monkeypatch, optmoe_package, extra, tokens):
-        from torch.utils.checkpoint import CheckpointPolicy
 
         from axolotl.monkeypatch.selective_checkpointing import registered_save_policy
 
@@ -792,7 +918,8 @@ class TestRuntimeLifecycle:
         }
         assert experts_fn.get_optmoe_runtime() is runtime
         op = SimpleNamespace(name=lambda: "optmoe::persistent_forward")
-        assert registered_save_policy(op, {}) == CheckpointPolicy.MUST_SAVE
+        # plain checkpointing by default: nothing to save
+        assert registered_save_policy(op, {}) is None
 
         plugin.post_model_load(cfg, torch.nn.Linear(2, 2))
         assert len(_FakeRuntime.instances) == 1

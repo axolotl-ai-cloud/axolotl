@@ -279,7 +279,12 @@ class TestState:
 
         from axolotl.monkeypatch.selective_checkpointing import registered_save_policy
 
-        self._built(cuda_capability, monkeypatch, _qwen3_model())
+        self._built(
+            cuda_capability,
+            monkeypatch,
+            _qwen3_model(),
+            activation_checkpointing={"enabled": True, "selective": {}},
+        )
         for name in ("optmoe::lora_forward", "optmoe::nvfp4_lora_forward"):
             op = SimpleNamespace(name=lambda name=name: name)
             assert registered_save_policy(op, {}) == CheckpointPolicy.MUST_SAVE
