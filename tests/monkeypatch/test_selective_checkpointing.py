@@ -1586,7 +1586,7 @@ class TestHigherOrderOps:
             selective_checkpointing.register_mandatory_save(ops={"aten::mul"})
         seen: dict[str, list[str]] = {"forward": [], "recompute": []}
         for cls, key in (
-            (selective_checkpointing._MandatorySaveCloner, "forward"),
+            (selective_checkpointing._CloningCachingMode, "forward"),
             (selective_checkpointing._RecomputeObserver, "recompute"),
         ):
             orig = cls.__torch_dispatch__
@@ -1598,7 +1598,10 @@ class TestHigherOrderOps:
             monkeypatch.setattr(cls, "__torch_dispatch__", spy)
 
         state = SacPolicyState()
-        context_fn = build_sac_context_fn(["attention"], state=state)
+        # a rule that never matches keeps the recompute observer installed
+        context_fn = build_sac_context_fn(
+            ["attention"], state=state, save_matmul_min_k=1 << 30
+        )
         inputs = make_inputs()
         checkpoint(
             block, *inputs, use_reentrant=False, context_fn=context_fn
@@ -1613,6 +1616,7 @@ class TestHigherOrderOps:
     def test_modes_opt_into_higher_order_ops(self):
         for cls in (
             selective_checkpointing._MandatorySaveCloner,
+            selective_checkpointing._CloningCachingMode,
             selective_checkpointing._RecomputeObserver,
         ):
             assert cls.supports_higher_order_operators is True
@@ -1625,3 +1629,218 @@ def test_attention_group_includes_torch_varlen_custom_op():
     from axolotl.monkeypatch.selective_checkpointing import _aten_attention_ops
 
     assert torch.ops.torch_attn._varlen_attn.default in _aten_attention_ops()
+
+
+class _Router(torch.nn.Module):
+    def __init__(self, hidden, experts):
+        super().__init__()
+        self.gate = torch.nn.Linear(hidden, experts, bias=False)
+
+    def forward(self, x):
+        weights, _ = torch.topk(self.gate(x).softmax(-1), 2, dim=-1)
+        weights /= weights.sum(-1, keepdim=True)
+        return weights
+
+
+class _RoutedLayer(torch.nn.Module):
+    """Attention, a router whose ``topk`` values are normalised in place, a device copy
+    and two projections: every kind of decision the policy makes."""
+
+    def __init__(self, hidden=32, inter=64, experts=4):
+        super().__init__()
+        self.qkv = torch.nn.Linear(hidden, 3 * hidden, bias=False)
+        self.router = _Router(hidden, experts)
+        self.up = torch.nn.Linear(hidden, inter, bias=False)
+        self.down = torch.nn.Linear(inter, hidden)
+
+    def forward(self, x):
+        q, k, v = self.qkv(x).chunk(3, dim=-1)
+        x = x + F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        weights = self.router(x)
+        # a topk outside the router stays unsaved under a scoped registration
+        torch.topk(x, 1, dim=-1)
+        scale = weights.sum(-1, keepdim=True).to(device="cpu", dtype=torch.float64)
+        h = self.down(F.silu(self.up(x)))
+        return x + h * scale.to(x.dtype)
+
+
+class _RoutedStack(torch.nn.Module):
+    def __init__(self, n_layers=2, hidden=32):
+        super().__init__()
+        self.hidden = hidden
+        self.layers = torch.nn.ModuleList(
+            [_RoutedLayer(hidden) for _ in range(n_layers)]
+        )
+
+    def forward(self, x, context_fn=None):
+        for layer in self.layers:
+            if context_fn is None:
+                x = layer(x)
+            else:
+                x = checkpoint(layer, x, use_reentrant=False, context_fn=context_fn)
+        return x
+
+
+class TestCachedDecisions:
+    """The per-op caches must not change a single decision, so SAC saves the same
+    tensors as when every call was inspected afresh."""
+
+    CASES = {
+        "attention_and_scoped_topk": dict(
+            save=["attention"], mandatory=dict(ops={"aten::topk"}, scoped=True)
+        ),
+        "registered_only": dict(
+            save=[],
+            mandatory=dict(ops={"aten::topk"}, cpu_copies=True),
+            preferred={"aten::_softmax"},
+        ),
+        "save_list_and_rules": dict(
+            save=["aten::addmm"],
+            save_modules=["up"],
+            save_matmul_min_k=64,
+            mandatory=dict(ops={"aten::topk"}, scoped=True),
+        ),
+    }
+
+    SAVED = {
+        "attention_and_scoped_topk": {
+            "aten::topk",
+            "aten::_scaled_dot_product_flash_attention_for_cpu",
+        },
+        "registered_only": {"aten::topk", "aten::_to_copy", "aten::_softmax"},
+        "save_list_and_rules": {"aten::topk", "aten::addmm", "aten::mm"},
+    }
+
+    @pytest.fixture(autouse=True)
+    def _clean_registry(self):
+        selective_checkpointing.clear_registered_saves()
+        yield
+        selective_checkpointing.clear_registered_saves()
+
+    @staticmethod
+    def _register(model, mandatory=None, preferred=None):
+        mandatory = dict(mandatory or {})
+        if mandatory.pop("scoped", False):
+            mandatory["within"] = [layer.router for layer in model.layers]
+        if mandatory:
+            selective_checkpointing.register_mandatory_save(**mandatory)
+        if preferred:
+            selective_checkpointing.register_preferred_save(ops=preferred)
+
+    @staticmethod
+    def _recording_context_fn(policy, decisions):
+        def spy(ctx, op, *args, **kwargs):
+            result = policy(ctx, op, *args, **kwargs)
+            decisions.append((selective_checkpointing._op_name(op), result))
+            return result
+
+        def context_fn():
+            return selective_checkpointing.wrap_sac_contexts(
+                torch.utils.checkpoint.create_selective_checkpoint_contexts(spy), spy
+            )
+
+        return context_fn
+
+    @pytest.mark.parametrize("case", sorted(CASES))
+    def test_same_decisions_as_uncached(self, case):
+        spec = dict(self.CASES[case])
+        rules = {
+            key: spec.pop(key)
+            for key in ("save_modules", "save_matmul_min_k")
+            if key in spec
+        }
+        save = spec.pop("save")
+        torch.manual_seed(0)
+        model = _RoutedStack()
+        self._register(model, **spec)
+        state = SacPolicyState()
+        if rules.get("save_modules"):
+            install_module_scope_hooks(model, state, rules["save_modules"])
+        baseline = _run_stack(model, model.hidden, "cpu")
+
+        cached, fresh = [], []
+        policy = build_sac_policy(save, state, **rules)
+
+        def uncached(ctx, op, *args, **kwargs):
+            # a policy built per call, with the registry cache emptied, inspects
+            # every call as the pre-cache implementation did
+            selective_checkpointing._registered_decisions.clear()
+            return build_sac_policy(save, state, **rules)(ctx, op, *args, **kwargs)
+
+        actual = _run_stack(
+            model, model.hidden, "cpu", self._recording_context_fn(policy, cached)
+        )
+        reference = _run_stack(
+            model, model.hidden, "cpu", self._recording_context_fn(uncached, fresh)
+        )
+        assert cached == fresh
+        saved = {
+            name
+            for name, result in cached
+            if result != CheckpointPolicy.PREFER_RECOMPUTE
+        }
+        assert saved == self.SAVED[case]
+        _assert_grads_match(baseline, actual)
+        _assert_grads_match(baseline, reference)
+
+    def test_registration_invalidates_cached_decisions(self):
+        topk = torch.ops.aten.topk.default
+        assert selective_checkpointing.registered_save_policy(topk, {}) is None
+        selective_checkpointing.register_mandatory_save(ops={"aten::topk"})
+        assert (
+            selective_checkpointing.registered_save_policy(topk, {})
+            == CheckpointPolicy.MUST_SAVE
+        )
+        selective_checkpointing.clear_registered_saves()
+        assert selective_checkpointing.registered_save_policy(topk, {}) is None
+        selective_checkpointing.register_preferred_save(ops={"aten::topk"})
+        assert (
+            selective_checkpointing.registered_save_policy(topk, {})
+            == CheckpointPolicy.PREFER_SAVE
+        )
+
+    def test_cpu_copy_and_scope_stay_per_call(self):
+        copy = torch.ops.aten._to_copy.default
+        selective_checkpointing.register_mandatory_save(cpu_copies=True)
+        policy = selective_checkpointing.registered_save_policy
+        assert (
+            policy(copy, {"device": torch.device("cpu")}) == CheckpointPolicy.MUST_SAVE
+        )
+        assert policy(copy, {"dtype": torch.float64}) is None
+
+        router = torch.nn.Identity()
+        selective_checkpointing.register_mandatory_save(
+            ops={"aten::topk"}, within=[router]
+        )
+        topk = torch.ops.aten.topk.default
+        assert policy(topk, {}) is None
+        scope = selective_checkpointing._MANDATORY_SAVES.scoped[0]
+        scope.depth += 1
+        assert policy(topk, {}) == CheckpointPolicy.MUST_SAVE
+        scope.depth -= 1
+        assert policy(topk, {}) is None
+
+    def test_one_forward_mode_with_mandatory_saves(self):
+        selective_checkpointing.register_mandatory_save(ops={"aten::topk"})
+        policy = build_sac_policy([], SacPolicyState())
+        forward, recompute = selective_checkpointing.wrap_sac_contexts(
+            torch.utils.checkpoint.create_selective_checkpoint_contexts(policy), policy
+        )
+        assert type(forward) is selective_checkpointing._CloningCachingMode
+        # no rules: nothing reads recomputed ops, so no observer either
+        assert type(recompute) is torch.utils.checkpoint._CachedTorchDispatchMode
+
+    def test_observer_only_while_rule_diagnostics_are_open(self):
+        state = SacPolicyState()
+        policy = build_sac_policy([], state, save_matmul_min_k=64)
+
+        def recompute_mode():
+            _, recompute = selective_checkpointing.wrap_sac_contexts(
+                torch.utils.checkpoint.create_selective_checkpoint_contexts(policy),
+                policy,
+            )
+            return recompute
+
+        assert isinstance(recompute_mode(), selective_checkpointing._StackedContext)
+        state.warned_dead_saves = True
+        assert type(recompute_mode()) is torch.utils.checkpoint._CachedTorchDispatchMode
