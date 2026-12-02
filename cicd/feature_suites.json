@@ -196,6 +196,7 @@
         "tests/e2e/multigpu/test_fsdp2_checkpoint_assembly.py",
         "tests/e2e/multigpu/test_fsdp2_fp32_norms.py",
         "tests/e2e/multigpu/test_fsdp2_lora_kernels.py",
+        "tests/e2e/multigpu/test_fsdp2_mixed_precision_policy.py",
         "tests/e2e/multigpu/test_fsdp2_rl_lora_fp32_gradients.py",
         "tests/e2e/multigpu/test_fsdp2_sharded_adapter_save.py",
         "tests/e2e/multigpu/test_gemma3.py",

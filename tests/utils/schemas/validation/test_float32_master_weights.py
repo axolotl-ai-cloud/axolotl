@@ -200,6 +200,43 @@ class TestFloat32CutCrossEntropy:
         cfg = _validate_with_plugins(cfg)
         assert cfg.cut_cross_entropy is True
 
+    @pytest.mark.parametrize(
+        "policy, rejected",
+        [
+            ({"overrides": [{"modules": ["$root"], "output_dtype": "float32"}]}, False),
+            ({"param_dtype": "bfloat16"}, False),
+            ({"param_dtype": "float32"}, True),
+            ({"param_dtype": "native"}, True),
+            (
+                {
+                    "param_dtype": "bfloat16",
+                    "overrides": [{"modules": ["$root"], "param_dtype": "float32"}],
+                },
+                True,
+            ),
+        ],
+    )
+    def test_policy_mapping_root_param_dtype(self, min_base_cfg, policy, rejected):
+        fsdp = {
+            **FSDP2,
+            "fsdp_config": {**FSDP2["fsdp_config"], "mixed_precision_policy": policy},
+        }
+        cfg = (
+            DictDefault(
+                bf16=True,
+                float32=True,
+                cut_cross_entropy=True,
+                plugins=CCE_PLUGIN,
+                **fsdp,
+            )
+            | min_base_cfg
+        )
+        if rejected:
+            with pytest.raises(ValueError, match="same half dtype"):
+                _validate_with_plugins(cfg)
+        else:
+            _validate_with_plugins(cfg)
+
 
 GPU_CAPS = {
     "compute_capability": "sm_90",

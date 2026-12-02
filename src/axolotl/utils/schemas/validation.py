@@ -4,7 +4,7 @@ import fnmatch
 import json
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +15,7 @@ from pydantic import (
 from transformers.utils.import_utils import is_torch_npu_available
 
 from axolotl.utils.dict import DictDefault
+from axolotl.utils.fsdp2_precision import root_param_dtype
 from axolotl.utils.logging import get_logger
 from axolotl.utils.schemas.activation_checkpointing import (
     migrate_legacy_checkpointing_keys,
@@ -580,11 +581,15 @@ class TrainingValidationMixin:
             return data
         fsdp_config = data.get("fsdp_config") or {}
         # the `fsdp_` prefix is stripped by another validator, which may not have run yet
-        policy = str(
+        policy = (
             fsdp_config.get("mixed_precision_policy")
             or fsdp_config.get("fsdp_mixed_precision_policy")
             or ""
-        ).lower()
+        )
+        if isinstance(policy, Mapping):
+            dtype = root_param_dtype(policy)
+            policy = {"bfloat16": "bf16", "float16": "fp16", None: ""}.get(dtype, dtype)
+        policy = str(policy).lower()
         half_param_dtype = policy in ("bf16", "fp16") or (
             policy == "" and (data.get("bf16") is True or data.get("fp16") is True)
         )
