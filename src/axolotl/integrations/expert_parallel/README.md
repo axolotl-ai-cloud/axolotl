@@ -63,7 +63,7 @@ fsdp_config:
   state_dict_type: FULL_STATE_DICT
 ```
 
-Install the package with `pip install axolotl[optmoe]` (or `pip install optmoe`), then its compiled kernel extension with `python -m optmoe.install_kernels`, which fetches the wheel for this Python, torch and CUDA version or builds it from source. The `dispatch` mode needs only the package itself (Triton kernels and torch symmetric memory, no kernel extension).
+Install the package with `pip install 'axolotl[optmoe]'` (or `pip install optmoe`), then its compiled kernel extension with `python -m optmoe.install_kernels`, which fetches the wheel for this Python, torch and CUDA version or builds it from source. The `dispatch` mode needs only the package itself (Triton kernels and torch symmetric memory, no kernel extension).
 
 #### Fused mode
 
