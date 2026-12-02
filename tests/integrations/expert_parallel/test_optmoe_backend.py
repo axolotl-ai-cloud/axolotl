@@ -712,6 +712,46 @@ class TestModelFallback:
         )
         assert not plugin_mod._apply_gate_is_plain(experts)
 
+    @staticmethod
+    def _with_gate(experts, name, apply_gate, limit=7.0):
+        experts.__class__ = type(name, (type(experts),), {"_apply_gate": apply_gate})
+        experts.limit = limit
+        return experts
+
+    def test_clamp_before_activation_keeps_its_clamp(self):
+        def _apply_gate(self, gate_up):
+            gate, up = gate_up.chunk(2, dim=-1)
+            gate = gate.clamp(max=self.limit)
+            up = up.clamp(min=-self.limit, max=self.limit)
+            return self.act_fn(gate) * up
+
+        experts = self._with_gate(
+            _qwen3_model().mlp.experts, "ClampBeforeExperts", _apply_gate
+        )
+        assert ExpertParallelPlugin._expert_activation(experts) == ("silu", 7.0, None)
+
+    def test_clamp_after_activation_is_refused(self):
+        # Step3p7Experts._apply_gate (and limit_after_act experts)
+        def _apply_gate(self, gate_up):
+            gate, up = gate_up.chunk(2, dim=-1)
+            gate = self.act_fn(gate)
+            gate = gate.clamp(max=self.limit)
+            up = up.clamp(min=-self.limit, max=self.limit)
+            return gate * up
+
+        experts = self._with_gate(
+            _qwen3_model().mlp.experts, "ClampAfterExperts", _apply_gate
+        )
+        activation, clamp, reason = ExpertParallelPlugin._expert_activation(experts)
+        assert activation == "custom" and clamp is None
+        assert "clamped gate" in reason
+
+    def test_limit_the_gate_ignores_is_refused(self):
+        experts = _qwen3_model().mlp.experts
+        experts.limit = 7.0
+        activation, _, reason = ExpertParallelPlugin._expert_activation(experts)
+        assert activation == "custom" and "clamped gate" in reason
+
     def test_missing_kernel_extension_takes_the_dispatch_mode(
         self, optmoe_package, cuda_capability, monkeypatch
     ):
