@@ -49,6 +49,11 @@ uv pip install kernels "nvidia-cutlass-dsl==4.6.0" "apache-tvm-ffi>=0.1.10,<0.2"
 
 **Note:** Blackwell support is in upstream beta. On Blackwell GPUs Axolotl automatically sets `USE_QUACK_GEMM=1` to enable the Blackwell kernels.
 
+**Hub kernel version.** Transformers 5.25.1 loads kernel version 4 of `kernels-community/sonic-moe`
+(5.25.0 loaded the `ep-support` branch). 5.25.1 writes that as `revision: 4`, which `kernels`
+rejects because a revision must be a string, so when SonicMoE is enabled Axolotl rewrites the
+entry to `version: 4`, matching transformers main.
+
 **cutlass-dsl 4.8 with the hub kernel.** The `kernels-community/sonic-moe` `ep-support` build
 (90d2076) vendors quack 0.6.1, which calls `nvvm.mbarrier_arrive(None, addr, ...)` with the
 result type as the first positional argument. cutlass-dsl 4.8 made the result type the
