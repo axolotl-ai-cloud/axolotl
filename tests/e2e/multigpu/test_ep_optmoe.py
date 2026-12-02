@@ -1,5 +1,6 @@
 """EP2 x FSDP2 gradient and optimizer parity of the fused optmoe backend against
-torch dispatch with grouped_mm run the same way, eager and under torch.compile."""
+torch dispatch with grouped_mm run the same way, eager and under torch.compile, without
+checkpointing, with the default plain checkpointing and with an explicit selective policy."""
 
 import json
 import os
@@ -80,20 +81,25 @@ def training_checks():
         config._attn_implementation = "sdpa"
         model = Qwen3MoeForCausalLM(config).cuda().train()
         sac.clear_registered_saves()
+        cfg.activation_checkpointing = {
+            "enabled": checkpointing is not None,
+            **({"selective": {"save": []}} if checkpointing == "selective" else {}),
+        }
         if backend == "optmoe":
             assert plugin._resolve_optmoe_model(cfg, model) == "optmoe"
         assert shard_expert_weights(model, ep_group) == 2
         experts_fn.set_backend(backend)
-        ExpertParallelPlugin._register_checkpoint_saves(cfg, model)
+        if not ExpertParallelPlugin._optmoe_fused_plain_checkpointing(cfg):
+            ExpertParallelPlugin._register_checkpoint_saves(cfg, model)
         if backend == "optmoe":
             plugin._build_optmoe_runtime(cfg)
-        if checkpointing:
-            model.gradient_checkpointing_enable(
-                gradient_checkpointing_kwargs={
-                    "use_reentrant": False,
-                    "context_fn": sac.build_sac_context_fn(save=[]),
-                }
-            )
+            # plain checkpointing registers nothing; selective saves topk and the fused op
+            assert sac.has_registered_saves() is (checkpointing == "selective")
+        if checkpointing is not None:
+            gc_kwargs = {"use_reentrant": False}
+            if checkpointing == "selective":
+                gc_kwargs["context_fn"] = sac.build_sac_context_fn(save=[])
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gc_kwargs)
         kwargs = {"mp_policy": policy, "reshard_after_forward": True}
         ExpertParallelPlugin.fully_shard_experts(model, mesh["dp_shard"], kwargs)
         for layer in model.model.layers:
@@ -144,10 +150,15 @@ def training_checks():
     # are held to a compiled torch reference
     references = {}
     result = {}
-    for checkpointing, compiled in ((False, False), (True, False), (False, True)):
+    for checkpointing, compiled in (
+        (None, False),
+        ("plain", False),
+        ("selective", False),
+        (None, True),
+    ):
         if compiled not in references:
             torch._dynamo.reset()
-            references[compiled] = run("torch", False, compiled)
+            references[compiled] = run("torch", None, compiled)
         reference, ref_weights, starting_weights = references[compiled]
         torch._dynamo.reset()
         history, weights, _ = run("optmoe", checkpointing, compiled, starting_weights)
