@@ -78,7 +78,8 @@ def _dense_rewrite(
 def _check_replica_composition(
     world_size: int, replicate: int, dense: int, tp: int, cp: int
 ) -> None:
-    # accelerate's ParallelismConfig rejects TP/CP next to pure replication
+    # accelerate rejects CP next to pure replication, and skips DDP for a TP model, so
+    # TP replicas would never all-reduce their gradients
     if replicate > 1 and dense == 1 and tp * cp > 1:
         raise _no_fit(
             "dp_replicate_size",

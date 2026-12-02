@@ -3,7 +3,7 @@
 Run as a script (``python _mesh_layout_matrix.py OUT.json``) so accelerate's
 ``ParallelismConfig`` monkeypatch stays out of the test process. Each row records whether the
 replaced code produced a layout accelerate accepts, the kwargs and environment both versions
-emit, and whether accelerate 1.15 accepts the new ones (patched validator under FSDP, CP or EP,
+emit, and whether the pinned accelerate accepts the new ones (patched validator under FSDP, CP or EP,
 as at runtime; the stock one otherwise).
 """
 
