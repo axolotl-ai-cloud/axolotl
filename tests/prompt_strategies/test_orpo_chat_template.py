@@ -9,7 +9,7 @@ def test_orpo_chat_template_type_renders_tool_calls_and_reasoning(qwen3_tokenize
     call = {
         "id": "c1",
         "type": "function",
-        "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+        "function": {"name": "get_weather", "arguments": '{"city":"Paris"}'},
     }
     sample = {
         "messages": [
@@ -45,4 +45,28 @@ def test_orpo_chat_template_type_renders_tool_calls_and_reasoning(qwen3_tokenize
         chat_template=get_chat_template("qwen3"),
         tokenize=False,
     )
+    assert result["prompt"].endswith("<|im_start|>assistant\n<think>\n")
     assert result["prompt"] + result["chosen"] == rendered.rstrip()
+
+
+def test_orpo_argilla_chat_type(qwen3_tokenizer):
+    history = [{"role": "user", "content": "2+2?"}]
+    sample = {
+        "chosen": history + [{"role": "assistant", "content": "4"}],
+        "rejected": history + [{"role": "assistant", "content": "5"}],
+    }
+    transform_fn, map_kwargs = load(
+        "chat_template.argilla_chat",
+        DictDefault(
+            {"chat_template": "qwen3", "datasets": [{"type": "chat_template"}]}
+        ),
+        dataset_idx=0,
+    )
+    result = transform_fn(sample, tokenizer=qwen3_tokenizer)
+
+    assert map_kwargs == {"remove_columns": ["chosen", "rejected"]}
+    assert result["prompt"].endswith(
+        "2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n"
+    )
+    assert result["chosen"].endswith("4<|im_end|>")
+    assert result["rejected"].endswith("5<|im_end|>")

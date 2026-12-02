@@ -4,6 +4,7 @@ tests for chat_template prompt strategy
 
 import json
 import unittest
+from copy import deepcopy
 
 import pytest
 from datasets import Dataset
@@ -438,7 +439,7 @@ WEATHER_TOOLS = json.dumps(
 WEATHER_CALL = {
     "id": "c1",
     "type": "function",
-    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+    "function": {"name": "get_weather", "arguments": '{"city":"Paris"}'},
 }
 RENDERED_WEATHER_CALL = (
     '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n</tool_call>'
@@ -452,7 +453,11 @@ class TestDPOChatTemplateToolCalling:
         sample = {
             "messages": [
                 {"role": "user", "content": "Weather in Paris?"},
-                {"role": "assistant", "content": "", "tool_calls": [WEATHER_CALL]},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [deepcopy(WEATHER_CALL)],
+                },
                 {"role": "tool", "content": "18C"},
             ],
             "chosen": {"role": "assistant", "content": "It's 18C."},
@@ -481,7 +486,11 @@ class TestDPOChatTemplateToolCalling:
     def test_argilla_chat_keeps_tool_calls(self, qwen3_tokenizer):
         history = [
             {"role": "user", "content": "Weather in Paris?"},
-            {"role": "assistant", "content": "", "tool_calls": [WEATHER_CALL]},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [deepcopy(WEATHER_CALL)],
+            },
             {"role": "tool", "content": "18C"},
         ]
         sample = {
@@ -528,8 +537,28 @@ class TestDPOChatTemplateReasoning:
             chat_template=get_chat_template("qwen3"),
             tokenize=False,
         )
+        assert result["prompt"].endswith("<|im_start|>assistant\n<think>\n")
         assert result["prompt"] + result["chosen"] == rendered.rstrip()
         assert "Add them." in result["chosen"]
+
+    def test_default_keeps_shared_reply_prefix_in_completions(self, llama3_tokenizer):
+        sample = {
+            "messages": [{"role": "user", "content": "2+2?"}],
+            "chosen": {"role": "assistant", "content": "The answer is 4"},
+            "rejected": {"role": "assistant", "content": "The answer is 5"},
+        }
+        transform_fn, _ = default(
+            DictDefault(
+                {"chat_template": "llama3", "datasets": [{"type": "chat_template"}]}
+            )
+        )
+        result = transform_fn(sample, tokenizer=llama3_tokenizer)
+
+        assert result["prompt"].endswith(
+            "<|start_header_id|>assistant<|end_header_id|>\n\n"
+        )
+        assert result["chosen"] == "The answer is 4<|eot_id|>"
+        assert result["rejected"] == "The answer is 5<|eot_id|>"
 
     def test_default_keeps_system_prompt_on_last_turn_templates(self, qwen3_tokenizer):
         """Mistral v0.3 renders the system prompt only while the user turn is last."""
