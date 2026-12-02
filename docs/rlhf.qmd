@@ -493,13 +493,15 @@ KTO supports the following types with the following dataset format:
 
 #### chat_template.default
 
+`field_tools`, `message_property_mappings` and `roles` work as for DPO `chat_template.default`.
+
 ```yaml
 rl: kto
 datasets:
   - path: ...
     split: train
     type: chat_template.default
-    field_messages: "messages"  # field_tools, message_property_mappings and roles work as for DPO
+    field_messages: "messages"
 ```
 
 ```json
