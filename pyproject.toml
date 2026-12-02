@@ -17,7 +17,7 @@ dependencies = [
     "huggingface_hub>=2.4.0",
     "peft==0.22.0",
     "tokenizers==0.23.3",
-    "transformers==5.25.0",
+    "transformers==5.25.1",
     "accelerate==1.15.0",
     "datasets==5.2.0",
     "trl==1.17.1",
