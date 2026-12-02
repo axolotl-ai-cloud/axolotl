@@ -249,6 +249,7 @@ datasets:
     field_messages: "messages"
     field_chosen: "chosen"
     field_rejected: "rejected"
+    field_tools: "tools"  # optional: column with tool definitions, passed to the chat template as `tools`
     message_property_mappings:
       role: role
       content: content
