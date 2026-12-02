@@ -410,10 +410,14 @@ class KernelsPlugin(BasePlugin):
 
     def post_model_load(self, cfg, model):
         if cfg.use_scattermoe:
+            from axolotl.integrations.kernels.libs.scattermoe_lora.epilogue import (
+                check_scattermoe_epilogues,
+            )
             from axolotl.integrations.kernels.libs.scattermoe_lora.experts import (
                 register_scattermoe_model_interfaces,
             )
 
+            check_scattermoe_epilogues(model)
             register_scattermoe_model_interfaces(model)
         if cfg.use_sonicmoe and cfg.sonicmoe_ep_padding_seed:
             _seed_ep_padding(cfg, model)
