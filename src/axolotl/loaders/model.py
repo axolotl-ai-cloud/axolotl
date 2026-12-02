@@ -215,6 +215,37 @@ def no_split_module_classes(model) -> list[str]:
     return sorted(getattr(model, "_no_split_modules", None) or ())
 
 
+def warn_replicated_experts_under_tp(model, tp_size: int) -> bool:
+    """Warn when tensor parallelism left routed experts whole on every TP rank.
+
+    transformers 5.25 moved routed experts from the MoE TP plans to an EP plan, so
+    `tensor_parallel_size` no longer shards them: the math is unchanged, but each TP
+    rank holds every expert.
+    """
+    from torch.distributed.tensor import DTensor
+
+    from axolotl.integrations.expert_parallel.shard import _detect_experts_modules
+
+    replicated = sorted(
+        {
+            type(module).__name__
+            for _, module in _detect_experts_modules(model)
+            if not isinstance(module.down_proj, DTensor)
+        }
+    )
+    if not replicated:
+        return False
+    LOG.warning(
+        "tensor_parallel_size=%d does not shard the routed experts of %s: transformers "
+        "keeps MoE experts out of tensor-parallel plans, so every TP rank holds a full "
+        "copy of them (results are unaffected, memory is not saved). To split the "
+        "experts across GPUs, use `expert_parallel_size` instead of tensor parallelism.",
+        tp_size,
+        ", ".join(replicated),
+    )
+    return True
+
+
 class ModelLoader:
     """Manages model configuration, initialization and application of patches during
     model loading.
@@ -1492,6 +1523,7 @@ class ModelLoader:
             if self.model._tp_size != self.cfg.tensor_parallel_size:
                 self.model._tp_size = self.cfg.tensor_parallel_size
                 self.model._device_mesh = self.model_kwargs["device_mesh"]
+            warn_replicated_experts_under_tp(self.model, self.cfg.tensor_parallel_size)
 
         if self.cfg.experimental_skip_move_to_device is not None:
             skip_move_to_device = self.cfg.experimental_skip_move_to_device

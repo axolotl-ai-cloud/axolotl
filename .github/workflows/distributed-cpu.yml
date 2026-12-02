@@ -141,6 +141,7 @@ jobs:
             tests/core/publishing/test_publishing_log_dist.py \
             tests/core/publishing/test_publishing_step.py \
             tests/core/publishing/test_publishing_qwen3_5_moe.py \
+            tests/loaders/test_tp_replicated_experts.py \
             --cov=axolotl --cov-append --cov-report=xml:distributed-cpu-coverage.xml
       - name: Run slow CPU integrations
         if: inputs.slow
