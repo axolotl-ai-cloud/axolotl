@@ -1953,8 +1953,46 @@ class TestConfinedRegions:
         assert len(scoped) < len(full) / 3
         _assert_grads_match(baseline, full_grads)
         _assert_grads_match(baseline, scoped_grads)
-        assert not selective_checkpointing._SCOPED_REGIONS
+        assert not selective_checkpointing._scoped_regions()
         assert not torch.utils._python_dispatch._get_current_dispatch_mode_stack()
+
+    def test_scope_hooks_only_see_their_own_threads_region(self):
+        """A region open on one thread must not push its mode on another thread."""
+        import threading
+
+        class _Mode:
+            def __init__(self):
+                self.entered = []
+
+            def __enter__(self):
+                self.entered.append(threading.get_ident())
+
+            def __exit__(self, *exc):
+                pass
+
+        mode = _Mode()
+        opened, release = threading.Event(), threading.Event()
+
+        def hold_region():
+            with selective_checkpointing._ScopedRegion(mode):
+                opened.set()
+                release.wait(timeout=10)
+
+        holder = threading.Thread(target=hold_region)
+        holder.start()
+        try:
+            assert opened.wait(timeout=10)
+            selective_checkpointing._enter_scoped_mode(None, ())
+            selective_checkpointing._exit_scoped_mode(None, (), None)
+            assert mode.entered == []
+        finally:
+            release.set()
+            holder.join()
+        with selective_checkpointing._ScopedRegion(mode) as region:
+            selective_checkpointing._enter_scoped_mode(None, ())
+            assert mode.entered == [threading.get_ident()] and region.depth == 1
+            selective_checkpointing._exit_scoped_mode(None, (), None)
+        assert selective_checkpointing._scoped_regions() == []
 
     def test_two_scope_modules_per_region(self, monkeypatch):
         """The recompute mode is entered once per scope module: its op counters must
