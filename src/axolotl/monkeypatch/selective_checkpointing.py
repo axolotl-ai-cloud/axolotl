@@ -11,6 +11,7 @@ from __future__ import annotations
 import fnmatch
 import importlib
 import inspect
+import threading
 from collections import Counter
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -1051,8 +1052,17 @@ def _confined_scope() -> list[torch.nn.Module] | None:
     return _confined[0]
 
 
-# checkpoint regions whose SAC mode runs only inside the scope modules
-_SCOPED_REGIONS: list[_ScopedRegion] = []
+# checkpoint regions whose SAC mode runs only inside the scope modules, per thread like
+# torch's dispatch-mode stack (the recompute runs on the autograd thread)
+_SCOPED_REGIONS = threading.local()
+
+
+def _scoped_regions() -> list[_ScopedRegion]:
+    try:
+        return _SCOPED_REGIONS.stack
+    except AttributeError:
+        _SCOPED_REGIONS.stack = []
+        return _SCOPED_REGIONS.stack
 
 
 class _ScopedRegion:
@@ -1071,7 +1081,7 @@ class _ScopedRegion:
 
     def __enter__(self):
         self.entered = False
-        _SCOPED_REGIONS.append(self)
+        _scoped_regions().append(self)
         return self
 
     def enter_mode(self) -> None:
@@ -1087,21 +1097,23 @@ class _ScopedRegion:
         if self.depth:
             self.depth = 0
             self.mode.__exit__(None, None, None)
-        _SCOPED_REGIONS.remove(self)
+        _scoped_regions().remove(self)
         return False
 
 
 def _enter_scoped_mode(_module, _args) -> None:
-    if _SCOPED_REGIONS:
-        region = _SCOPED_REGIONS[-1]
+    regions = _scoped_regions()
+    if regions:
+        region = regions[-1]
         region.depth += 1
         if region.depth == 1:
             region.enter_mode()
 
 
 def _exit_scoped_mode(_module, _args, _output) -> None:
-    if _SCOPED_REGIONS:
-        region = _SCOPED_REGIONS[-1]
+    regions = _scoped_regions()
+    if regions:
+        region = regions[-1]
         if region.depth:
             region.depth -= 1
             if region.depth == 0:
