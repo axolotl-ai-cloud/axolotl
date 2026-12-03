@@ -1,8 +1,10 @@
 # Finetune Cohere Transcribe with Axolotl
 
-[Cohere Transcribe](https://huggingface.co/CohereLabs/cohere-transcribe-03-2026) is a 2B-parameter open-weight speech recognition model from Cohere. It pairs a large Conformer audio encoder with a lightweight Transformer decoder and supports 14 languages: Arabic, Chinese, Dutch, English, French, German, Greek, Italian, Japanese, Korean, Polish, Portuguese, Spanish and Vietnamese.
+[Cohere Transcribe](https://huggingface.co/CohereLabs/cohere-transcribe-03-2026) is an open source, 2B-parameter automatic speech recognition (ASR) model from Cohere.
 
-This guide shows how to fine-tune it with Axolotl's speech-to-text (encoder-decoder) support.
+It supports 14 languages.
+
+This guide shows how to fine-tune it with Axolotl.
 
 ## Getting Started
 
