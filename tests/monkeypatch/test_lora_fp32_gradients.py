@@ -267,7 +267,7 @@ def test_deepspeed_setup_writes_precision_config(tmp_path, monkeypatch, from_fil
     )
     monkeypatch.setattr(distributed, "distributed_state", None)
     monkeypatch.setattr(trainer, "init_distributed_state", lambda: None)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
+    monkeypatch.setattr(torch.accelerator, "device_count", lambda: 0)
     monkeypatch.setattr(
         "transformers.integrations.deepspeed.HfTrainerDeepSpeedConfig",
         lambda config: None,
