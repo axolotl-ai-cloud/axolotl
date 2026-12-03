@@ -205,7 +205,9 @@ saved attention. Most of it is torch's: its two selective-checkpoint dispatch mo
 the decision, adds 1–2 µs on top. A layer with about 100 ops pays that twice per checkpointed
 step. With `save: []` and no `save_modules` / `save_matmul_min_k`, when every save a plugin
 registers is confined to modules (expert parallelism's MoE blocks), the modes run only while those
-modules execute and the rest of the layer is recomputed without them.
+modules execute and the rest of the layer is recomputed without them. This applies to eager
+checkpointing without activation offloading; under `torch.compile` or with
+`activation_checkpointing.offload` the modes cover the whole layer.
 
 This runs eagerly (no `torch.compile`) via torch's selective-checkpoint policy API. Ops are matched
 at the dispatcher level: SDPA and flash-attention are matched out of the box, and custom kernels
