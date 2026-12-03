@@ -163,6 +163,11 @@ def _check_errors(error):
         )
 
 
+def _accelerator_type() -> str:
+    accelerator = torch.accelerator.current_accelerator()
+    return accelerator.type if accelerator is not None else "cuda"
+
+
 def _device_backends(group=None) -> dict[str, str]:
     """``{device type: backend name}`` registered on ``group`` (default: WORLD)."""
     try:
@@ -174,7 +179,7 @@ def _device_backends(group=None) -> dict[str, str]:
     )
     if backends:
         return {device: name.lower() for device, name in backends.items()}
-    for device_type in ("cuda", "cpu"):
+    for device_type in (_accelerator_type(), "cpu"):
         try:
             pg = group or dist.distributed_c10d._get_default_group()
             backend = pg._get_backend(torch.device(device_type))
@@ -201,15 +206,19 @@ def collective_device(group=None) -> torch.device:
             name = str(dist.get_backend(group))
         except Exception:  # noqa: BLE001  pylint: disable=broad-except
             name = ""
-        backends = {"cuda": "nccl"} if "nccl" in name else {"cpu": name or "gloo"}
-    cuda = backends.get("cuda")
-    # gloo registers for cuda too, but over CPU tensors it skips the device round trip
+        if "nccl" in name or "xccl" in name:
+            backends = {_accelerator_type(): name}
+        else:
+            backends = {"cpu": name or "gloo"}
+    device_type = _accelerator_type()
+    accel = backends.get(device_type)
+    # gloo registers for the accelerator too, but over CPU tensors it skips the device round trip
     if (
-        cuda is not None
-        and torch.cuda.is_available()
-        and (cuda != "gloo" or "cpu" not in backends)
+        accel is not None
+        and torch.accelerator.is_available()
+        and (accel != "gloo" or "cpu" not in backends)
     ):
-        return torch.device("cuda", torch.cuda.current_device())
+        return torch.device(device_type, torch.accelerator.current_device_index())
     return torch.device("cpu")
 
 
