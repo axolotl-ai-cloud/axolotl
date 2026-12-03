@@ -172,3 +172,62 @@ def test_unsharded_tensors_are_broadcast_contiguous(monkeypatch):
     assert not expanded.is_contiguous()
     fsdp2.fsdp2_load_full_state_dict(accelerator, model, {"table": expanded})
     torch.testing.assert_close(model.table, expanded)
+
+
+def _record_fully_shard(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        torch.distributed.fsdp,
+        "fully_shard",
+        lambda module, **kwargs: calls.append((module, kwargs)) or module,
+    )
+    return calls
+
+
+def test_trained_root_leaves_reshard_after_forward_to_torch(monkeypatch):
+    """torch keeps a root unit without ``reshard_after_forward`` gathered after forward,
+    so backward does not start with an all-gather it cannot overlap."""
+    from axolotl.monkeypatch.accelerate import fsdp2
+
+    calls = _record_fully_shard(monkeypatch)
+    model = _tiny_llama()
+    fsdp2.fsdp2_prepare_model(_accelerator(_transformer_plugin()), model)
+
+    (root_kwargs,) = [kwargs for module, kwargs in calls if module is model]
+    assert "reshard_after_forward" not in root_kwargs
+    layer_kwargs = [kwargs for module, kwargs in calls if module is not model]
+    assert layer_kwargs
+    assert all(kwargs["reshard_after_forward"] is True for kwargs in layer_kwargs)
+
+
+def test_frozen_root_keeps_the_plugin_reshard_after_forward(monkeypatch):
+    """A reference or teacher model never runs backward; keeping its root gathered would
+    only hold the embedding and head between forwards."""
+    from axolotl.monkeypatch.accelerate import fsdp2
+
+    calls = _record_fully_shard(monkeypatch)
+    model = _tiny_llama().requires_grad_(False)
+    fsdp2.fsdp2_prepare_model(_accelerator(_transformer_plugin()), model)
+
+    (root_kwargs,) = [kwargs for module, kwargs in calls if module is model]
+    assert root_kwargs["reshard_after_forward"] is True
+
+
+def test_trained_root_keeps_its_root_precision_override(monkeypatch):
+    from torch.distributed.fsdp import MixedPrecisionPolicy
+
+    from axolotl.monkeypatch.accelerate import fsdp2
+
+    calls = _record_fully_shard(monkeypatch)
+    model = _tiny_llama()
+    model._axolotl_fsdp2_mp_policy = {
+        "overrides": [{"modules": ["$root"], "output_dtype": "float32"}]
+    }
+    plugin = _transformer_plugin()
+    plugin.mixed_precision_policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16)
+    fsdp2.fsdp2_prepare_model(_accelerator(plugin), model)
+
+    (root_kwargs,) = [kwargs for module, kwargs in calls if module is model]
+    assert "reshard_after_forward" not in root_kwargs
+    assert root_kwargs["mp_policy"].output_dtype == torch.float32
+    assert root_kwargs["mp_policy"].param_dtype == torch.bfloat16

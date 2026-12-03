@@ -672,6 +672,16 @@ def _checkpointed_layers_to_skip(
     }
 
 
+def _root_fully_shard_kwargs(model: torch.nn.Module, fsdp2_kwargs: dict) -> dict:
+    """Leave ``reshard_after_forward`` to torch for a trained root, which keeps it gathered
+    after forward: backward starts with the root (embedding, head, final norm), so
+    resharding it costs an all-gather that cannot overlap compute. A frozen model never
+    runs backward and would only hold the gathered root between forwards."""
+    if not any(param.requires_grad for param in model.parameters()):
+        return fsdp2_kwargs
+    return {k: v for k, v in fsdp2_kwargs.items() if k != "reshard_after_forward"}
+
+
 def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
     """Prepares the model for FSDP2 in-place. Also returns the model to avoid misuse of the original model.
 
@@ -1057,7 +1067,7 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
                         )
 
         carve_trainable_dtype(model, fsdp2_kwargs, pinned=no_carve)
-        fully_shard(model, **root_kwargs)
+        fully_shard(model, **_root_fully_shard_kwargs(model, root_kwargs))
 
     if log_bias_dtype_mismatch:
         LOG.warning(
