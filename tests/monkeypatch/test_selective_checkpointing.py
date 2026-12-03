@@ -1646,16 +1646,24 @@ class _RoutedLayer(torch.nn.Module):
     """Attention, a router whose ``topk`` values are normalised in place, a device copy
     and two projections: every kind of decision the policy makes."""
 
-    def __init__(self, hidden=32, inter=64, experts=4):
+    def __init__(self, hidden=32, inter=64, experts=4, heads=2):
         super().__init__()
+        self.heads = heads
         self.qkv = torch.nn.Linear(hidden, 3 * hidden, bias=False)
         self.router = _Router(hidden, experts)
         self.up = torch.nn.Linear(hidden, inter, bias=False)
         self.down = torch.nn.Linear(inter, hidden)
 
     def forward(self, x):
-        q, k, v = self.qkv(x).chunk(3, dim=-1)
-        x = x + F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        batch, seq, hidden = x.shape
+        # 4-D (batch, heads, seq, dim): torch 2.13's CPU flash kernel rejects 3-D inputs
+        # and SDPA then decomposes into bmm/softmax, leaving no attention op to save
+        q, k, v = (
+            t.view(batch, seq, self.heads, -1).transpose(1, 2)
+            for t in self.qkv(x).chunk(3, dim=-1)
+        )
+        attn = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        x = x + attn.transpose(1, 2).reshape(batch, seq, hidden)
         weights = self.router(x)
         # a topk outside the router stays unsaved under a scoped registration
         torch.topk(x, 1, dim=-1)
