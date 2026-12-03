@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 import os
 import time
@@ -133,27 +134,50 @@ def per_rank_expert_mesh(mesh, device_type: str):
     return root[("dp_replicate", "dp_shard")] if replicate > 1 else root["dp_shard"]
 
 
-def _apply_gate_is_plain(experts) -> bool:
-    """Whether an overridden ``_apply_gate`` still computes ``act_fn(gate) * up``.
+def _probe_device(module) -> torch.device:
+    for tensor in itertools.chain(module.parameters(), module.buffers()):
+        if tensor.device.type != "meta":
+            return tensor.device
+    return torch.device("cpu")
 
-    Beam routes the plain SwiGLU through an FP32 override; a numeric probe tells
-    that apart from a different gating function without naming model types.
+
+def _apply_gate_is_plain(experts, clamp: float | None = None) -> bool:
+    """Whether ``_apply_gate`` computes ``act_fn(gate) * up``, with ``gate`` and ``up``
+    clamped to ``clamp`` before the activation when it is given.
+
+    Beam routes the plain SwiGLU through an FP32 override, and models differ in
+    whether they clamp before or after the activation; a numeric probe tells these
+    apart without naming model types.
     """
     act_fn = getattr(experts, "act_fn", None)
     if act_fn is None:
         return False
+    # a hub-kernelized act_fn only runs on the device it was kernelized for
+    device = _probe_device(experts)
     # Span far past any plausible clamp so a clamped or saturating gate cannot pass by luck.
-    tail = torch.logspace(1, 4, 16, dtype=torch.float32)
-    probe = torch.cat(
-        [torch.linspace(-8.0, 8.0, 32, dtype=torch.float32), -tail, tail]
-    ).reshape(2, 32)
+    tail = torch.logspace(1, 4, 16, dtype=torch.float32, device=device)
+    values = torch.cat(
+        [
+            torch.linspace(-8.0, 8.0, 32, dtype=torch.float32, device=device),
+            -tail,
+            tail,
+        ]
+    )
+    # gate and up both cover large values of either sign
+    probe = torch.cat([values, values.flip(0)]).reshape(1, -1)
     try:
         with torch.no_grad():
             got = experts._apply_gate(probe)
     except (RuntimeError, TypeError, ValueError, AttributeError, IndexError):
         return False
     gate, up = probe.chunk(2, dim=-1)
-    want = act_fn(gate) * up
+    if clamp is not None:
+        gate, up = gate.clamp(max=clamp), up.clamp(min=-clamp, max=clamp)
+    try:
+        # e.g. Inkling2's softcapped SwiGLU takes (gate, up), so it is not act_fn(gate) * up
+        want = act_fn(gate) * up
+    except (RuntimeError, TypeError, ValueError):
+        return False
     return tuple(got.shape) == tuple(want.shape) and torch.allclose(
         got.float(), want, atol=1e-5, rtol=1e-4
     )
@@ -753,11 +777,20 @@ class ExpertParallelPlugin(BasePlugin):
         if clamp is None:
             clamp = getattr(experts, "swiglu_limit", None)
         apply_gate = getattr(type(experts), "_apply_gate", None)
-        if apply_gate is not None and clamp is None:
+        if apply_gate is not None:
             from transformers.integrations.moe import _default_apply_gate
 
-            if apply_gate is not _default_apply_gate and not _apply_gate_is_plain(
-                experts
+            if clamp is not None and not _apply_gate_is_plain(experts, clamp):
+                # e.g. Step3p7 and limit_after_act models clamp after the activation
+                return (
+                    "custom",
+                    None,
+                    "clamped gate that is not clamp-then-activate (_apply_gate)",
+                )
+            if (
+                clamp is None
+                and apply_gate is not _default_apply_gate
+                and not _apply_gate_is_plain(experts)
             ):
                 return "custom", None, "custom gated activation (_apply_gate)"
         act_fn = getattr(experts, "act_fn", None)
