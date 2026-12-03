@@ -135,7 +135,10 @@ class DistributedParallelMixin(Trainer):
             if has_cpu_offloaded_dtensor_gradients(parameters):
                 self.accelerator.unscale_gradients()
                 return clip_grad_norm_local_shards_(parameters, self.args.max_grad_norm)
-        return super()._clip_grad_norm(model)
+        # transformers' mixed-mesh path (e.g. FSDP2 + TP) clips fp16 grads without unscaling
+        return self.accelerator.clip_grad_norm_(
+            model.parameters(), self.args.max_grad_norm
+        )
 
     def _get_grad_norm(self, model, grad_norm=None):
         if grad_norm is not None:
@@ -159,7 +162,9 @@ class DistributedParallelMixin(Trainer):
             if has_cpu_offloaded_dtensor_parameters(parameters):
                 self.accelerator.unscale_gradients()
                 return get_grad_norm_local_shards_(parameters)
-        return super()._get_grad_norm(model, grad_norm)
+        return super()._get_grad_norm(
+            model, self.accelerator.clip_grad_norm_(model.parameters(), float("inf"))
+        )
 
     def _save_model_native(
         self, output_dir: str | None = None, _internal_call: bool = False
