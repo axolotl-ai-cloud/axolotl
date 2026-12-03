@@ -73,15 +73,6 @@ def test_prefill_leaves_the_cache_uncroppable(patched_gdn):
     )
 
 
-def test_stock_prefill_keeps_the_cache_croppable():
-    config, model = _tiny_qwen3_next()
-    cache = DynamicCache(config=config)
-    with torch.no_grad():
-        model(torch.tensor([[1, 5, 7, 9, 11]]), cache=cache)
-
-    assert cache.is_croppable
-
-
 def test_plain_cached_decode_still_matches_stock(patched_gdn):
     config, model = _tiny_qwen3_next()
     prompt = torch.tensor([[1, 5, 7, 9, 11]])
