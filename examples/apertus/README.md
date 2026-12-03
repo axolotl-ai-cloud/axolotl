@@ -16,9 +16,6 @@ git clone https://github.com/axolotl-ai-cloud/axolotl.git
 cd axolotl
 
 uv pip install -e '.'
-
-# Install CCE https://docs.axolotl.ai/docs/custom_integrations.html#cut-cross-entropy
-python scripts/cutcrossentropy_install.py | sh
 ```
 
 2. (Optional, highly recommended) Install XIELU CUDA

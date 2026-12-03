@@ -30,13 +30,9 @@ Is the model MoE (e.g. Gemma4 26B-A4B, Qwen3.5 35B-A3B)?
 
 ### Cut Cross Entropy (CCE)
 
-Computes loss from hidden states + lm_head weight without materializing the full logits tensor, saving significant VRAM. Install if not already present:
+Computes loss from hidden states + lm_head weight without materializing the full logits tensor, saving significant VRAM. Axolotl installs it as the `axolotl-cut-cross-entropy` dependency.
 
-```bash
-python scripts/cutcrossentropy_install.py | sh
-```
-
-See [Cut Cross Entropy](https://docs.axolotl.ai/docs/optimizations.html#cut-cross-entropy-cce) for the pinned install command and the full list of supported models.
+See [Cut Cross Entropy](https://docs.axolotl.ai/docs/custom_integrations.html#cut-cross-entropy) for the config options and for replacing an older git install.
 
 ```yaml
 plugins:

@@ -26,7 +26,6 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DOCKERFILE = "Dockerfile-uv.jinja"
-INSTALL_SCRIPTS = ("scripts/cutcrossentropy_install.py",)
 MAIN_REF = "refs/heads/main"
 BASE_REPO = "axolotlai/axolotl-base-uv"
 MANIFEST_TYPES = ", ".join(
@@ -75,7 +74,7 @@ def compute(
     dockerfiles = [DEFAULT_DOCKERFILE]
     if env.get("E2E_DOCKERFILE") and env["E2E_DOCKERFILE"] != DEFAULT_DOCKERFILE:
         dockerfiles.append(env["E2E_DOCKERFILE"])
-    for rel in [*INSTALL_SCRIPTS, *(f"cicd/{name}" for name in dockerfiles)]:
+    for rel in (f"cicd/{name}" for name in dockerfiles):
         digest.update(rel.encode())
         digest.update(_read(repo_root, rel, rev))
     digest.update(
