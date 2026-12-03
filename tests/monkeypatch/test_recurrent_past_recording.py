@@ -59,6 +59,29 @@ def test_recording_cache_is_rejected(patched_gdn):
             model(torch.tensor([[20, 21]]), cache=cache)
 
 
+def test_prefill_leaves_the_cache_uncroppable(patched_gdn):
+    from transformers.generation.utils import DeferredStopCheck
+
+    config, model = _tiny_qwen3_next()
+    cache = DynamicCache(config=config)
+    with torch.no_grad():
+        model(torch.tensor([[1, 5, 7, 9, 11]]), cache=cache)
+
+    assert not cache.is_croppable
+    assert not DeferredStopCheck.is_supported(
+        torch.device("mps"), cache, cache_is_returned=True, is_assistant=False
+    )
+
+
+def test_stock_prefill_keeps_the_cache_croppable():
+    config, model = _tiny_qwen3_next()
+    cache = DynamicCache(config=config)
+    with torch.no_grad():
+        model(torch.tensor([[1, 5, 7, 9, 11]]), cache=cache)
+
+    assert cache.is_croppable
+
+
 def test_plain_cached_decode_still_matches_stock(patched_gdn):
     config, model = _tiny_qwen3_next()
     prompt = torch.tensor([[1, 5, 7, 9, 11]])

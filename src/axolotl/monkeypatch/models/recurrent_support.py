@@ -115,7 +115,14 @@ def reject_past_recording(cache, layer_idx: int, owner: str) -> None:
     prompt-lookup and MTP decoding): ``owner``'s forward keeps only the final
     recurrent state, so a rollback would restore the wrong one."""
     is_recording_past = getattr(cache, "is_recording_past", None)
-    if is_recording_past is not None and is_recording_past(layer_idx):
+    if is_recording_past is None:
+        return
+    # generate() on mps defers its stop check by recording past states of any croppable cache
+    try:
+        cache.layers[layer_idx].is_croppable = False
+    except AttributeError:
+        cache.layers[layer_idx]._is_croppable = False
+    if is_recording_past(layer_idx):
         raise ValueError(
             f"{owner} under Axolotl does not support assisted, prompt-lookup or MTP "
             "decoding: its recurrent layers cannot roll their state back. Generate "
