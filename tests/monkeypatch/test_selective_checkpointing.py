@@ -1791,6 +1791,47 @@ class TestCachedDecisions:
         _assert_grads_match(baseline, actual)
         _assert_grads_match(baseline, reference)
 
+    def test_cache_invalidated_after_iterables_are_consumed(self):
+        topk = torch.ops.aten.topk.default
+        router = torch.nn.Linear(4, 4)
+
+        def ops():
+            # caches "not registered" while the registration is in progress
+            assert selective_checkpointing.registered_save_policy(topk, {}) is None
+            yield "aten::topk"
+
+        def within():
+            assert selective_checkpointing._confined_scope() == []
+            yield router
+
+        selective_checkpointing.register_preferred_save(ops=ops())
+        assert (
+            selective_checkpointing.registered_save_policy(topk, {})
+            == CheckpointPolicy.PREFER_SAVE
+        )
+        selective_checkpointing.clear_registered_saves()
+        selective_checkpointing.register_mandatory_save(ops=ops())
+        assert (
+            selective_checkpointing.registered_save_policy(topk, {})
+            == CheckpointPolicy.MUST_SAVE
+        )
+        selective_checkpointing.clear_registered_saves()
+        selective_checkpointing.register_mandatory_save(
+            ops={"aten::topk"}, within=within()
+        )
+        assert selective_checkpointing._confined_scope() == [router]
+
+        def failing():
+            yield "aten::sort"
+            raise ValueError("bad entry")
+
+        selective_checkpointing.clear_registered_saves()
+        assert selective_checkpointing.registered_save_policy(topk, {}) is None
+        with pytest.raises(ValueError):
+            selective_checkpointing.register_mandatory_save(ops=failing())
+        # whatever the failed call left in the registry, no stale decision survives
+        assert selective_checkpointing._registered_decisions == {}
+
     def test_registration_invalidates_cached_decisions(self):
         topk = torch.ops.aten.topk.default
         assert selective_checkpointing.registered_save_policy(topk, {}) is None

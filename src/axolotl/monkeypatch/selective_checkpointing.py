@@ -267,14 +267,17 @@ def register_mandatory_save(
     modules must run inside the checkpointed regions (a module enclosing them is in
     scope for the forward but never for the recompute).
     """
-    _registries_changed()
-    if within is not None:
-        saves = _SaveRegistry(set(ops), set(namespaces), cpu_copies)
-        _MANDATORY_SAVES.scoped.append(_ModuleScope(saves, within))
-        return
-    _MANDATORY_SAVES.ops.update(ops)
-    _MANDATORY_SAVES.namespaces.update(namespaces)
-    _MANDATORY_SAVES.cpu_copies |= cpu_copies
+    # invalidate after consuming the iterables, which may themselves consult the policy
+    try:
+        if within is not None:
+            saves = _SaveRegistry(set(ops), set(namespaces), cpu_copies)
+            _MANDATORY_SAVES.scoped.append(_ModuleScope(saves, within))
+            return
+        _MANDATORY_SAVES.ops.update(ops)
+        _MANDATORY_SAVES.namespaces.update(namespaces)
+        _MANDATORY_SAVES.cpu_copies |= cpu_copies
+    finally:
+        _registries_changed()
 
 
 def register_preferred_save(
@@ -282,15 +285,17 @@ def register_preferred_save(
 ) -> None:
     """Save ops in every SAC policy to skip their recompute (a memory/speed trade,
     not a correctness requirement). Consulted after the mandatory saves."""
-    _registries_changed()
-    _PREFERRED_SAVES.ops.update(ops)
-    _PREFERRED_SAVES.namespaces.update(namespaces)
+    try:
+        _PREFERRED_SAVES.ops.update(ops)
+        _PREFERRED_SAVES.namespaces.update(namespaces)
+    finally:
+        _registries_changed()
 
 
 def clear_registered_saves() -> None:
-    _registries_changed()
     for registry in (_MANDATORY_SAVES, _PREFERRED_SAVES):
         registry.clear()
+    _registries_changed()
 
 
 def has_registered_saves() -> bool:
