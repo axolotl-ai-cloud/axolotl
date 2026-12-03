@@ -1042,7 +1042,7 @@ AXOLOTL_CONFIG_CLI_OPTIONS = (
         ("--use-kernels/--no-use-kernels",),
         None,
         None,
-        "Kernelize supported layers with Hugging Face Hub kernels (transformers `use_kernels`). Off unless set.",
+        "Kernelize supported layers with Hugging Face Hub kernels (transformers `use_kernels`). Off unless set; the kernels plugin turns it on when it is unset.",
     ),
     (
         ("--model-quantization-config",),

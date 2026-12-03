@@ -91,7 +91,7 @@ class ModelInputConfig(BaseModel):
     use_kernels: bool | None = Field(
         default=None,
         json_schema_extra={
-            "description": "Kernelize supported layers with Hugging Face Hub kernels (transformers `use_kernels`). Off unless set."
+            "description": "Kernelize supported layers with Hugging Face Hub kernels (transformers `use_kernels`). Off unless set; the kernels plugin turns it on when it is unset."
         },
     )
 
