@@ -190,6 +190,31 @@ class TestLayouts:
         assert _layout(mesh) == (1, 2, 2, 2, 1, 2)
 
     @pytest.mark.parametrize(
+        "config,key",
+        [
+            ({**FSDP, "tensor_parallel_size": 4}, "tensor_parallel_size"),
+            ({**FSDP, "dp_replicate_size": 4}, "dp_replicate_size"),
+        ],
+        ids=["tp_is_world", "replicate_is_world"],
+    )
+    def test_fsdp_without_a_shard_dim_is_rejected(self, config, key):
+        err = _error(config, 4)
+        assert err.key == key
+        assert "no ranks left to shard across" in err.hint
+
+    @pytest.mark.parametrize(
+        "config,world_size,layout",
+        [
+            ({**FSDP, "context_parallel_size": 4}, 4, (1, 1, 4, 1, 1, 1)),
+            ({**FSDP, "expert_parallel_size": 4}, 4, (1, 4, 1, 1, 4, 1)),
+            (FSDP, 1, (1, 1, 1, 1, 1, 1)),
+        ],
+        ids=["cp_shards", "ep_shards", "single_rank"],
+    )
+    def test_fsdp_with_a_shard_dim_resolves(self, config, world_size, layout):
+        assert _layout(resolve_mesh(config, world_size=world_size)) == layout
+
+    @pytest.mark.parametrize(
         "config",
         [
             {"tensor_parallel_size": 2},
