@@ -947,6 +947,9 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
   <ul class="collapse">
   <li><a href="#classes" id="toc-classes" class="nav-link" data-scroll-target="#classes">Classes</a>
   <ul class="collapse">
+  <li><a href="#axolotl.utils.schemas.fsdp.FSDP2MixedPrecisionPolicy" id="toc-axolotl.utils.schemas.fsdp.FSDP2MixedPrecisionPolicy" class="nav-link" data-scroll-target="#axolotl.utils.schemas.fsdp.FSDP2MixedPrecisionPolicy">FSDP2MixedPrecisionPolicy</a></li>
+  <li><a href="#axolotl.utils.schemas.fsdp.FSDP2PolicyFields" id="toc-axolotl.utils.schemas.fsdp.FSDP2PolicyFields" class="nav-link" data-scroll-target="#axolotl.utils.schemas.fsdp.FSDP2PolicyFields">FSDP2PolicyFields</a></li>
+  <li><a href="#axolotl.utils.schemas.fsdp.FSDP2PolicyOverride" id="toc-axolotl.utils.schemas.fsdp.FSDP2PolicyOverride" class="nav-link" data-scroll-target="#axolotl.utils.schemas.fsdp.FSDP2PolicyOverride">FSDP2PolicyOverride</a></li>
   <li><a href="#axolotl.utils.schemas.fsdp.FSDPConfig" id="toc-axolotl.utils.schemas.fsdp.FSDPConfig" class="nav-link" data-scroll-target="#axolotl.utils.schemas.fsdp.FSDPConfig">FSDPConfig</a></li>
   </ul></li>
   </ul></li>
@@ -974,14 +977,41 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
 </thead>
 <tbody>
 <tr class="odd">
+<td><a href="#axolotl.utils.schemas.fsdp.FSDP2MixedPrecisionPolicy">FSDP2MixedPrecisionPolicy</a></td>
+<td>Default FSDP2 policy for every unit plus per-module overrides.</td>
+</tr>
+<tr class="even">
+<td><a href="#axolotl.utils.schemas.fsdp.FSDP2PolicyFields">FSDP2PolicyFields</a></td>
+<td>FSDP2 MixedPrecisionPolicy fields; unset fields keep the run’s value.</td>
+</tr>
+<tr class="odd">
+<td><a href="#axolotl.utils.schemas.fsdp.FSDP2PolicyOverride">FSDP2PolicyOverride</a></td>
+<td>Policy for selected modules; unset fields inherit from the default policy.</td>
+</tr>
+<tr class="even">
 <td><a href="#axolotl.utils.schemas.fsdp.FSDPConfig">FSDPConfig</a></td>
 <td>FSDP Configuration Schema</td>
 </tr>
 </tbody>
 </table>
+<section id="axolotl.utils.schemas.fsdp.FSDP2MixedPrecisionPolicy" class="level3">
+<h3 class="anchored" data-anchor-id="axolotl.utils.schemas.fsdp.FSDP2MixedPrecisionPolicy">FSDP2MixedPrecisionPolicy</h3>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb1"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a>utils.schemas.fsdp.FSDP2MixedPrecisionPolicy()</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<p>Default FSDP2 policy for every unit plus per-module overrides.</p>
+</section>
+<section id="axolotl.utils.schemas.fsdp.FSDP2PolicyFields" class="level3">
+<h3 class="anchored" data-anchor-id="axolotl.utils.schemas.fsdp.FSDP2PolicyFields">FSDP2PolicyFields</h3>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb2"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a>utils.schemas.fsdp.FSDP2PolicyFields()</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<p>FSDP2 MixedPrecisionPolicy fields; unset fields keep the run’s value.</p>
+</section>
+<section id="axolotl.utils.schemas.fsdp.FSDP2PolicyOverride" class="level3">
+<h3 class="anchored" data-anchor-id="axolotl.utils.schemas.fsdp.FSDP2PolicyOverride">FSDP2PolicyOverride</h3>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb3"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>utils.schemas.fsdp.FSDP2PolicyOverride()</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<p>Policy for selected modules; unset fields inherit from the default policy.</p>
+</section>
 <section id="axolotl.utils.schemas.fsdp.FSDPConfig" class="level3">
 <h3 class="anchored" data-anchor-id="axolotl.utils.schemas.fsdp.FSDPConfig">FSDPConfig</h3>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb1"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a>utils.schemas.fsdp.FSDPConfig()</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb4"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a>utils.schemas.fsdp.FSDPConfig()</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>FSDP Configuration Schema</p>
 
 
