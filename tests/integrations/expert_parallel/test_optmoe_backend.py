@@ -871,20 +871,32 @@ class TestRuntimeLifecycle:
         return SimpleNamespace(model=model, accelerator=accelerator)
 
     @pytest.mark.parametrize(
-        "param_dtype,fsdp_version,expected",
+        "param_dtype,fsdp_version,model_param_dtype,expected",
         [
-            (None, 2, torch.float32),
-            (torch.bfloat16, 2, torch.bfloat16),
-            (torch.bfloat16, 1, torch.float32),
+            (None, 2, None, torch.float32),
+            (torch.bfloat16, 2, None, torch.bfloat16),
+            (torch.bfloat16, 1, None, torch.float32),
+            (torch.bfloat16, 2, torch.float32, torch.float32),
         ],
     )
     def test_prepared_at_train_begin(
-        self, monkeypatch, optmoe_package, param_dtype, fsdp_version, expected
+        self,
+        monkeypatch,
+        optmoe_package,
+        param_dtype,
+        fsdp_version,
+        model_param_dtype,
+        expected,
     ):
         cfg = _cfg()
         plugin, _ = self._built(cfg, monkeypatch)
         (runtime,) = _FakeRuntime.instances
-        trainer = self._trainer(_qwen3_model(), param_dtype, fsdp_version)
+        model = _qwen3_model()
+        if model_param_dtype is not None:
+            model._axolotl_fsdp2_default_mp_policy = SimpleNamespace(
+                param_dtype=model_param_dtype
+            )
+        trainer = self._trainer(model, param_dtype, fsdp_version)
         (callback,) = plugin.add_callbacks_post_trainer(cfg, trainer)
         assert runtime.prepared == []
         callback.on_train_begin(None, None, None)

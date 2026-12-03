@@ -3076,7 +3076,7 @@ AXOLOTL_CONFIG_CLI_OPTIONS = (
         ("--fsdp-config.mixed-precision-policy",),
         "fsdp_config__mixed_precision_policy",
         "str",
-        "Mixed precision policy for FSDP (e.g., 'fp16', 'bf16')",
+        "FSDP2 mixed-precision policy as a mapping of param_dtype, reduce_dtype, output_dtype, cast_forward_inputs and overrides; unset fields keep the policy derived from bf16/fp16. output_dtype applies to the model output (root unit) only. A string value is accepted but has no effect.",
     ),
     (
         ("--fsdp-version",),

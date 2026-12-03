@@ -18,6 +18,10 @@ from axolotl.monkeypatch.accelerate.fsdp2_grouping import (
 from axolotl.utils.bench import log_gpu_memory_usage
 from axolotl.utils.fp32_norms import get_fp32_norm_patterns, shard_norms_fp32
 from axolotl.utils.logging import get_logger
+from axolotl.utils.precision.fsdp2 import (
+    plan_override_units,
+    resolve_policies,
+)
 
 LOG = get_logger(__name__)
 
@@ -745,7 +749,16 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
             else None
         ),
     }
-    if getattr(model, "_axolotl_lora_fp32_gradients", False):
+    precision = resolve_policies(
+        getattr(model, "_axolotl_fsdp2_mp_policy", None),
+        fsdp2_kwargs["mp_policy"],
+        lora_fp32_gradients=getattr(model, "_axolotl_lora_fp32_gradients", False),
+    )
+    if precision is not None:
+        fsdp2_kwargs["mp_policy"], precision_overrides, root_policy = precision
+        # on the model, not the shared plugin: models prepared later keep their own policy
+        model._axolotl_fsdp2_default_mp_policy = fsdp2_kwargs["mp_policy"]
+    elif getattr(model, "_axolotl_lora_fp32_gradients", False):
         from axolotl.utils.lora_precision import lora_fsdp2_precision_policy
 
         fsdp2_kwargs["mp_policy"] = lora_fsdp2_precision_policy(
@@ -971,7 +984,18 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
             shard_fp32_modules(model, fsdp2_kwargs)
             cast_residual_fp32(model)
 
-        if auto_wrap_policy is not None:
+        override_units: dict = {}
+        root_kwargs = fsdp2_kwargs
+        if precision is not None:
+            override_units = plan_override_units(
+                model,
+                precision_overrides,
+                head=head_no_wrap,
+                direct_read=set(nf4_unwrapped_children) | set(tied_no_wrap),
+            )
+            root_kwargs = {**fsdp2_kwargs, "mp_policy": root_policy}
+
+        if auto_wrap_policy is not None or override_units:
             for module in get_module_children_bottom_up(model)[:-1]:
                 if (
                     module in nf4_unwrapped_children
@@ -986,12 +1010,21 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
                     continue
                 if is_peft_model and isinstance(module, LoraLayer):
                     log_bias_dtype_mismatch |= _process_lora_module_for_fsdp(module)
-                if auto_wrap_policy(module) and not isinstance(module, FSDPModule):
+                unit_policy = override_units.get(module)
+                if (
+                    unit_policy is not None
+                    or (auto_wrap_policy is not None and auto_wrap_policy(module))
+                ) and not isinstance(module, FSDPModule):
                     carve_trainable_dtype(module, fsdp2_kwargs, pinned=no_carve)
-                    fully_shard(module, **fsdp2_kwargs)
+                    if unit_policy is None:
+                        fully_shard(module, **fsdp2_kwargs)
+                    else:
+                        fully_shard(
+                            module, **{**fsdp2_kwargs, "mp_policy": unit_policy}
+                        )
 
         carve_trainable_dtype(model, fsdp2_kwargs, pinned=no_carve)
-        fully_shard(model, **fsdp2_kwargs)
+        fully_shard(model, **root_kwargs)
 
     if log_bias_dtype_mismatch:
         LOG.warning(
