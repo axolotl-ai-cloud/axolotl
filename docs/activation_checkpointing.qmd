@@ -207,7 +207,7 @@ step. With `save: []` and no `save_modules` / `save_matmul_min_k`, when every sa
 registers is confined to modules (expert parallelism's MoE blocks), the modes run only while those
 modules execute and the rest of the layer is recomputed without them. This applies to eager
 checkpointing without activation offloading; under `torch.compile` or with
-`activation_checkpointing.offload` the modes cover the whole layer.
+`activation_checkpointing.offload.selective` the modes cover the whole layer.
 
 This runs eagerly (no `torch.compile`) via torch's selective-checkpoint policy API. Ops are matched
 at the dispatcher level: SDPA and flash-attention are matched out of the box, and custom kernels
