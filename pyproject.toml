@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64", "wheel", "setuptools_scm>=8"]
+requires = ["setuptools>=70.1", "setuptools_scm>=8"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -13,22 +13,24 @@ requires-python = ">=3.12"
 dependencies = [
     # Core ML stack
     "torch>=2.13.0,<2.16.0",
-    "packaging==26.0",
+    "packaging==26.3",
     "huggingface_hub>=1.31.0",
-    "peft==0.21.2",
+    "peft==0.22.0",
     "tokenizers==0.23.3",
-    "transformers==5.22.0",
+    "transformers==5.24.1",
     "accelerate==1.15.0",
-    "datasets==5.0.1",
-    "trl==1.14.1",
+    "datasets==5.2.0",
+    "trl==1.17.1",
+    "tree-recurrence>=0.1.1,<0.2",
     "hf_xet>=1.5.2",
-    "kernels>=0.17.2,<0.18.0",
-    "trackio==0.40.0",
+    "kernels>=0.18.2,<0.19.0",
+    "trackio==0.45.1",
     "typing-extensions==4.15.0",
     "optimum==1.16.2",
     "hf_transfer",
     "sentencepiece",
-    "gradio==6.29.1",
+    "pillow>=13.0.0",
+    "gradio==6.32.0",
     "pydantic==2.13.5",
     "addict",
     "fire",
@@ -48,15 +50,15 @@ dependencies = [
     "nvidia-ml-py==12.560.30",
     "art",
     "tensorboard",
-    "python-dotenv==1.0.1",
+    "python-dotenv==1.2.4",
 
     # Remote filesystems
-    "s3fs==2025.10.0",
-    "gcsfs==2025.10.0",
-    "adlfs==2026.2.0",
-    "ocifs==1.3.2",
+    "s3fs==2026.9.0",
+    "gcsfs==2026.10.1",
+    "adlfs==2026.8.0",
+    "ocifs==1.3.4",
 
-    "zstandard==0.22.0",
+    "zstandard==0.25.0",
     "fastcore",
 
     # lm eval harness
@@ -71,6 +73,7 @@ dependencies = [
     # Axolotl contribs
     "axolotl-contribs-lgpl==0.0.7",
     "axolotl-contribs-mit==0.0.6",
+    "axolotl-cut-cross-entropy[transformers]==0.3.2",
 
     # Telemetry
     "posthog==6.7.11",
@@ -80,7 +83,7 @@ dependencies = [
     # Platform-specific (Linux only)
     "bitsandbytes==0.50.2 ; sys_platform != 'darwin'",
     "triton>=3.4.0 ; sys_platform != 'darwin'",
-    "xformers>=0.0.33.post2 ; sys_platform != 'darwin' and platform_machine != 'aarch64'",
+    "xformers>=0.0.33.post2,<0.0.36 ; sys_platform != 'darwin' and platform_machine != 'aarch64'",
     "liger-kernel==0.8.5 ; sys_platform != 'darwin'",
     "torchao==0.18.0 ; sys_platform != 'darwin' and platform_machine != 'aarch64'",
 
@@ -95,7 +98,8 @@ blackwell = [
     "flash-attn-4[cu13]==4.0.0b35 ; sys_platform == 'linux'",
     "quack-kernels[cu13]==0.6.5 ; sys_platform == 'linux'",
 ]
-modal = ["modal==1.3.0.post1"]
+modal = ["modal==1.6.3"]
+optmoe = ["optmoe==0.1.2 ; sys_platform == 'linux'"]
 baseten = ["truss==0.18.30"]
 coreweave = ["boto3>=1.35"]
 ringmaster = [
@@ -127,6 +131,7 @@ optimizers = [
     "lomo-optim==0.1.1",
     "torch-optimi==0.2.1",
     "came_pytorch==0.1.3",
+    "adam-mini==1.1.1",
     "scao==0.2.2",
     "q-galore-torch==1.0",
 ]
@@ -134,7 +139,7 @@ ray = [
     "ray[train]>=2.59.0",
 ]
 vllm = [
-    "vllm>=0.30.0",
+    "vllm>=0.34.0",
 ]
 llmcompressor = [
     "llmcompressor>=0.10.0",
@@ -266,6 +271,7 @@ docstring-code-format = false
 "wandb" = ["wandb"]
 "trackio" = ["trackio"]
 "mistral-common" = ["mistral_common"]
+"tree-recurrence" = ["tree_recurrence"]
 
 [tool.pytest.ini_options]
 addopts = "-m 'not slow'"
@@ -290,10 +296,11 @@ markers = [
     "distributed_cpu: CPU multi-process (gloo) tests unrelated to NF4 loading",
     "perf: marks tests as performance/memory regression guards (Blackwell only, large E)",
     "integration: marks tests as integration tests (real model modeling paths)",
-    "gpu: tests that require a CUDA device; auto-applied from CUDA skipif reasons and to gpu_blackwell tests (see tests/conftest.py)",
-    "gpu_blackwell: single-GPU tests that cannot run on the L40S lanes (SM100+/Blackwell); auto-applied from Blackwell-only skipif reasons, run only by cicd/cicd_blackwell.sh on B200",
+    "gpu: tests that require a GPU (CUDA, or an Intel GPU in cicd/cicd_xpu.sh); auto-applied from CUDA skipif reasons and to gpu_blackwell tests (see tests/conftest.py)",
+    "gpu_blackwell: single-GPU tests that cannot run on the L40S lanes (SM90+: Hopper or Blackwell); auto-applied from Blackwell-only skipif reasons, run only by cicd/cicd_blackwell.sh on B200",
     "nvfp4: NVFP4 multi-GPU tests that need SM100+ GPUs; run by cicd/nvfp4.sh",
     "allows_global_state: the test changes process-wide registries, patches or torch config on purpose; exempt from the tests/global_state.py leak check",
+    "skip_xpu(reason): tests that cannot run on Intel XPU yet; deselected by cicd/cicd_xpu.sh",
 ]
 
 # UV specific configuration
@@ -321,8 +328,12 @@ conflicts = [
     ],
 ]
 
+# Editable installs of axolotl take the monorepo's copy; published wheels depend on
+# the release on PyPI.
+[tool.uv.sources]
+tree-recurrence = { path = "packages/tree-recurrence", editable = true }
+
 [tool.uv.extra-build-dependencies]
 mamba-ssm = [{ requirement = "torch", match-runtime = true }]
 causal-conv1d = [{ requirement = "torch", match-runtime = true }]
-deepspeed = [{ requirement = "torch", match-runtime = true }]
 auto-gptq = [{ requirement = "torch", match-runtime = true }]

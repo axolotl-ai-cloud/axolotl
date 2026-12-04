@@ -15,11 +15,11 @@ modules hold only their local slice of the experts dim. The registered
 
 from __future__ import annotations
 
-import gc
 import os
 
 import torch
 import torch.distributed as dist
+from accelerate.utils.memory import clear_device_cache
 
 from axolotl.utils.logging import get_logger
 
@@ -174,7 +174,9 @@ def _detect_experts_modules(model):
         yield name, module
 
 
-def shard_expert_weights(model, ep_group) -> int:
+def shard_expert_weights(
+    model: torch.nn.Module, ep_group: dist.ProcessGroup | None
+) -> int:
     """Slice expert weights along dim 0 per the EP rank.
 
     Args:
@@ -274,9 +276,7 @@ def shard_expert_weights(model, ep_group) -> int:
         # Drop refs to any leftover full-size storage and return cached memory
         # to the allocator. Without this, the original `from_pretrained`
         # allocations stay reserved and `memory_allocated()` doesn't drop.
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        clear_device_cache(garbage_collection=True)
 
         # Append (don't overwrite) — other systems may have set this too.
         existing = list(getattr(model, "_ddp_params_and_buffers_to_ignore", []))

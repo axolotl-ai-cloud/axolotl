@@ -10,6 +10,7 @@ in their own fp32 group.
 from __future__ import annotations
 
 import torch
+from accelerate.utils.memory import clear_device_cache
 
 from axolotl.integrations.kernels.adapters import ModelAdapter, load_base_model_config
 from axolotl.utils.logging import get_logger
@@ -71,7 +72,6 @@ def _maybe_truncate_layers(model) -> None:
     trunc = os.environ.get("DSV4_TRUNCATE_LAYERS")
     if not trunc:
         return
-    import gc
 
     import torch.nn as nn
 
@@ -93,8 +93,7 @@ def _maybe_truncate_layers(model) -> None:
                 for k, v in list(vars(cfg_obj).items()):
                     if isinstance(v, list) and len(v) in (orig, orig + 1):
                         setattr(cfg_obj, k, v[: n + (len(v) - orig)])
-            gc.collect()
-            torch.cuda.empty_cache()
+            clear_device_cache(garbage_collection=True)
             LOG.warning("DSV4_TRUNCATE_LAYERS=%d: truncated decoder stack (debug)", n)
             break
 

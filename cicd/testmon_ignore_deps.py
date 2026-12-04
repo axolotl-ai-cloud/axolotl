@@ -34,7 +34,7 @@ TRACKED = frozenset(
         "torchao",
         "bitsandbytes",
         "liger-kernel",
-        "cut-cross-entropy",
+        "axolotl-cut-cross-entropy",
         "kernels",
         "triton",
         "xformers",

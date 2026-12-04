@@ -16,8 +16,15 @@ from typing import Generator
 import httpx
 import pytest
 
-from axolotl.utils.dict import DictDefault
+# Must precede axolotl imports; telemetry reads it at import time.
+os.environ["AXOLOTL_DO_NOT_TRACK"] = "1"
+os.environ["DO_NOT_TRACK"] = "1"
+# The CLI calls load_dotenv(); keep a local .env from leaking into tests.
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
+from axolotl.utils.dict import DictDefault  # noqa: E402
+
+from tests.cuda_init_guard import CudaInitGuard
 from tests.global_state import GlobalStateGuard
 from tests.hf_offline_utils import (
     enable_hf_offline,
@@ -25,6 +32,9 @@ from tests.hf_offline_utils import (
 )
 
 logging.getLogger("filelock").setLevel(logging.CRITICAL)
+
+# Installed at import so it also sees the conftests pytest loads before pytest_configure.
+_cuda_init_guard = CudaInitGuard.from_env()
 
 
 @pytest.fixture(autouse=True)
@@ -52,6 +62,22 @@ def capture_axolotl_warnings(caplog):
             yield
     finally:
         ax_logger.propagate = old_propagate
+
+
+@pytest.fixture(params=["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def inferred_device(request):
+    """For tests whose device is picked by Accelerate/PEFT rather than the test itself.
+
+    Each case runs only on the matching host, so the CPU lane keeps the cpu case and the
+    GPU lane's ``-m gpu`` keeps the cuda case without either running on the wrong device.
+    """
+    import torch
+
+    if request.param == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    if request.param == "cpu" and torch.cuda.is_available():
+        pytest.skip("the library places this test on the accelerator here")
+    return request.param
 
 
 def _apply_transformers_test_shims():
@@ -84,6 +110,8 @@ def _apply_transformers_test_shims():
 def pytest_configure(config):
     _apply_transformers_test_shims()
     config.pluginmanager.register(GlobalStateGuard(config), "axolotl-global-state")
+    if _cuda_init_guard is not None:
+        config.pluginmanager.register(_cuda_init_guard, "axolotl-cuda-init-guard")
 
 
 # A device-side assert / illegal access poisons the process-wide CUDA context, so
@@ -889,9 +917,3 @@ def test_load_fixtures(
     download_llama2_model_fixture,
 ):
     pass
-
-
-@pytest.fixture(autouse=True)
-def disable_telemetry(monkeypatch):
-    monkeypatch.setenv("AXOLOTL_DO_NOT_TRACK", "1")
-    yield

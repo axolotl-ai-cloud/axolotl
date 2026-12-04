@@ -19,7 +19,10 @@ def test_checkpoint_wrapped_adapter_round_trips_sharded_state(tmp_path, monkeypa
     from torch.distributed.device_mesh import init_device_mesh
     from transformers import LlamaConfig, LlamaForCausalLM
 
-    from axolotl.monkeypatch.accelerate.fsdp2 import fsdp2_prepare_model
+    from axolotl.monkeypatch.accelerate.fsdp2 import (
+        fsdp2_apply_ac,
+        fsdp2_prepare_model,
+    )
     from axolotl.monkeypatch.peft.state_dict import (
         patch_peft_checkpoint_wrapper_prefixes,
     )
@@ -69,7 +72,9 @@ def test_checkpoint_wrapped_adapter_round_trips_sharded_state(tmp_path, monkeypa
                 parallelism_config=SimpleNamespace(fsdp_dim_names=("dp_shard",)),
             ),
         )
-        model = fsdp2_prepare_model(accelerator, model)
+        # accelerate's `_prepare_fsdp2` order
+        plugin.set_auto_wrap_policy(model)
+        model = fsdp2_prepare_model(accelerator, fsdp2_apply_ac(accelerator, model))
         assert any("_checkpoint_wrapped_module" in n for n, _ in model.named_modules())
 
         save_plugin = SimpleNamespace(
@@ -134,14 +139,14 @@ def test_native_frozen_adapter_state_ignores_base_parameters(monkeypatch):
 
     monkeypatch.setattr(fsdp_utils, "_get_model_state_dict", original)
     monkeypatch.setattr(checkpoint_state, "get_model_state_dict", get_state)
-    import peft
+    from axolotl.monkeypatch.accelerate import fsdp2_checkpoint
 
     monkeypatch.setattr(
-        peft,
-        "get_peft_model_state_dict",
-        lambda _model, state_dict, adapter_name: {
+        fsdp2_checkpoint,
+        "select_adapter_state",
+        lambda _model, state, _adapter: {
             key: value
-            for key, value in state_dict.items()
+            for key, value in state.items()
             if "lora_" in key or "modules_to_save" in key
         },
     )

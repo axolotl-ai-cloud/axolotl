@@ -51,10 +51,12 @@ adam_beta2: 0.995
 max_grad_norm: 0.1
 
 bf16: auto
-tf32: true
+tf32: auto
 
-gradient_checkpointing: true
-activation_offloading: true
+activation_checkpointing:
+  enabled: true
+  offload:
+    all: cpu
 logging_steps: 1
 
 gemma4_hybrid_attn_impl: true

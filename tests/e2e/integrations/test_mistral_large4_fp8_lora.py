@@ -9,10 +9,12 @@ from axolotl.loaders import ModelLoader, load_tokenizer
 from axolotl.utils.config import normalize_config, prepare_plugins, validate_config
 from axolotl.utils.dict import DictDefault
 
+from tests.cuda_gates import cuda_capability_below
+
 pytestmark = [
     pytest.mark.gpu,
     pytest.mark.skipif(
-        not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
+        not torch.cuda.is_available() or cuda_capability_below(8, 9),
         reason="CUDA with FP8 support (sm89+) required",
     ),
 ]
@@ -105,7 +107,7 @@ def test_mistral_large4_fp8_lora_trains(bf16_dir, temp_dir, attn_kernel):
             ],
             "attn_implementation": "sdpa",
             "bf16": True,
-            "gradient_checkpointing": True,
+            "activation_checkpointing": True,
             "sequence_len": 128,
             "micro_batch_size": 2,
             "num_epochs": 1,
