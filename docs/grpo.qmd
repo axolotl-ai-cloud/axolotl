@@ -591,7 +591,7 @@ Available in TRL >= 1.8. Adds an entropy bonus to encourage exploration.
 | `min_p` | float | `null` | Minimum probability threshold |
 | `repetition_penalty` | float | `null` | Penalty for repeated tokens |
 | `generation_kwargs` | dict | `null` | Additional vLLM SamplingParams (e.g., `stop_token_ids`); not with `async_prefetch` |
-| `chat_template_kwargs` | dict | `null` | Chat template kwargs (e.g., `{enable_thinking: false}`) |
+| `chat_template_kwargs` | dict | `null` | Chat template kwargs (e.g., `{enable_thinking: false}`); overrides the top-level `chat_template_kwargs` per key |
 | `vllm_guided_decoding_regex` | str | `null` | Regex constraint for structured/guided decoding (mapped to TRL's `vllm_structured_outputs_regex` on TRL >= 1.7); not with `async_prefetch` |
 
 ### Async pipeline

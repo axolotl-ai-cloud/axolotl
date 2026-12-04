@@ -297,6 +297,24 @@ class DPODataset(EvaluationDatasetConfig):
     field_messages: str | None = None
     field_chosen: str | None = None
     field_rejected: str | None = None
+    field_tools: str | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": 'Key containing the tools passed to the chat template (default: "tools")'
+        },
+    )
+    message_property_mappings: dict[str, str] | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": "Mapping of message properties from the dataset to the chat template (default: {'role': 'role', 'content': 'content'}). Unmapped properties the template reads are passed through by name."
+        },
+    )
+    roles: dict[str, list[str]] | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": "Roles mapping in the messages, as {target_role: [source_roles]}."
+        },
+    )
 
 
 class StepwiseSupervisedDataset(EvaluationDatasetConfig):
@@ -331,6 +349,25 @@ class KTODataset(EvaluationDatasetConfig):
     data_files: list[str] | None = None
     trust_remote_code: bool | None = False
     revision: str | None = None
+    field_messages: str | None = None
+    field_tools: str | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": 'Key containing the tools passed to the chat template (default: "tools")'
+        },
+    )
+    message_property_mappings: dict[str, str] | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": "Mapping of message properties from the dataset to the chat template (default: {'role': 'role', 'content': 'content'}). Unmapped properties the template reads are passed through by name."
+        },
+    )
+    roles: dict[str, list[str]] | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": "Roles mapping in the messages, as {target_role: [source_roles]}."
+        },
+    )
 
 
 class SyntheticDataset(EvaluationDatasetConfig):

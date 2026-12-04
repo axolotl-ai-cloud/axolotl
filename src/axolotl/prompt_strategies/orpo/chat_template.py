@@ -4,9 +4,11 @@ from typing import Any, Dict, Generator, List, Optional, Tuple
 
 from pydantic import BaseModel
 
+from axolotl.prompt_strategies.dpo import chat_template as dpo_chat_template
 from axolotl.prompt_tokenizers import IGNORE_INDEX, PromptTokenizingStrategy
 from axolotl.prompters import Prompter
 from axolotl.utils.chat_templates import get_chat_template_from_config
+from axolotl.utils.dict import DictDefault
 
 
 class Message(BaseModel):
@@ -222,9 +224,21 @@ class ORPOTokenizingStrategy(PromptTokenizingStrategy):
 class ORPOPrompter(Prompter):
     """Single Turn prompter for ORPO"""
 
-    def __init__(self, chat_template, tokenizer):
+    def __init__(self, chat_template, tokenizer, chat_template_kwargs=None):
         self.chat_template = chat_template
         self.tokenizer = tokenizer
+        self.chat_template_kwargs = chat_template_kwargs or {}
+
+    def _render(self, conversation, add_generation_prompt: bool) -> str:
+        return self.tokenizer.apply_chat_template(
+            conversation,
+            tokenize=False,
+            **{
+                "chat_template": self.chat_template,
+                "add_generation_prompt": add_generation_prompt,
+                **self.chat_template_kwargs,
+            },
+        )
 
     def build_prompt(
         self,
@@ -235,32 +249,17 @@ class ORPOPrompter(Prompter):
             conversation.append(message.to_chat())
             if message.role == "system":
                 yield (
-                    self.tokenizer.apply_chat_template(
-                        conversation,
-                        add_generation_prompt=False,
-                        chat_template=self.chat_template,
-                        tokenize=False,
-                    ),
+                    self._render(conversation, add_generation_prompt=False),
                     False,
                 )
             if message.role == "user":
                 yield (
-                    self.tokenizer.apply_chat_template(
-                        conversation,
-                        add_generation_prompt=True,
-                        chat_template=self.chat_template,
-                        tokenize=False,
-                    ),
+                    self._render(conversation, add_generation_prompt=True),
                     False,
                 )
             if message.role == "assistant":
                 yield (
-                    self.tokenizer.apply_chat_template(
-                        conversation,
-                        add_generation_prompt=False,
-                        chat_template=self.chat_template,
-                        tokenize=False,
-                    ),
+                    self._render(conversation, add_generation_prompt=False),
                     True,
                 )
 
@@ -269,34 +268,33 @@ def argilla(cfg, **kwargs):
     dataset_parser = ORPODatasetParsingStrategy()
 
     def transform_fn(sample, tokenizer=None):
-        res = {}
-
         chat_template_string = get_chat_template_from_config(
             cfg=cfg, tokenizer=tokenizer
         )
-
-        res["prompt"] = tokenizer.apply_chat_template(
-            [msg.to_chat() for msg in dataset_parser.get_prompt(sample).messages],
-            add_generation_prompt=True,
-            chat_template=chat_template_string,
-            tokenize=False,
+        prompter = ORPOPrompter(
+            chat_template_string,
+            tokenizer,
+            DictDefault(cfg.get("chat_template_kwargs") or {}).to_dict(),
         )
-        prompt_str_len = len(res["prompt"])
-        res["chosen"] = tokenizer.apply_chat_template(
-            [msg.to_chat() for msg in dataset_parser.get_chosen(sample).messages],
-            add_generation_prompt=False,
-            chat_template=chat_template_string,
-            tokenize=False,
-        )[prompt_str_len:]
-        res["rejected"] = tokenizer.apply_chat_template(
-            [msg.to_chat() for msg in dataset_parser.get_rejected(sample).messages],
-            add_generation_prompt=False,
-            chat_template=chat_template_string,
-            tokenize=False,
-        )[prompt_str_len:]
 
-        return res
+        history = [msg.to_chat() for msg in dataset_parser.get_prompt(sample).messages]
+        chosen = dataset_parser.get_chosen(sample).messages[-1].to_chat()
+        rejected = dataset_parser.get_rejected(sample).messages[-1].to_chat()
+        prompt, (chosen_text, rejected_text) = dpo_chat_template.split_completions(
+            prompter._render, history, [chosen, rejected]
+        )
+        return {"prompt": prompt, "chosen": chosen_text, "rejected": rejected_text}
 
     # the source chosen/rejected columns are message lists; datasets keeps a column's
     # feature when a map returns the same name, so rebuild them from the rendered strings
     return transform_fn, {"remove_columns": ["chosen", "rejected"]}
+
+
+def default(cfg, dataset_idx=0, **kwargs):
+    """Conversation plus chosen/rejected messages, as DPO ``chat_template.default``."""
+    return dpo_chat_template.default(cfg, dataset_idx=dataset_idx, **kwargs)
+
+
+def argilla_chat(cfg, dataset_idx=0, **kwargs):
+    """Full chosen/rejected conversations, as DPO ``chat_template.argilla_chat``."""
+    return dpo_chat_template.argilla_chat(cfg, dataset_idx=dataset_idx, **kwargs)

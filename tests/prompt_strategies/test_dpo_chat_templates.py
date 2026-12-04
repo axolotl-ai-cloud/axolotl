@@ -2,14 +2,18 @@
 tests for chat_template prompt strategy
 """
 
+import json
 import unittest
+from copy import deepcopy
 
 import pytest
 from datasets import Dataset
 from transformers import AutoTokenizer
 
 from axolotl.prompt_strategies.dpo.chat_template import argilla_chat, default
+from axolotl.utils.chat_templates import get_chat_template
 from axolotl.utils.dict import DictDefault
+from axolotl.utils.schemas.datasets import DPODataset
 
 from tests.hf_offline_utils import enable_hf_offline
 
@@ -418,6 +422,254 @@ class TestDPOChatTemplateToolRole:
         assert '"name": "f"' in result["prompt"]
 
 
+WEATHER_TOOLS = json.dumps(
+    [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Weather for a city.",
+                "parameters": json.dumps(
+                    {"type": "object", "properties": {"city": {"type": "string"}}}
+                ),
+            },
+        }
+    ]
+)
+WEATHER_CALL = {
+    "id": "c1",
+    "type": "function",
+    "function": {"name": "get_weather", "arguments": '{"city":"Paris"}'},
+}
+RENDERED_WEATHER_CALL = (
+    '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n</tool_call>'
+)
+
+
+class TestDPOChatTemplateToolCalling:
+    """Unmapped message keys the template reads, tools and chat_template_kwargs reach the render."""
+
+    def test_default_renders_tools_and_tool_calls(self, qwen3_tokenizer):
+        sample = {
+            "messages": [
+                {"role": "user", "content": "Weather in Paris?"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [deepcopy(WEATHER_CALL)],
+                },
+                {"role": "tool", "content": "18C"},
+            ],
+            "chosen": {"role": "assistant", "content": "It's 18C."},
+            "rejected": {"role": "assistant", "content": "No idea."},
+            "tools": WEATHER_TOOLS,
+        }
+        transform_fn, _ = default(
+            DictDefault(
+                {
+                    "chat_template": "qwen3",
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "datasets": [{"type": "chat_template"}],
+                }
+            )
+        )
+        result = transform_fn(sample, tokenizer=qwen3_tokenizer)
+
+        assert (
+            '{"type": "function", "function": {"name": "get_weather"'
+            in (result["prompt"])
+        )
+        assert RENDERED_WEATHER_CALL in result["prompt"]
+        assert result["prompt"].endswith("<think>\n\n</think>\n\n")
+        assert result["chosen"] == "It's 18C.<|im_end|>"
+
+    def test_argilla_chat_keeps_tool_calls(self, qwen3_tokenizer):
+        history = [
+            {"role": "user", "content": "Weather in Paris?"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [deepcopy(WEATHER_CALL)],
+            },
+            {"role": "tool", "content": "18C"},
+        ]
+        sample = {
+            "chosen": history + [{"role": "assistant", "content": "It's 18C."}],
+            "rejected": history + [{"role": "assistant", "content": "No idea."}],
+            "tools": WEATHER_TOOLS,
+        }
+        transform_fn, _ = argilla_chat(
+            DictDefault(
+                {"chat_template": "qwen3", "datasets": [{"type": "chat_template"}]}
+            )
+        )
+        result = transform_fn(sample, tokenizer=qwen3_tokenizer)
+
+        assert (
+            '{"type": "function", "function": {"name": "get_weather"'
+            in (result["prompt"])
+        )
+        assert RENDERED_WEATHER_CALL in result["prompt"]
+
+
+class TestDPOChatTemplateReasoning:
+    """prompt + chosen reproduces the template's render when its generation prompt opens a think block."""
+
+    def test_default_keeps_chosen_reasoning(self, qwen3_tokenizer):
+        sample = {
+            "messages": [{"role": "user", "content": "2+2?"}],
+            "chosen": {
+                "role": "assistant",
+                "content": "4",
+                "reasoning_content": "Add them.",
+            },
+            "rejected": {"role": "assistant", "content": "5"},
+        }
+        transform_fn, _ = default(
+            DictDefault(
+                {"chat_template": "qwen3", "datasets": [{"type": "chat_template"}]}
+            )
+        )
+        result = transform_fn(sample, tokenizer=qwen3_tokenizer)
+
+        rendered = qwen3_tokenizer.apply_chat_template(
+            sample["messages"] + [sample["chosen"]],
+            chat_template=get_chat_template("qwen3"),
+            tokenize=False,
+        )
+        assert result["prompt"].endswith("<|im_start|>assistant\n<think>\n")
+        assert result["prompt"] + result["chosen"] == rendered.rstrip()
+        assert "Add them." in result["chosen"]
+
+    def test_default_keeps_shared_reply_prefix_in_completions(self, llama3_tokenizer):
+        sample = {
+            "messages": [{"role": "user", "content": "2+2?"}],
+            "chosen": {"role": "assistant", "content": "The answer is 4"},
+            "rejected": {"role": "assistant", "content": "The answer is 5"},
+        }
+        transform_fn, _ = default(
+            DictDefault(
+                {"chat_template": "llama3", "datasets": [{"type": "chat_template"}]}
+            )
+        )
+        result = transform_fn(sample, tokenizer=llama3_tokenizer)
+
+        assert result["prompt"].endswith(
+            "<|start_header_id|>assistant<|end_header_id|>\n\n"
+        )
+        assert result["chosen"] == "The answer is 4<|eot_id|>"
+        assert result["rejected"] == "The answer is 5<|eot_id|>"
+
+    def test_default_keeps_system_prompt_on_last_turn_templates(self, qwen3_tokenizer):
+        """Mistral v0.3 renders the system prompt only while the user turn is last."""
+        sample = {
+            "messages": [
+                {"role": "system", "content": "Be terse."},
+                {"role": "user", "content": "hi"},
+            ],
+            "chosen": {"role": "assistant", "content": "Yes"},
+            "rejected": {"role": "assistant", "content": "No"},
+        }
+        transform_fn, _ = default(
+            DictDefault(
+                {
+                    "chat_template": "mistral_v2v3",
+                    "datasets": [{"type": "chat_template"}],
+                }
+            )
+        )
+        result = transform_fn(sample, tokenizer=qwen3_tokenizer)
+
+        assert result["prompt"].endswith("[INST] Be terse.\n\nhi[/INST]")
+        assert result["chosen"] == " Yes" + qwen3_tokenizer.eos_token
+
+    @pytest.mark.parametrize(
+        "chosen, expected",
+        [
+            (
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"function": {"name": "f"}}],
+                },
+                "<call>f</call></assistant>",
+            ),
+            (
+                {"role": "assistant", "content": "4", "reasoning_content": "Add."},
+                "<think>Add.</think>4</assistant>",
+            ),
+        ],
+        ids=["tool_call_only", "reasoning"],
+    )
+    def test_default_locates_reply_when_user_turn_closes_only_when_last(
+        self, qwen3_tokenizer, chosen, expected
+    ):
+        template = (
+            "{% for message in messages %}{% if message.role == 'user' %}"
+            "<user>{{ message.content }}{% if loop.last %}</user>{% endif %}"
+            "{% else %}<assistant>{% if message.reasoning_content %}"
+            "<think>{{ message.reasoning_content }}</think>{% endif %}"
+            "{{ message.content }}{% for call in message.tool_calls or [] %}"
+            "<call>{{ call.function.name }}</call>{% endfor %}</assistant>{% endif %}"
+            "{% endfor %}{% if add_generation_prompt %}<assistant>{% endif %}"
+        )
+        transform_fn, _ = default(
+            DictDefault(
+                {
+                    "chat_template": "jinja",
+                    "chat_template_jinja": template,
+                    "datasets": [{"type": "chat_template"}],
+                }
+            )
+        )
+        sample = {
+            "messages": [{"role": "user", "content": "2+2?"}],
+            "chosen": chosen,
+            "rejected": {"role": "assistant", "content": "5"},
+        }
+        result = transform_fn(sample, tokenizer=qwen3_tokenizer)
+
+        assert result["prompt"] == "<user>2+2?</user><assistant>"
+        assert result["chosen"] == expected
+
+
+class TestDPODatasetSchema:
+    """Chat template fields survive the DPO dataset schema."""
+
+    def test_dpo_dataset_schema_keeps_chat_template_fields(self):
+        fields = {
+            "field_tools": "functions",
+            "message_property_mappings": {"role": "from", "content": "value"},
+            "roles": {"user": ["human"], "assistant": ["gpt"]},
+        }
+        ds = DPODataset(path="x", type="chat_template.default", **fields)
+
+        assert ds.model_dump(include=set(fields)) == fields
+
+
+class TestDPOChatTemplateRoles:
+    """Roles outside the role map fail loudly instead of rendering a broken turn."""
+
+    @pytest.mark.parametrize(
+        "message",
+        [{"role": "human", "content": "hi"}, {"content": "hi"}],
+        ids=["unmapped_role", "missing_role"],
+    )
+    def test_default_rejects_unknown_roles(self, qwen3_tokenizer, message):
+        transform_fn, _ = default(
+            DictDefault(
+                {"chat_template": "qwen3", "datasets": [{"type": "chat_template"}]}
+            )
+        )
+        sample = {
+            "messages": [message],
+            "chosen": {"role": "assistant", "content": "Yes"},
+            "rejected": {"role": "assistant", "content": "No"},
+        }
+        with pytest.raises(ValueError, match="roles"):
+            transform_fn(sample, tokenizer=qwen3_tokenizer)
+
+
 class TestDPOChatTemplateVision:
     """Vision samples stay conversational so TRL renders them with the processor."""
 
@@ -453,6 +705,31 @@ class TestDPOChatTemplateVision:
             "rejected": [sample["rejected"]],
         }
         assert "images" not in map_kwargs["remove_columns"]
+
+    def test_default_keeps_tool_arguments_as_json_for_image_datasets(
+        self, qwen3_tokenizer
+    ):
+        call = {"type": "function", "function": {"name": "f", "arguments": '{"a":1}'}}
+        sample = {
+            "messages": [
+                {"role": "user", "content": [{"type": "image"}]},
+                {"role": "assistant", "content": "", "tool_calls": [call]},
+                {"role": "tool", "content": "ok"},
+            ],
+            "chosen": {"role": "assistant", "content": "A cat."},
+            "rejected": {"role": "assistant", "content": "A dog."},
+            "images": ["cat.png"],
+        }
+        transform_fn, _ = default(
+            DictDefault(
+                {"chat_template": "qwen3", "datasets": [{"type": "chat_template"}]}
+            )
+        )
+
+        result = transform_fn(sample, tokenizer=qwen3_tokenizer)
+
+        arguments = result["prompt"][1]["tool_calls"][0]["function"]["arguments"]
+        assert json.loads(arguments) == {"a": 1}
 
 
 if __name__ == "__main__":

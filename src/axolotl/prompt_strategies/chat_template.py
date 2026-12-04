@@ -59,6 +59,144 @@ def _extract_input_ids(result):
     return result["input_ids"] if isinstance(result, dict) else result
 
 
+def transform_chat_message(
+    message: dict,
+    message_property_mappings: dict[str, str],
+    roles: dict[str, str],
+    chat_template_msg_variables: Set[str],
+    split_thinking: bool | None = False,
+    template_thinking_key: str = "reasoning_content",
+) -> dict:
+    # Build the initial transformed message from the mappings
+    transformed_message = {}
+    for key, value in message_property_mappings.items():
+        if message.get(value) is not None:
+            transformed_message[key] = message[value]
+        else:
+            LOG.debug(
+                f"Could not find value for property {value} in message: {message}"
+            )
+
+    # Map the role if necessary
+    if "role" in transformed_message:
+        transformed_message["role"] = roles.get(
+            transformed_message["role"], transformed_message["role"]
+        )
+
+    # TODO handle reasoning_content with split_thinking
+    # if the role is assistant that we want to use reasoning_content
+    if split_thinking and transformed_message["role"] == "assistant":
+        content = transformed_message["content"]
+        thinking_pairs = [
+            ("<think>", "</think>"),
+            ("<reasoning>", "</reasoning>"),
+            ("<|begin_of_thought|>", "<|end_of_thought|>"),
+        ]
+        content_pairs = [("<|begin_of_solution|>", "<|end_of_solution|>")]
+        for tpair in thinking_pairs:
+            # check if the thinking pair is in the content
+            if tpair[0] in content and tpair[1] in content:
+                # find the start and end index of the thinking pair
+                t_start_idx = content.find(tpair[0])
+                t_end_idx = content.find(tpair[1])
+
+                # get the thinking content
+                thinking_content = content[t_start_idx + len(tpair[0]) : t_end_idx]
+                transformed_message[template_thinking_key] = thinking_content.strip()
+
+                # take remainder of the content
+                # strip whitespace from beginning of the remainder (thinking tokens)
+                remainder = content[t_end_idx + len(tpair[1]) :].lstrip()
+
+                # check if the content pair is in the remainder
+                cpair_found = False
+                for cpair in content_pairs:
+                    if cpair[0] in remainder and cpair[1] in remainder:
+                        # find the start and end index of the content pair
+                        c_start_idx = remainder.find(cpair[0])
+                        c_end_idx = remainder.find(cpair[1])
+
+                        # get the content content
+                        content_content = remainder[
+                            c_start_idx + len(cpair[0]) : c_end_idx
+                        ]
+                        transformed_message["content"] = content_content.strip()
+                        cpair_found = True
+                        break
+
+                # else, the content is the remainder
+                if not cpair_found:
+                    transformed_message["content"] = remainder
+                break
+
+    # Determine which keys in the original message were not mapped
+    mapped_values = set(message_property_mappings.values())
+    remaining_keys = set(message) - mapped_values
+
+    # Keep only the properties defined in the chat template
+    # and not already mapped
+    for key in chat_template_msg_variables:
+        if key in remaining_keys:
+            val = message.get(key)
+            if val is not None:
+                transformed_message[key] = val
+
+    if "tool_calls" in transformed_message and transformed_message["tool_calls"]:
+        for tool_call in transformed_message["tool_calls"]:
+            if "function" in tool_call and "arguments" in tool_call["function"]:
+                args = tool_call["function"]["arguments"]
+                if isinstance(args, str):
+                    try:
+                        tool_call["function"]["arguments"] = json.loads(args)
+                    except json.JSONDecodeError as e:
+                        LOG.error(
+                            f"Error parsing tool_calls arguments as JSON. "
+                            f"Function: {tool_call.get('function', {}).get('name', 'unknown')}, "
+                            f"Arguments string: {args!r}, "
+                            f"Error: {e}"
+                        )
+                        raise
+
+    return transformed_message
+
+
+def parse_tools(tools) -> list[dict] | None:
+    if tools is None:
+        return None
+
+    # Some datasets have tools set to str
+    if isinstance(tools, str):
+        try:
+            tools = json.loads(tools)
+        except json.JSONDecodeError as e:
+            LOG.error(f"Error parsing tool parameters as JSON. Error: {e}")
+            raise
+    if isinstance(tools, list):
+        # Process each tool to handle JSON string parameters
+        for tool in tools:
+            if isinstance(tool, dict) and "function" in tool:
+                function = tool["function"]
+                if "parameters" in function:
+                    params = function["parameters"]
+                    if isinstance(params, str):
+                        try:
+                            function["parameters"] = json.loads(params)
+                        except json.JSONDecodeError as e:
+                            LOG.error(
+                                f"Error parsing tool parameters as JSON. "
+                                f"Function: {function.get('name', 'unknown')}, "
+                                f"Parameters string: {params!r}, "
+                                f"Error: {e}"
+                            )
+                            raise
+        return tools
+
+    raise ValueError(
+        "Unknown tools format. Please convert it into a list[dict].\n"
+        f"Current format: {type(tools)}"
+    )
+
+
 class ChatTemplatePrompter(Prompter):
     """Prompter for HF chat templates"""
 
@@ -1327,140 +1465,21 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
                     turn["name"] = call_names[tool_call_id]
 
     def transform_message(self, message: dict) -> dict:
-        # Build the initial transformed message from the mappings
-        transformed_message = {}
-        for key, value in self.prompter.message_property_mappings.items():
-            if message.get(value) is not None:
-                transformed_message[key] = message[value]
-            else:
-                LOG.debug(
-                    f"Could not find value for property {value} in message: {message}"
-                )
-
-        # Map the role if necessary
-        if "role" in transformed_message:
-            transformed_message["role"] = self.prompter.roles.get(
-                transformed_message["role"], transformed_message["role"]
-            )
-
-        # TODO handle reasoning_content with split_thinking
-        # if the role is assistant that we want to use reasoning_content
-        if self.split_thinking and transformed_message["role"] == "assistant":
-            content = transformed_message["content"]
-            thinking_pairs = [
-                ("<think>", "</think>"),
-                ("<reasoning>", "</reasoning>"),
-                ("<|begin_of_thought|>", "<|end_of_thought|>"),
-            ]
-            content_pairs = [("<|begin_of_solution|>", "<|end_of_solution|>")]
-            for tpair in thinking_pairs:
-                # check if the thinking pair is in the content
-                if tpair[0] in content and tpair[1] in content:
-                    # find the start and end index of the thinking pair
-                    t_start_idx = content.find(tpair[0])
-                    t_end_idx = content.find(tpair[1])
-
-                    # get the thinking content
-                    thinking_content = content[t_start_idx + len(tpair[0]) : t_end_idx]
-                    transformed_message[self.prompter.template_thinking_key] = (
-                        thinking_content.strip()
-                    )
-
-                    # take remainder of the content
-                    # strip whitespace from beginning of the remainder (thinking tokens)
-                    remainder = content[t_end_idx + len(tpair[1]) :].lstrip()
-
-                    # check if the content pair is in the remainder
-                    cpair_found = False
-                    for cpair in content_pairs:
-                        if cpair[0] in remainder and cpair[1] in remainder:
-                            # find the start and end index of the content pair
-                            c_start_idx = remainder.find(cpair[0])
-                            c_end_idx = remainder.find(cpair[1])
-
-                            # get the content content
-                            content_content = remainder[
-                                c_start_idx + len(cpair[0]) : c_end_idx
-                            ]
-                            transformed_message["content"] = content_content.strip()
-                            cpair_found = True
-                            break
-
-                    # else, the content is the remainder
-                    if not cpair_found:
-                        transformed_message["content"] = remainder
-                    break
-
-        # Determine which keys in the original message were not mapped
-        mapped_values = set(self.prompter.message_property_mappings.values())
-        remaining_keys = set(message) - mapped_values
-
-        # Keep only the properties defined in the chat template
-        # and not already mapped
-        for key in self.prompter.chat_template_msg_variables:
-            if key in remaining_keys:
-                val = message.get(key)
-                if val is not None:
-                    transformed_message[key] = val
-
-        if "tool_calls" in transformed_message and transformed_message["tool_calls"]:
-            for tool_call in transformed_message["tool_calls"]:
-                if "function" in tool_call and "arguments" in tool_call["function"]:
-                    args = tool_call["function"]["arguments"]
-                    if isinstance(args, str):
-                        try:
-                            tool_call["function"]["arguments"] = json.loads(args)
-                        except json.JSONDecodeError as e:
-                            LOG.error(
-                                f"Error parsing tool_calls arguments as JSON. "
-                                f"Function: {tool_call.get('function', {}).get('name', 'unknown')}, "
-                                f"Arguments string: {args!r}, "
-                                f"Error: {e}"
-                            )
-                            raise
-
-        return transformed_message
+        return transform_chat_message(
+            message,
+            self.prompter.message_property_mappings,
+            self.prompter.roles,
+            self.prompter.chat_template_msg_variables,
+            split_thinking=self.split_thinking,
+            template_thinking_key=self.prompter.template_thinking_key,
+        )
 
     def _get_images(self, prompt):
         return prompt.get(self.images, None)
 
     def _get_tools(self, prompt) -> list[dict] | None:
         """Get tools from prompt if available."""
-        tools = prompt.get(self.prompter.field_tools, None)
-        if tools is None:
-            return None
-
-        # Some datasets have tools set to str
-        if isinstance(tools, str):
-            try:
-                tools = json.loads(tools)
-            except json.JSONDecodeError as e:
-                LOG.error(f"Error parsing tool parameters as JSON. Error: {e}")
-                raise
-        if isinstance(tools, list):
-            # Process each tool to handle JSON string parameters
-            for tool in tools:
-                if isinstance(tool, dict) and "function" in tool:
-                    function = tool["function"]
-                    if "parameters" in function:
-                        params = function["parameters"]
-                        if isinstance(params, str):
-                            try:
-                                function["parameters"] = json.loads(params)
-                            except json.JSONDecodeError as e:
-                                LOG.error(
-                                    f"Error parsing tool parameters as JSON. "
-                                    f"Function: {function.get('name', 'unknown')}, "
-                                    f"Parameters string: {params!r}, "
-                                    f"Error: {e}"
-                                )
-                                raise
-            return tools
-
-        raise ValueError(
-            "Unknown tools format. Please convert it into a list[dict].\n"
-            f"Current format: {type(tools)}"
-        )
+        return parse_tools(prompt.get(self.prompter.field_tools, None))
 
     def _get_messages(self, prompt):
         messages = prompt.get(self.prompter.field_messages, None)
