@@ -136,6 +136,13 @@ export BUNDLE=$HOME/axolotl-airgap
 
 ::: {.callout-important}
 Pin `AXOLOTL_REF` to a commit whose `pyproject.toml` matches the pins this guide uses (`transformers==5.18.0`, `kernels>=0.17,<0.18`). The example commit is on `main` (`VERSION` 0.20.1.dev0). The `v0.20.0` tag pins `transformers==5.17.0` and `kernels>=0.16,<0.17`, so check `pyproject.toml` at your ref before relying on the versions below.
+
+The bundle carries the cut-cross-entropy plugin only if `pyproject.toml` at your ref lists `axolotl-cut-cross-entropy`. The example commit predates that, so for it or any other older ref, build the plugin wheel yourself, using the git tag from `scripts/cutcrossentropy_install.py` at that ref, and install `wheelhouse/cut_cross_entropy-*.whl` with `--no-deps` next to the Axolotl wheel on the target:
+
+```{.bash}
+uvx --python 3.14 pip wheel --no-deps -w "$BUNDLE/wheelhouse" \
+  "cut-cross-entropy[transformers] @ git+https://github.com/axolotl-ai-cloud/ml-cross-entropy.git@<tag>"
+```
 :::
 
 ### Choose the attention kernel by GPU {#sec-airgap-kernels}
