@@ -151,6 +151,10 @@ opentelemetry = [
     "prometheus-client",
 ]
 kernels-curated = ["kernels[curated]"]
+audio = [
+    "soundfile>=0.13",
+    "soxr>=1.0",
+]
 
 [dependency-groups]
 dev = [
