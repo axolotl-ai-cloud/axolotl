@@ -27,8 +27,12 @@ PACKING_PATCHED = frozenset(
         "qwen3_5_moe_text",
         "qwen3_5_text",
         "qwen3_next",
+        "qwen4",
         "qwen4_exp",
         "qwen4_exp_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
+        "qwen4_text",
     }
 )
 

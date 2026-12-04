@@ -33,7 +33,9 @@ _BUILTIN_MODULES = (
     "axolotl.model_support.nemotron_twotower",
     "axolotl.model_support.paddleocr_vl",
     "axolotl.model_support.qwen3_5_moe",
+    "axolotl.model_support.qwen4",
     "axolotl.model_support.qwen4_exp",
+    "axolotl.model_support.qwen4_moe",
 )
 
 _REGISTRY: dict[str, ModelSupport] = {}
