@@ -6,6 +6,9 @@ which kernels >= 0.18 reads an ``index`` off; it gets the device type instead.
 transformers 5.25's ``kernelize`` caches the first ``device_map`` value and reads
 ``.type`` off it, so an accelerator index (``{"": local_rank}``) crashes every rank
 but the first; it gets a ``torch.device`` instead.
+
+Layers whose forward Axolotl replaced are dropped from transformers' hub mapping,
+since a hub layer would swap the patched forward back out.
 """
 
 import functools
@@ -20,6 +23,12 @@ LOG = get_logger(__name__)
 _ORIG_KERNELIZE = None
 _ORIG_KERNEL_MAPPING = None
 _ORIG_HF_KERNELIZE = None
+_SKIPPED_HUB_LAYERS: set[str] = set()
+
+
+def skip_hub_kernel_layer(layer_name: str | None) -> None:
+    if layer_name:
+        _SKIPPED_HUB_LAYERS.add(layer_name)
 
 
 def _with_compatible_kernel_versions(mapping):
@@ -45,7 +54,8 @@ def _with_compatible_kernel_versions(mapping):
 def _kernel_mapping_with_compatible_versions(get_mapping):
     @functools.wraps(get_mapping)
     def wrapper():
-        return _with_compatible_kernel_versions(get_mapping())
+        mapping = _with_compatible_kernel_versions(get_mapping())
+        return {k: v for k, v in mapping.items() if k not in _SKIPPED_HUB_LAYERS}
 
     return wrapper
 

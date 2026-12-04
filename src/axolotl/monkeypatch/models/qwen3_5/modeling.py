@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 from transformers.integrations.accelerate import force_accelerate_hooks
 
+from axolotl.monkeypatch.kernelize_fixes import skip_hub_kernel_layer
 from axolotl.monkeypatch.lora_kernels import LINEAR_ATTN_IN_PROJS
 from axolotl.monkeypatch.models.gated_delta_net_ops import (
     init_fla_compiled_ops as _init_fla_compiled_ops,
@@ -403,6 +404,8 @@ def _apply_packing_patches(
     )
     gated_cls = getattr(module, f"{cls_prefix}GatedDeltaNet")
     gated_cls.forward = forward_factory(module)
+    # the hub GDN kernel (Atlas) has no varlen path, so packed docs would share state
+    skip_hub_kernel_layer(getattr(gated_cls, "kernel_layer_name", None))
 
     LOG.info(
         f"Applied {cls_prefix} packing patch "
