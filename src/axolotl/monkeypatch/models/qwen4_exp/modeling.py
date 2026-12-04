@@ -446,6 +446,9 @@ def _patched_short_conv(
     cache=None,
     position_ids: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    if position_ids is None:
+        return _ORIGINALS["short_conv"](self, hidden_states, cache)
+
     seq_len = hidden_states.shape[1]
     hidden_states = hidden_states.transpose(1, 2)
 
@@ -459,10 +462,6 @@ def _patched_short_conv(
 
     hidden_states = F.pad(hidden_states, (self.short_conv_state_len, 0))
     hidden_states = hidden_states[..., -(self.short_conv_state_len + seq_len) :]
-
-    if position_ids is None:
-        hidden_states = F.silu(self.conv1d(hidden_states))
-        return hidden_states.transpose(1, 2)
 
     # taps reaching past the document start must be dropped
     weight = self.conv1d.weight
