@@ -872,6 +872,11 @@ class TestAsyncGRPOOptionMigration:
         with pytest.raises(ValueError, match=match):
             validate_config(self._cfg(min_base_cfg, **trl))
 
+    def test_remove_unused_columns_fails(self, min_base_cfg):
+        cfg = self._cfg(min_base_cfg) | DictDefault(remove_unused_columns=True)
+        with pytest.raises(ValueError, match="`remove_unused_columns: true`"):
+            validate_config(cfg)
+
 
 class TestDataProducerRemoval:
     """The data producer trainer is gone; its options fail with their replacement."""

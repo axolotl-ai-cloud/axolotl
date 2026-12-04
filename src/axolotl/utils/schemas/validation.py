@@ -3199,6 +3199,11 @@ class GRPOVllmValidationMixin:
                 "`token_budget` must be positive, or unset for the vLLM server's "
                 "max_model_len: rollouts are packed by token budget"
             )
+        if self.remove_unused_columns:
+            problems.append(
+                "`remove_unused_columns: true` is not supported: every dataset column "
+                "is passed to the reward functions"
+            )
         if trl.repetition_penalty not in (None, 1.0):
             problems.append(
                 "`repetition_penalty` is not supported: vLLM's log-probs include it "

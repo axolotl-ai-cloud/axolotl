@@ -220,6 +220,8 @@ def rand_reward_func(prompts, completions) -> list[float]:
         monkeypatch.syspath_prepend(str(rewards_dir))
         cfg = grpo_cfg
         cfg.rl = RLType.GDPO
+        # every dataset column reaches the reward functions
+        cfg.remove_unused_columns = False
         cfg.trl.update(
             beta=0.0,
             use_vllm=True,
