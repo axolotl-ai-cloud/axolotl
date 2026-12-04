@@ -1,4 +1,4 @@
-"""Sample packing monkeypatches for Qwen4-Exp (Qwen3.8-Flash-Next).
+"""Sample packing monkeypatches for Qwen4-Exp (Qwen3.8-Flash-Next), Qwen4 and Qwen4-MoE.
 
 Four independent packing defects are addressed, all gated on `position_ids` being
 available (i.e. never active for unpacked runs or cached decoding):
@@ -12,6 +12,9 @@ available (i.e. never active for unpacked runs or cached decoding):
   the next document's first 9;
 - the QSA indexer only separates documents given `cu_seq_lens_q`, which nothing
   populates for sdpa or eager and which assumes a batch of one.
+
+Qwen4 and Qwen4-MoE share these classes verbatim under their own prefix; dense
+Qwen4 has no PLE, so only the first and last apply to it.
 """
 
 import importlib
@@ -37,14 +40,27 @@ MODULE_NAME = "transformers.models.qwen4_exp.modeling_qwen4_exp"
 POSITION_IDS_KEY = "axolotl_position_ids"
 CU_SEQLENS_KEY = "axolotl_cu_seqlens"
 
-_ORIGINALS: dict[str, object] = {}
+# keyed by modeling module name
+_ORIGINALS: dict[str, dict[str, object]] = {}
+
+# (originals key, class suffix, attribute); missing classes (dense Qwen4's PLE) are skipped
+_PATCH_TARGETS = (
+    ("text_model", "TextModel", "forward"),
+    ("decoder_layer", "TextDecoderLayer", "forward"),
+    ("gated_delta", "TextGatedDeltaNet", "forward"),
+    ("indexer", "TextQSAIndexer", "forward"),
+    ("ngram", "TextNGramEmbedding", "forward"),
+    ("shift_right", "TextNGramEmbedding", "_shift_right_ignore_eos"),
+    ("ple", "TextPLELayer", "forward"),
+    ("short_conv", "TextPLELayer", "_short_conv"),
+)
 
 
-def _import_modeling():
+def _import_modeling(module_name: str):
     try:
-        return importlib.import_module(MODULE_NAME)
+        return importlib.import_module(module_name)
     except ImportError:
-        LOG.warning("qwen4_exp not found in transformers, skipping patch")
+        LOG.warning(f"{module_name} not found in transformers, skipping patch")
         return None
 
 
@@ -131,7 +147,7 @@ def _patched_decoder_forward(
     position_ids = kwargs.pop(POSITION_IDS_KEY, None)
     cu_seqlens = kwargs.pop(CU_SEQLENS_KEY, None)
 
-    if self.ple is not None:
+    if getattr(self, "ple", None) is not None:
         hidden_states = hidden_states + self.ple(
             hidden_states,
             ple_input_ids,
@@ -491,133 +507,135 @@ def _patched_ngram_forward(
     )
 
 
-@force_accelerate_hooks("conv1d")
-def _patched_short_conv(
-    self,
-    hidden_states: torch.Tensor,
-    cache=None,
-    position_ids: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    if position_ids is None:
-        return _ORIGINALS["short_conv"](self, hidden_states, cache)
+def _make_short_conv(original):
+    """Factory for the PLE short conv that drops taps reaching into the previous document."""
 
-    seq_len = hidden_states.shape[1]
-    hidden_states = hidden_states.transpose(1, 2)
+    @force_accelerate_hooks("conv1d")
+    def patched_short_conv(
+        self,
+        hidden_states: torch.Tensor,
+        cache=None,
+        position_ids: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if position_ids is None:
+            return original(self, hidden_states, cache)
 
-    if cache is not None:
-        hidden_states = cache.update_conv_state(
-            hidden_states,
-            self.layer_idx,
-            state_idx=1,
-            conv_kernel_size=self.short_conv_state_len,
+        seq_len = hidden_states.shape[1]
+        hidden_states = hidden_states.transpose(1, 2)
+
+        if cache is not None:
+            hidden_states = cache.update_conv_state(
+                hidden_states,
+                self.layer_idx,
+                state_idx=1,
+                conv_kernel_size=self.short_conv_state_len,
+            )
+
+        hidden_states = F.pad(hidden_states, (self.short_conv_state_len, 0))
+        hidden_states = hidden_states[..., -(self.short_conv_state_len + seq_len) :]
+
+        # taps reaching past the document start must be dropped
+        weight = self.conv1d.weight
+        dilation = self.conv1d.dilation[0]
+        kernel_size = weight.shape[-1]
+        output = None
+        for tap in range(kernel_size):
+            offset = (kernel_size - 1 - tap) * dilation
+            start = self.short_conv_state_len - offset
+            term = hidden_states[..., start : start + seq_len] * weight[:, 0, tap].view(
+                1, -1, 1
+            )
+            if offset > 0:
+                term = term * (position_ids >= offset).unsqueeze(1)
+            output = term if output is None else output + term
+
+        return F.silu(output).transpose(1, 2)
+
+    return patched_short_conv
+
+
+def _make_ple_forward(modeling):
+    """Factory for the PLE forward that hands position_ids to the n-gram and short conv."""
+
+    def patched_forward(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        cache=None,
+        conv_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        embeddings = self.ple_embedding(input_ids, cache, position_ids)
+        key_normed = self.norm_key(self.key_proj(embeddings)).unflatten(
+            -1, (self.hc_count, self.hidden_size)
         )
-
-    hidden_states = F.pad(hidden_states, (self.short_conv_state_len, 0))
-    hidden_states = hidden_states[..., -(self.short_conv_state_len + seq_len) :]
-
-    # taps reaching past the document start must be dropped
-    weight = self.conv1d.weight
-    dilation = self.conv1d.dilation[0]
-    kernel_size = weight.shape[-1]
-    output = None
-    for tap in range(kernel_size):
-        offset = (kernel_size - 1 - tap) * dilation
-        start = self.short_conv_state_len - offset
-        term = hidden_states[..., start : start + seq_len] * weight[:, 0, tap].view(
-            1, -1, 1
+        value = self.value_proj(embeddings)
+        query_normed = self.norm_query(hidden_states).unflatten(
+            -1, (self.hc_count, self.hidden_size)
         )
-        if offset > 0:
-            term = term * (position_ids >= offset).unsqueeze(1)
-        output = term if output is None else output + term
-
-    return F.silu(output).transpose(1, 2)
-
-
-def _patched_ple_forward(
-    self,
-    hidden_states: torch.Tensor,
-    input_ids: torch.Tensor,
-    cache=None,
-    conv_mask: Optional[torch.Tensor] = None,
-    position_ids: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    embeddings = self.ple_embedding(input_ids, cache, position_ids)
-    key_normed = self.norm_key(self.key_proj(embeddings)).unflatten(
-        -1, (self.hc_count, self.hidden_size)
-    )
-    value = self.value_proj(embeddings)
-    query_normed = self.norm_query(hidden_states).unflatten(
-        -1, (self.hc_count, self.hidden_size)
-    )
-    gate = (key_normed * query_normed).sum(dim=-1, keepdim=True) / math.sqrt(
-        self.hidden_size
-    )
-    gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
-    gated_value = torch.sigmoid(gate) * value.unsqueeze(-2)
-    gated_value_normed = self.norm_conv(gated_value.flatten(-2))
-    gated_value = gated_value.flatten(-2)
-    if conv_mask is not None:
-        modeling = importlib.import_module(MODULE_NAME)
-        gated_value = modeling.apply_mask_to_padding_states(gated_value, conv_mask)
-        gated_value_normed = modeling.apply_mask_to_padding_states(
-            gated_value_normed, conv_mask
+        gate = (key_normed * query_normed).sum(dim=-1, keepdim=True) / math.sqrt(
+            self.hidden_size
         )
-    return gated_value + self._short_conv(gated_value_normed, cache, position_ids)
+        gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+        gated_value = torch.sigmoid(gate) * value.unsqueeze(-2)
+        gated_value_normed = self.norm_conv(gated_value.flatten(-2))
+        gated_value = gated_value.flatten(-2)
+        if conv_mask is not None:
+            gated_value = modeling.apply_mask_to_padding_states(gated_value, conv_mask)
+            gated_value_normed = modeling.apply_mask_to_padding_states(
+                gated_value_normed, conv_mask
+            )
+        return gated_value + self._short_conv(gated_value_normed, cache, position_ids)
+
+    return patched_forward
 
 
-def patch_qwen4_exp_modeling_packing():
-    """Route packed-sequence boundaries into linear attention and the PLE n-gram layer."""
-    modeling = _import_modeling()
-    if modeling is None or _ORIGINALS:
+def patch_qwen4_family_packing(module_name: str, prefix: str):
+    """Route packed-sequence boundaries into linear attention, the QSA indexer and the PLE."""
+    modeling = _import_modeling(module_name)
+    if modeling is None or module_name in _ORIGINALS:
         return None
 
-    _ORIGINALS.update(
-        text_model=modeling.Qwen4ExpTextModel.forward,
-        decoder_layer=modeling.Qwen4ExpTextDecoderLayer.forward,
-        gated_delta=modeling.Qwen4ExpTextGatedDeltaNet.forward,
-        indexer=modeling.Qwen4ExpTextQSAIndexer.forward,
-        ngram=modeling.Qwen4ExpTextNGramEmbedding.forward,
-        shift_right=modeling.Qwen4ExpTextNGramEmbedding._shift_right_ignore_eos,
-        ple=modeling.Qwen4ExpTextPLELayer.forward,
-        short_conv=modeling.Qwen4ExpTextPLELayer._short_conv,
-    )
+    targets = {}
+    for key, suffix, attr in _PATCH_TARGETS:
+        cls = getattr(modeling, f"{prefix}{suffix}", None)
+        if cls is not None:
+            targets[key] = (cls, attr, getattr(cls, attr))
+    originals = {key: target[2] for key, target in targets.items()}
+    _ORIGINALS[module_name] = originals
 
-    modeling.Qwen4ExpTextModel.forward = _make_text_model_forward(
-        _ORIGINALS["text_model"]
-    )
-    set_layer_forward(modeling.Qwen4ExpTextDecoderLayer, _patched_decoder_forward)
     fla_causal_conv1d, fla_chunk_gated_delta_rule = _load_fla()
-    modeling.Qwen4ExpTextGatedDeltaNet.forward = _make_gated_delta_forward(
-        modeling, fla_causal_conv1d, fla_chunk_gated_delta_rule
-    )
-    modeling.Qwen4ExpTextQSAIndexer.forward = _make_indexer_forward(
-        _ORIGINALS["indexer"]
-    )
-    modeling.Qwen4ExpTextNGramEmbedding.forward = _patched_ngram_forward
-    modeling.Qwen4ExpTextNGramEmbedding._shift_right_ignore_eos = (
-        _patched_shift_right_ignore_eos
-    )
-    modeling.Qwen4ExpTextPLELayer.forward = _patched_ple_forward
-    modeling.Qwen4ExpTextPLELayer._short_conv = _patched_short_conv
+    replacements = {
+        "text_model": _make_text_model_forward(originals["text_model"]),
+        "decoder_layer": _patched_decoder_forward,
+        "gated_delta": _make_gated_delta_forward(
+            modeling, fla_causal_conv1d, fla_chunk_gated_delta_rule
+        ),
+        "indexer": _make_indexer_forward(originals["indexer"]),
+        "ngram": _patched_ngram_forward,
+        "shift_right": _patched_shift_right_ignore_eos,
+        "ple": _make_ple_forward(modeling),
+        "short_conv": _make_short_conv(originals.get("short_conv")),
+    }
+    for key, (cls, attr, _) in targets.items():
+        if key == "decoder_layer":
+            set_layer_forward(cls, replacements[key])
+        else:
+            setattr(cls, attr, replacements[key])
 
     LOG.info(
-        "Applied Qwen4Exp packing patch "
+        f"Applied {prefix} packing patch "
         f"(fla_causal_conv1d={'available' if fla_causal_conv1d else 'unavailable'})"
     )
 
     def unpatch():
-        if not _ORIGINALS:
+        if _ORIGINALS.pop(module_name, None) is None:
             return
-        modeling.Qwen4ExpTextModel.forward = _ORIGINALS["text_model"]
-        modeling.Qwen4ExpTextDecoderLayer.forward = _ORIGINALS["decoder_layer"]
-        modeling.Qwen4ExpTextGatedDeltaNet.forward = _ORIGINALS["gated_delta"]
-        modeling.Qwen4ExpTextQSAIndexer.forward = _ORIGINALS["indexer"]
-        modeling.Qwen4ExpTextNGramEmbedding.forward = _ORIGINALS["ngram"]
-        modeling.Qwen4ExpTextNGramEmbedding._shift_right_ignore_eos = _ORIGINALS[
-            "shift_right"
-        ]
-        modeling.Qwen4ExpTextPLELayer.forward = _ORIGINALS["ple"]
-        modeling.Qwen4ExpTextPLELayer._short_conv = _ORIGINALS["short_conv"]
-        _ORIGINALS.clear()
+        for cls, attr, original in targets.values():
+            setattr(cls, attr, original)
 
     return unpatch
+
+
+def patch_qwen4_exp_modeling_packing():
+    return patch_qwen4_family_packing(MODULE_NAME, "Qwen4Exp")
