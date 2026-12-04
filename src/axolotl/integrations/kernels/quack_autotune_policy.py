@@ -20,6 +20,7 @@ output width N and reduction size K), measured on B200, or the first valid candi
 config is not one (other GPUs).
 """
 
+from dataclasses import is_dataclass, replace
 from typing import Any
 
 import torch
@@ -35,6 +36,7 @@ from axolotl.integrations.kernels.autotune_profiles import (
     compile_quack_in_process,
     noop_quack_gpu_warmup,
 )
+from axolotl.integrations.kernels.quack_default_profiles import B200_SONICMOE_PROFILES
 from axolotl.integrations.kernels.sonicmoe_autotune import sonicmoe_autotuners
 from axolotl.utils.logging import get_logger
 
@@ -151,6 +153,41 @@ def _rule(
     }
 
 
+# (tile_m, tile_n, cluster_m, cluster_n, is_dynamic_persistent) the no-sweep rules pick, measured
+# on B200
+_GATED = (256, 512, 2, 1, True)
+_DGATED = (256, 256, 2, 1, True)
+_NARROW_WIDE_M = (256, 64, 2, 1, True)
+_NARROW = (128, 64, 1, 1, True)
+_SHORT_K_DENSE = (128, 256, 1, 2, False)
+_SHORT_K_FEW_ROWS = (128, 256, 1, 1, False)
+_SHORT_K = (256, 256, 2, 1, False)
+_DEFAULT = (256, 256, 2, 1, True)
+_MEASURED_KERNELS = ("gemm_tuned", "gemm_gated_tuned", "gemm_dgated_tuned")
+
+
+def _rule_configs(kernel: str) -> list[dict[str, Any]]:
+    """Every config ``heuristic_fields`` can pick for ``kernel``."""
+    both = (False, True)
+    if kernel == "gemm_gated_tuned":
+        return [_rule(*_GATED, gather) for gather in both]
+    if kernel == "gemm_dgated_tuned":
+        return [_rule(*_DGATED, gather) for gather in both]
+    rules = [_rule(*_DEFAULT, gather) for gather in both]
+    if kernel == "gemm_tuned":
+        rules += [
+            _rule(*_NARROW_WIDE_M, False, swap_ab=True),
+            _rule(*_NARROW_WIDE_M, False),
+            _rule(*_NARROW, False),
+        ]
+        rules += [
+            _rule(*fields, gather)
+            for fields in (_SHORT_K_DENSE, _SHORT_K_FEW_ROWS, _SHORT_K)
+            for gather in both
+        ]
+    return rules
+
+
 def _rows_per_expert(args: dict[str, Any]) -> float | None:
     """Routed rows per local expert of a varlen-M call, or None for any other call."""
     cu = args.get("cu_seqlens_m")
@@ -168,9 +205,9 @@ def heuristic_fields(kernel: str, args: dict[str, Any]) -> dict[str, Any]:
     """The ``GemmConfig`` fields the no-sweep mode picks for a call."""
     gather = args.get("A_idx") is not None
     if kernel == "gemm_gated_tuned":
-        return _rule(256, 512, 2, 1, True, gather)
+        return _rule(*_GATED, gather)
     if kernel == "gemm_dgated_tuned":
-        return _rule(256, 256, 2, 1, True, gather)
+        return _rule(*_DGATED, gather)
     if kernel == "gemm_tuned":
         out, b = args.get("out"), args.get("B")
         n = out.shape[-1] if isinstance(out, torch.Tensor) else None
@@ -186,20 +223,20 @@ def heuristic_fields(kernel: str, args: dict[str, Any]) -> dict[str, Any]:
         )
         if rank_rows and not gather:
             # LoRA grads with r rows: swapping puts the wide side on the tile's M
-            return _rule(256, 64, 2, 1, True, False, swap_ab=True)
+            return _rule(*_NARROW_WIDE_M, False, swap_ab=True)
         if n is not None and n <= 128:
             if varlen_k and not gather:
-                return _rule(256, 64, 2, 1, True, False)
+                return _rule(*_NARROW_WIDE_M, False)
             # tma_gather loses on these narrow tiles
-            return _rule(128, 64, 1, 1, True, False)
+            return _rule(*_NARROW, False)
         if k is not None and k <= 128:
             rows = _rows_per_expert(args)
             if rows is None:
-                return _rule(128, 256, 1, 2, False, gather)
+                return _rule(*_SHORT_K_DENSE, gather)
             if rows <= 1024:
-                return _rule(128, 256, 1, 1, False, gather)
-            return _rule(256, 256, 2, 1, False, gather)
-    return _rule(256, 256, 2, 1, True, gather)
+                return _rule(*_SHORT_K_FEW_ROWS, gather)
+            return _rule(*_SHORT_K, gather)
+    return _rule(*_DEFAULT, gather)
 
 
 def choose_heuristic_config(tuner: Any, candidates: list, args: dict[str, Any]) -> Any:
@@ -364,6 +401,51 @@ class QuackKeyPolicy:
         return True
 
 
+def add_measured_configs(tuner: Any) -> int:
+    """Add the configs the no-sweep rules and the built-in B200 profiles name to ``tuner``'s
+    SM100 candidates, where missing. Idempotent; returns the number added.
+
+    sonic-moe kernel version 4 swaps quack's SM100 candidates for a reduced set at import (no
+    64-wide tiles, no 1x1 clusters), which drops configs those were measured to pick. Each is
+    built from one of the tuner's own SM100 configs; per-call pruning still decides validity.
+    """
+    if getattr(tuner, "_axolotl_measured_configs", False):
+        return 0
+    tuner._axolotl_measured_configs = True
+    kernel = _kernel_name(tuner)
+    if kernel not in _MEASURED_KERNELS:
+        return 0
+    sm100 = [c for c in tuner.configs if _quack_fields(c).get("device_capacity") == 10]
+    template = sm100[0] if sm100 else None
+    inner = getattr(template, "kwargs", {}).get("config")
+    if not is_dataclass(inner) or isinstance(inner, type):
+        return 0
+    wanted = _rule_configs(kernel) + [
+        config
+        for profile in B200_SONICMOE_PROFILES
+        if profile["kernel"] == kernel
+        for config in profile["configs"]
+    ]
+    have = [_quack_fields(c) for c in sm100]
+    added = []
+    for fields in wanted:
+        if any(all(h.get(k) == v for k, v in fields.items()) for h in have):
+            continue
+        config = type(template)(
+            **{**template.kwargs, "config": replace(inner, **fields)}
+        )
+        added.append(config)
+        have.append(_quack_fields(config))
+    if added:
+        tuner.configs = [*tuner.configs, *added]
+        LOG.info(
+            "quack %s: added %d measured B200 config(s) missing from its SM100 candidates",
+            kernel,
+            len(added),
+        )
+    return len(added)
+
+
 def _capture_call_kwargs(tuner: Any) -> None:
     """Swap in a subclass whose ``__call__`` keeps the call's kwargs on the autotuner.
 
@@ -432,6 +514,7 @@ def install_quack_key_policy(buckets: str = "pow2", tune: bool = True) -> int:
             continue
         noop_quack_gpu_warmup(tuner)
         compile_quack_in_process(tuner)
+        add_measured_configs(tuner)
         policy = getattr(tuner, "_axolotl_key_policy", None)
         if policy is not None:
             policy.buckets, policy.tune = buckets, tune

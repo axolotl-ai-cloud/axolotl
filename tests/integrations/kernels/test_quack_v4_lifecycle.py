@@ -24,7 +24,15 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from axolotl.integrations.kernels import autotune_cache, quack_autotune_policy
+from axolotl.integrations.kernels import (
+    autotune_cache,
+    autotune_profiles,
+    quack_autotune_policy,
+)
+from axolotl.integrations.kernels.quack_default_profiles import (
+    B200_SONICMOE_PROFILES,
+    default_quack_profiles,
+)
 from axolotl.integrations.kernels.sonicmoe_autotune import _is_sonic_module
 
 # The build transformers 5.25.1's `version: 4` resolved to when the B200 lane first loaded it
@@ -229,6 +237,36 @@ def _grid(config_cls):
     ]
 
 
+def _v4_grid(config_cls):
+    """``get_all_configs()`` order with sonic-moe v4's reduced SM100 space.
+
+    Other arches come first (here two SM90 entries); the SM100 part is v4
+    ``functional/__init__.py``'s ``_fast_sm100_configs``: no 64-wide tiles, no 1x1 clusters.
+    """
+    sm90 = [GemmConfig(tile_n=n, pingpong=True, device_capacity=9) for n in (128, 192)]
+    tile_mn_cluster = (
+        [(128, n, (1, 2)) for n in (128, 160, 192, 256)]
+        + [(128, n, (2, 1)) for n in (128, 160, 192, 256)]
+        + [(256, n, (2, 1)) for n in (128, 160, 192, 256)]
+        + [(256, 512, (2, 1))]
+    )
+    sm100 = [
+        GemmConfig(
+            tile_m=m,
+            tile_n=n,
+            cluster_m=cm,
+            cluster_n=cn,
+            swap_ab=swap,
+            is_dynamic_persistent=clc,
+            use_tma_gather=tma,
+        )
+        for (m, n, (cm, cn)), swap, clc, tma in itertools.product(
+            tile_mn_cluster, (False, True), (True, False), (True, False)
+        )
+    ]
+    return [config_cls(config=c) for c in sm90 + sm100]
+
+
 @pytest.fixture(name="v4", params=["real", "copy"])
 def fixture_v4(request, isolated_kernel_modules, monkeypatch):
     if request.param == "real":
@@ -255,15 +293,16 @@ def fixture_v4(request, isolated_kernel_modules, monkeypatch):
         args = named_args | kwargs
         pruned_for.append(tuple(args["A"].shape))
         gather = args.get("A_idx") is not None
+        configs = [c for c in configs if c.kwargs["config"].device_capacity == 10]
         return [c for c in configs if gather or not c.kwargs["config"].use_tma_gather]
 
-    def make(sonic_wrapper=True):
+    def make(sonic_wrapper=True, grid=_grid):
         cls = _with_sonic_m_buckets(autotuner_cls) if sonic_wrapper else autotuner_cls
         cls.__module__ = f"{PACKAGE}.quack.autotuner"
         tuner = cls(
             _gemm_tuned(interface.__name__),
             ["dynamic_scheduler", "split_k"],
-            _grid(config_cls),
+            grid(config_cls),
             prune_configs_by={"early_config_prune": prune},
         )
         benched = []
@@ -326,8 +365,8 @@ def test_no_sweep_picks_through_sonic_m_buckets(v4):
         dynamic_scheduler=False,
         split_k=1,
     )
-    # the narrow rule (128, 64, 1, 1) is not in this grid: first valid candidate
-    assert _fields(narrow) == (128, 128, 1, 2)
+    # the narrow rule's (128, 64, 1, 1) is not in this grid; the policy adds it
+    assert _fields(narrow) == (128, 64, 1, 1)
     assert v4.pruned_for[-1] == (900, 5120)
     assert tuner.benched == []
 
@@ -343,3 +382,106 @@ def test_pow2_buckets_read_this_calls_shapes(v4):
     assert len(tuner.benched) == swept
     (bucket,) = [k for k in tuner.cache if k[-1] == "axolotl_bucket=pow2"]
     assert (1048576, 2560) in bucket
+
+
+def _profile_fields(config):
+    names = ("tile_m", "tile_n", "cluster_m", "cluster_n", "is_dynamic_persistent")
+    names += ("use_tma_gather", "swap_ab")
+    return {n: getattr(config.kwargs["config"], n) for n in names}
+
+
+def _has(configs, wanted):
+    return any(
+        config.kwargs["config"].device_capacity == 10
+        and all(getattr(config.kwargs["config"], k) == v for k, v in wanted.items())
+        for config in configs
+    )
+
+
+@pytest.mark.parametrize(
+    "kernel", ["gemm_tuned", "gemm_gated_tuned", "gemm_dgated_tuned"]
+)
+def test_every_rule_pick_is_listed(kernel):
+    def m(*shape):
+        return torch.empty(shape, device="meta")
+
+    calls = [
+        {"A": m(4096, 64), "B": m(64, 4096), "out": m(4096, 4096)},
+        {"A": m(4096, 64), "B": m(8, 64, 4096), "out": m(4096, 4096), "cu_seqlens_m": m(9)},
+        {"A": m(131072, 32), "B": m(8, 32, 4096), "out": m(131072, 4096), "cu_seqlens_m": m(9)},
+        {"A": m(32, 131072), "B": m(131072, 4096), "out": m(8, 32, 4096), "cu_seqlens_k": m(9)},
+        {"A": m(2048, 131072), "B": m(131072, 32), "out": m(8, 2048, 32), "cu_seqlens_k": m(9)},
+        {"A": m(16384, 4096), "B": m(8, 4096, 32), "out": m(131072, 32), "cu_seqlens_m": m(9)},
+        {"A": m(600, 5120), "B": m(8, 5120, 5120), "out": m(600, 5120), "cu_seqlens_m": m(9)},
+    ]  # fmt: skip
+    listed = quack_autotune_policy._rule_configs(kernel)
+    for call in calls:
+        for gather in (None, m(600)):
+            fields = quack_autotune_policy.heuristic_fields(
+                kernel, {**call, "A_idx": gather}
+            )
+            assert fields in listed
+
+
+def test_measured_configs_fill_the_v4_sm100_gaps(v4):
+    tuner = v4.make(grid=_v4_grid)
+    before = list(tuner.configs)
+    wanted = quack_autotune_policy._rule_configs("gemm_tuned") + [
+        c
+        for p in B200_SONICMOE_PROFILES
+        if p["kernel"] == "gemm_tuned"
+        for c in p["configs"]
+    ]
+    missing = [w for w in wanted if not _has(before, w)]
+    assert missing  # the rank-r and narrow configs, as on the B200 lane
+
+    added = quack_autotune_policy.add_measured_configs(tuner)
+    assert added == len(tuner.configs) - len(before) > 0
+    assert tuner.configs[: len(before)] == before
+    new = tuner.configs[len(before) :]
+    assert {c.kwargs["config"].device_capacity for c in new} == {10}
+    assert all(type(c) is type(before[0]) for c in new)
+    assert all(_has(tuner.configs, w) for w in wanted)
+    assert quack_autotune_policy.add_measured_configs(tuner) == 0
+
+    other = v4.make(grid=_v4_grid)
+    other.fn.__name__ = "gemm_symmetric_tuned"
+    assert quack_autotune_policy.add_measured_configs(other) == 0
+
+
+def test_rank_r_rule_without_a_sweep_on_v4_candidates(v4):
+    tuner = v4.make(grid=_v4_grid)
+    quack_autotune_policy.install_quack_key_policy("pow2", tune=False)
+    picked = tuner(
+        _t(32, 131072),
+        _t(131072, 4096),
+        _t(8, 32, 4096),
+        cu_seqlens_k=_t(9, dtype=torch.int32),
+        dynamic_scheduler=False,
+        split_k=1,
+    )
+    assert (picked.tile_m, picked.tile_n, picked.cluster_m, picked.cluster_n) == (
+        256, 64, 2, 1,
+    )  # fmt: skip
+    assert (
+        picked.swap_ab and picked.is_dynamic_persistent and picked.device_capacity == 10
+    )
+    assert tuner.benched == []
+
+
+def test_builtin_rank_r_profile_sweeps_its_measured_configs(v4):
+    tuner = v4.make(sonic_wrapper=False, grid=_v4_grid)
+    autotune_profiles.apply_autotune_profiles(default_quack_profiles(None))
+    quack_autotune_policy.install_quack_key_policy("pow2", tune=True)
+    tuner(
+        _t(32, 131072),
+        _t(131072, 4096),
+        _t(8, 32, 4096),
+        cu_seqlens_k=_t(9, dtype=torch.int32),
+        dynamic_scheduler=False,
+        split_k=1,
+    )
+    (profile,) = [
+        p for p in B200_SONICMOE_PROFILES if p["match"].get("out.dim-2") == {"le": 128}
+    ]
+    assert [_profile_fields(c) for c in tuner.benched] == profile["configs"]

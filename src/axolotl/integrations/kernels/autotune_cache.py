@@ -264,11 +264,14 @@ def install_timing_capture() -> int:
     full distribution, not just the winner. Kernel modules imported after this call are picked
     up by a later call.
     """
+    from axolotl.integrations.kernels.quack_autotune_policy import add_measured_configs
+
     installed = 0
     tuners = [(tuner, False) for _name, _module, tuner in _autotuners()]
     tuners += [(tuner, quack) for _name, _module, tuner, quack in sonicmoe_autotuners()]
     for autotuner, is_quack in tuners:
         if is_quack and hasattr(autotuner, "prune_configs"):
+            add_measured_configs(autotuner)
             _note_quack_calls(autotuner)
         if isinstance(autotuner.cache, _TimingCache):
             continue
@@ -460,11 +463,15 @@ def seed_quack_caches(records: list[dict[str, Any]]) -> tuple[int, Counter]:
     on the call, so it is checked at the key's first lookup (``QuackKeyPolicy``): a winner swept
     over other candidates than this run's is re-tuned.
     """
+    from axolotl.integrations.kernels.quack_autotune_policy import add_measured_configs
+
     skipped: Counter = Counter()
     applied = 0
     targets: dict[tuple[Any, Any], list[tuple[Any, Any]]] = {}
     for name, module, tuner, is_quack in sonicmoe_autotuners():
         if is_quack:
+            # before matching: the file's candidate matrix was recorded with them
+            add_measured_configs(tuner)
             short = (_kernel_name(tuner), name.rsplit(".", 1)[-1])
             targets.setdefault(short, []).append((module, tuner))
     for record in records:
