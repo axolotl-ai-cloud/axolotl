@@ -9,6 +9,8 @@ nvfp4_merge_aware: true
 strict: false
 
 chat_template: tokenizer_default
+eot_tokens:
+  - "<|im_end|>"
 datasets:
   - path: mlabonne/FineTome-100k
     type: chat_template
@@ -47,8 +49,8 @@ learning_rate: 0.0002
 warmup_ratio: 0.1
 
 bf16: auto
-tf32: true
-gradient_checkpointing: true
+tf32: auto
+activation_checkpointing: true
 
 logging_steps: 1
 saves_per_epoch: 1

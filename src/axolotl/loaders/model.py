@@ -4,7 +4,6 @@ Model loader class implementation for loading, configuring, and patching various
 
 from __future__ import annotations
 
-import gc
 import math
 import os
 from collections.abc import Iterator
@@ -20,6 +19,7 @@ import transformers
 import transformers.modeling_utils
 from accelerate import init_empty_weights
 from accelerate.parallelism_config import ParallelismConfig
+from accelerate.utils.memory import clear_device_cache
 from peft import (
     PeftConfig,
     PeftMixedModel,
@@ -55,6 +55,14 @@ from axolotl.loaders.utils import (
 )
 from axolotl.model_support import get_model_support, resolve_model_support
 from axolotl.telemetry.errors import send_errors
+from axolotl.utils.activation_checkpointing import (
+    checkpointing_config,
+    checkpointing_kwargs,
+    enable_activation_checkpointing,
+    fsdp_checkpointing_enabled,
+    hf_checkpointing_enabled,
+    offload_placement,
+)
 from axolotl.utils.bench import log_gpu_memory_usage
 from axolotl.utils.dict import DictDefault
 from axolotl.utils.distributed import (
@@ -70,6 +78,7 @@ from axolotl.utils.fp32_norms import (
 )
 from axolotl.utils.logging import get_logger
 from axolotl.utils.model_shard_quant import load_sharded_model_quant
+from axolotl.utils.precision.fsdp2 import policy_mapping
 from axolotl.utils.schemas.enums import RLType
 from axolotl.utils.schemas.peft import VALUE_INDEPENDENT_LORA_INIT
 
@@ -343,6 +352,7 @@ class ModelLoader:
             self.plugin_manager.pre_lora_load(self.cfg, self.model)
             lora_config = self._load_adapters()
             self.plugin_manager.post_lora_load(self.cfg, self.model)
+            self._apply_lora_merge_aware()
             self._materialize_trainable_meta_params()
             # after materialization so every rank (not just rank 0) holds its own draw
             self._reinit_lora_from_seed(lora_config)
@@ -382,6 +392,8 @@ class ModelLoader:
                 upcast_lora_parameters(self.model)
         if self.cfg.fp32_norms:
             tag_model_fp32_norms(self.model, self.cfg)
+        if (mapping := policy_mapping(self.cfg.fsdp_config)) is not None:
+            self.model._axolotl_fsdp2_mp_policy = mapping
 
         return self.model, lora_config
 
@@ -433,6 +445,7 @@ class ModelLoader:
         self._configure_experts_implementation()
         self._apply_selective_checkpointing()
         self._apply_activation_checkpointing()
+        self._configure_fsdp_activation_checkpointing()
         self._resize_token_embeddings()
         self._reinitialize_classification_head()
         self._adjust_model_config()
@@ -500,53 +513,78 @@ class ModelLoader:
 
         self.model.set_experts_implementation(impl)
 
+    def _selective_checkpointing_kwargs(self) -> dict | None:
+        sac = checkpointing_config(self.cfg).selective
+        if sac is None:
+            return None
+        sac_kwargs = sac if isinstance(sac, dict) else {}
+        return {
+            "save": sac_kwargs.get("save"),
+            "save_sliding_window": bool(sac_kwargs.get("save_sliding_window")),
+            "recompute_layer_types": sac_kwargs.get("recompute_layer_types"),
+            "offload": offload_placement(self.cfg, "selective") == "cpu",
+            "save_modules": sac_kwargs.get("save_modules"),
+            "save_matmul_min_k": sac_kwargs.get("save_matmul_min_k"),
+        }
+
     def _apply_selective_checkpointing(self):
-        sac = self.cfg.selective_checkpointing
-        if not sac:
+        sac_kwargs = self._selective_checkpointing_kwargs()
+        # FSDP's checkpoint wrapper takes the policy from _configure_fsdp_activation_checkpointing
+        if sac_kwargs is None or fsdp_checkpointing_enabled(self.cfg):
             return
 
         from axolotl.monkeypatch.selective_checkpointing import (
             apply_selective_checkpointing,
         )
 
-        sac_kwargs = sac if isinstance(sac, dict) else {}
-        apply_selective_checkpointing(
+        apply_selective_checkpointing(self.model, **sac_kwargs)
+
+    def _configure_fsdp_activation_checkpointing(self):
+        """Attach the block's settings for FSDP2's checkpoint wrapper to the model."""
+        if not fsdp_checkpointing_enabled(self.cfg):
+            return
+        if hasattr(self.model, "_enable_split_checkpointing"):
+            raise ValueError(
+                "DiffusionGemma checkpoints only its feed-forward halves through "
+                "transformers' checkpointing; set activation_checkpointing.implementation: "
+                "hf"
+            )
+
+        from axolotl.utils.activation_checkpointing import (
+            FSDPCheckpointing,
+            set_fsdp_checkpointing,
+        )
+
+        checkpoint_kwargs = dict(checkpointing_config(self.cfg).get("kwargs") or {})
+        every_n_layers = checkpoint_kwargs.pop("every_n_layers", 1)
+        context_fn = None
+        sac_kwargs = self._selective_checkpointing_kwargs()
+        if sac_kwargs is not None:
+            from axolotl.monkeypatch.selective_checkpointing import (
+                build_selective_checkpointing,
+            )
+
+            context_fn = build_selective_checkpointing(self.model, **sac_kwargs)
+        set_fsdp_checkpointing(
             self.model,
-            save=sac_kwargs.get("save"),
-            save_sliding_window=bool(sac_kwargs.get("save_sliding_window")),
-            recompute_layer_types=sac_kwargs.get("recompute_layer_types"),
-            offload=bool(sac_kwargs.get("offload")),
-            save_modules=sac_kwargs.get("save_modules"),
-            save_matmul_min_k=sac_kwargs.get("save_matmul_min_k"),
+            FSDPCheckpointing(
+                context_fn=context_fn,
+                checkpoint_kwargs=checkpoint_kwargs,
+                every_n_layers=every_n_layers,
+                offload_inputs=offload_placement(self.cfg, "hidden_states") == "cpu",
+            ),
         )
 
     def _apply_activation_checkpointing(self):
-        ao = self.cfg.activation_offloading
-        if ao == "hidden_states":
-            use_reentrant = (self.cfg.gradient_checkpointing_kwargs or {}).get(
-                "use_reentrant", False
-            )
-            if not use_reentrant:
-                return
-
+        if (
+            offload_placement(self.cfg, "hidden_states") == "cpu"
+            and checkpointing_config(self.cfg).reentrant
+        ):
             from axolotl.monkeypatch.activation_offload_checkpoint import (
                 patch_hidden_states_offload,
             )
 
             patch_hidden_states_offload()
-            return
-        # TRL offloader is adapter-aware:
-        #   - LoRA/QLoRA: offload *replaces* recompute (pure offload is leaner/faster;
-        #     recompute would pin the offloaded tensors and balloon memory). No wrap.
-        #   - Full finetune: pure offload of every activation exceeds PCIe bandwidth
-        #     (backlogs on-GPU, OOMs at long seq), so keep recompute and offload only
-        #     the checkpoint boundaries — apply the manual wrap.
-        if ao and not self.cfg.adapter:
-            from axolotl.core.trainers.mixins.activation_checkpointing import (
-                ac_wrap_hf_model,
-            )
-
-            ac_wrap_hf_model(self.model)
 
     def _resize_token_embeddings(self):
         """Resize token embeddings if needed."""
@@ -598,7 +636,51 @@ class ModelLoader:
             and self.model.config.eos_token_id
             and self.model.config.eos_token_id != self.tokenizer.eos_token_id
         ):
-            self.model.config.eos_token_id = self.tokenizer.eos_token_id
+            if not isinstance(self.model.config.eos_token_id, list):
+                self.model.config.eos_token_id = self.tokenizer.eos_token_id
+            elif (
+                self.tokenizer.eos_token_id is not None
+                and self.tokenizer.eos_token_id not in self.model.config.eos_token_id
+            ):
+                self.model.config.eos_token_id = [
+                    *self.model.config.eos_token_id,
+                    self.tokenizer.eos_token_id,
+                ]
+
+        self._sync_generation_config_eos()
+
+    def _sync_generation_config_eos(self):
+        """Make generation stop on the tokenizer eos and the configured eot tokens."""
+        generation_config = getattr(self.model, "generation_config", None)
+        if generation_config is None or self.tokenizer.eos_token_id is None:
+            return
+
+        existing = generation_config.eos_token_id
+        if existing is None:
+            existing = []
+        elif isinstance(existing, int):
+            existing = [existing]
+        eos_ids = list(existing)
+
+        candidates = [self.tokenizer.eos_token_id]
+        # mistral-common strategies ignore eot_tokens, so they are not trained
+        if not self.cfg.tokenizer_use_mistral_common:
+            for token in self.cfg.eot_tokens or []:
+                token_ids = self.tokenizer.encode(token, add_special_tokens=False)
+                if len(token_ids) == 1:
+                    candidates.append(token_ids[0])
+        for token_id in candidates:
+            if token_id not in eos_ids:
+                eos_ids.append(token_id)
+
+        if eos_ids != existing:
+            LOG.info(
+                f"Setting generation_config.eos_token_id from "
+                f"{generation_config.eos_token_id} to {eos_ids}"
+            )
+            generation_config.eos_token_id = (
+                eos_ids[0] if len(eos_ids) == 1 else eos_ids
+            )
 
     def _should_convert_embedding_dtypes(self) -> bool:
         """Whether the post-quantization pass converts modules back to `torch_dtype`."""
@@ -630,14 +712,11 @@ class ModelLoader:
         ):
             self._set_z3_leaf_modules()
 
-        # Apply gradient checkpointing if needed
-        if (
-            self.cfg.adapter in ["lora", "qlora", "mixlora"]
-            and self.cfg.gradient_checkpointing
-        ):
-            self.model.gradient_checkpointing_enable(
-                gradient_checkpointing_kwargs=self.cfg.gradient_checkpointing_kwargs
-            )
+        # Apply activation checkpointing if needed
+        if self.plugin_manager.is_lora_like(
+            self.cfg.adapter
+        ) and hf_checkpointing_enabled(self.cfg):
+            enable_activation_checkpointing(self.model, checkpointing_kwargs(self.cfg))
 
         self._prepare_model_for_quantization()
 
@@ -693,6 +772,20 @@ class ModelLoader:
             self._reject_value_dependent_saved_adapter_init()
         with _nf4_shape_stand_ins() if staged else nullcontext():
             return self._build_adapters()
+
+    def _apply_lora_merge_aware(self):
+        # DPO/IPO/KTO adapters are built inside the trainer; the RL builder installs those.
+        if (
+            not self.cfg.lora_merge_aware
+            or self.cfg.merge_lora
+            or self.inference
+            or self.reference_model
+            or not isinstance(self.model, PeftModel)
+        ):
+            return
+        from axolotl.monkeypatch.lora_merge_aware import configure_lora_merge_aware
+
+        configure_lora_merge_aware(self.cfg, self.model)
 
     def _reinit_lora_from_seed(self, lora_config: PeftConfig | None) -> None:
         """Per-module seeded draws keep a seed's adapter init identical across parallel layouts;
@@ -866,8 +959,7 @@ class ModelLoader:
             log_gpu_memory_usage(LOG, "after adapters", self.model.device)
 
         for _ in range(3):
-            gc.collect()
-            torch.cuda.empty_cache()
+            clear_device_cache(garbage_collection=True)
 
     def _set_parallel_config(self):
         """Set parallelism configuration (DP, FSDP, TP, CP) in PartialState/Accelerator"""
@@ -1038,7 +1130,7 @@ class ModelLoader:
                     **self.model_config.quantization_config
                 )
         if (
-            self.cfg.adapter in ["qlora", "lora", "mixlora"]
+            self.plugin_manager.is_lora_like(self.cfg.adapter)
             and hasattr(self.model_config, "quantization_config")
             and self.model_config.quantization_config["quant_method"]
             in ["gptq", "awq", "bitsandbytes"]
@@ -1057,7 +1149,11 @@ class ModelLoader:
                 self.model_kwargs["quantization_config"] = BitsAndBytesConfig(
                     **self.model_config.quantization_config
                 )
-        elif self.cfg.adapter in ("qlora", "mixlora") and self.cfg.load_in_4bit:
+        elif (
+            self.cfg.adapter != "lora"
+            and self.plugin_manager.is_lora_like(self.cfg.adapter)
+            and self.cfg.load_in_4bit
+        ):
             bnb_config = {
                 "load_in_4bit": True,
                 "llm_int8_threshold": 6.0,
@@ -1110,11 +1206,21 @@ class ModelLoader:
                 self.cfg.attn_implementation, self.cfg.attn_implementation
             )
             hf_impl = self._resolve_flash_attention_4(hf_impl)
+            hf_impl = self._gemma4_hybrid_attention(hf_impl)
             self.model_kwargs["attn_implementation"] = hf_impl
             self.model_config._attn_implementation = hf_impl
 
         if self.cfg.low_cpu_mem_usage:
             self.model_kwargs["low_cpu_mem_usage"] = True
+
+    def _gemma4_hybrid_attention(self, hf_impl):
+        """Gemma 4 multimodal classes refuse flash attention; scope it to the text config."""
+        if not self.cfg.gemma4_hybrid_attn_impl or self.model_config.model_type not in (
+            "gemma4",
+            "gemma4_unified",
+        ):
+            return hf_impl
+        return {"": "sdpa", "text_config": hf_impl}
 
     def _resolve_flash_attention_4(self, hf_impl):
         """Prefer native FA4 over the FA2 path when FA4 is installed and usable.
@@ -1435,12 +1541,13 @@ class ModelLoader:
 
         if (
             not skip_prepare_model_for_kbit_training
-            and self.cfg.adapter in ["lora", "qlora", "mixlora"]
+            and self.plugin_manager.is_lora_like(self.cfg.adapter)
             and (self.cfg.load_in_8bit or self.cfg.load_in_4bit)
         ):
             LOG.info("converting PEFT model w/ prepare_model_for_kbit_training")
             self.model = prepare_model_for_kbit_training(
-                self.model, use_gradient_checkpointing=self.cfg.gradient_checkpointing
+                self.model,
+                use_gradient_checkpointing=hf_checkpointing_enabled(self.cfg),
             )
 
     def _convert_embedding_modules_dtype(

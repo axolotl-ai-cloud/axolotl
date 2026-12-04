@@ -67,6 +67,25 @@ def log_mesh_placement(mesh):
         + ", ".join(parts),
         main_process_only=True,
     )
+    if "ep" in report:
+        # this mesh's dp_shard axis is the expert FSDP split inside an EP group; report the
+        # layout in the plan's terms, where dp_shard is the dense FSDP degree
+        sizes = {name: size for name, (size, _cross) in report.items()}
+        efsdp = sizes.get("dp_shard", 1)
+        dp_shard = efsdp * sizes["ep"]
+        cp = sizes.get("cp", 1)
+        LOG.info(
+            "effective layout: dense (non-expert) weights FSDP-sharded over dp_shard x cp = "
+            "%d x %d = %d rank(s); experts EP-sharded %d-way and FSDP-split over efsdp=%d; "
+            "everything replicated over dp_replicate=%d",
+            dp_shard,
+            cp,
+            dp_shard * cp,
+            sizes["ep"],
+            efsdp,
+            sizes.get("dp_replicate", 1),
+            main_process_only=True,
+        )
 
 
 def _patched_post_init(self):

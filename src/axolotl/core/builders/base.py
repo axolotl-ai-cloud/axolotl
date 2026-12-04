@@ -36,6 +36,15 @@ from axolotl.utils import (
     is_opentelemetry_available,
     is_trackio_available,
 )
+from axolotl.utils.activation_checkpointing import (
+    CHECKPOINTING_ARG,
+    CHECKPOINTING_KWARGS_ARG,
+    checkpointing_config,
+    checkpointing_kwargs,
+    fsdp_checkpointing_enabled,
+    hf_checkpointing_enabled,
+    offload_placement,
+)
 from axolotl.utils.callbacks import (
     GCCallback,
     SaveAxolotlConfigtoWandBCallback,
@@ -51,6 +60,19 @@ LOG = get_logger(__name__)
 
 with suppress(ImportError):
     import torch._dynamo
+
+
+def _eval_on_start(cfg) -> bool:
+    """An explicit `eval_on_start` wins; unset keeps the step-0 eval."""
+    eval_on_start = getattr(cfg, "eval_on_start", None)
+    return True if eval_on_start is None else bool(eval_on_start)
+
+
+def _fsdp_training_config(cfg):
+    """`fsdp_config` for TrainingArguments, which reads FSDP's checkpointing from it."""
+    if fsdp_checkpointing_enabled(cfg):
+        return {**cfg.fsdp_config, "activation_checkpointing": True}
+    return cfg.fsdp_config
 
 
 class TrainerBuilderBase(abc.ABC):
@@ -146,6 +168,20 @@ class TrainerBuilderBase(abc.ABC):
                         else self.cfg.sync_profiler_start_step
                     ),
                     num_steps=self.cfg.sync_profiler_steps,
+                )
+            )
+
+        if self.cfg.checkpoint_mirror:
+            from axolotl.core.checkpoint_mirror import CheckpointMirrorCallback
+
+            mirror = self.cfg.checkpoint_mirror
+            callbacks.append(
+                CheckpointMirrorCallback(
+                    mirror["dir"],
+                    delete=mirror.get("delete") or "mirror",
+                    save_total_limit=mirror.get("save_total_limit"),
+                    max_pending=mirror.get("max_pending") or 2,
+                    copy_threads=mirror.get("copy_threads") or 4,
                 )
             )
 
@@ -248,6 +284,14 @@ class TrainerBuilderBase(abc.ABC):
             )
 
             callbacks.append(DeepSpeedNativeNVFP4MergeAwareCallback(trainer))
+        if self.cfg.checkpoint_publish:
+            from axolotl.core.publishing.callback import destination_callbacks
+
+            callbacks.extend(
+                destination_callbacks(
+                    self.cfg, trainer, revision=self.cfg.revision_of_model
+                )
+            )
         plugin_manager = PluginManager.get_instance()
         callbacks.extend(
             [
@@ -353,10 +397,18 @@ class TrainerBuilderBase(abc.ABC):
             if training_args_kwargs.get("adam_epsilon"):
                 adam_kwargs["eps"] = training_args_kwargs.get("adam_epsilon")
 
-            if self.cfg.optimizer == "muon":
+            optimizer_cls: Any
+            if self.cfg.optimizer in ("muon", "muon_8bit"):
                 _, device_mesh = build_parallelism_config(self.cfg)
 
-                if device_mesh is not None:
+                if self.cfg.optimizer == "muon_8bit":
+                    from axolotl.utils.optimizers.muon_8bit import (
+                        Muon8bitOptimizerFactory,
+                    )
+
+                    optimizer_cls = Muon8bitOptimizerFactory
+                    optimizer_kwargs["device_mesh"] = device_mesh
+                elif device_mesh is not None:
                     from axolotl.contribs.mit.muon.dist_muon import (
                         DistMuonOptimizerFactory,
                     )
@@ -386,13 +438,16 @@ class TrainerBuilderBase(abc.ABC):
             elif self.cfg.optimizer == "sinkgd":
                 _, device_mesh = build_parallelism_config(self.cfg)
 
-                if device_mesh is not None:
+                # FSDP shards the weights into DTensors even when the parallelism config
+                # yields no mesh (pure expert parallelism shards over the ep axis)
+                if device_mesh is not None or self.cfg.fsdp_config:
                     from axolotl.utils.optimizers.sinkgd import (
                         DistSinkGDOptimizerFactory,
                     )
 
                     optimizer_cls = DistSinkGDOptimizerFactory
-                    optimizer_kwargs["device_mesh"] = device_mesh
+                    if device_mesh is not None:
+                        optimizer_kwargs["device_mesh"] = device_mesh
                 else:
                     from axolotl.utils.optimizers.sinkgd import SinkGDOptimizerFactory
 
@@ -423,6 +478,11 @@ class TrainerBuilderBase(abc.ABC):
                 from axolotl.utils.optimizers.adamc import AdamC
 
                 optimizer_cls = AdamC
+                optimizer_kwargs.update(adam_kwargs)
+            elif self.cfg.optimizer == "adam_mini":
+                from axolotl.utils.optimizers.adam_mini import AdamMiniOptimizerFactory
+
+                optimizer_cls = AdamMiniOptimizerFactory
                 optimizer_kwargs.update(adam_kwargs)
             elif self.cfg.optimizer == "came_pytorch":
                 from came_pytorch import CAME
@@ -577,10 +637,10 @@ class TrainerBuilderBase(abc.ABC):
         elif self.cfg.eval_steps:
             training_args_kwargs["eval_strategy"] = "steps"
             training_args_kwargs["eval_steps"] = self.cfg.eval_steps
-            training_args_kwargs["eval_on_start"] = True
+            training_args_kwargs["eval_on_start"] = _eval_on_start(self.cfg)
         elif self.cfg.eval_strategy:
             training_args_kwargs["eval_strategy"] = self.cfg.eval_strategy
-            training_args_kwargs["eval_on_start"] = True
+            training_args_kwargs["eval_on_start"] = _eval_on_start(self.cfg)
 
     def _configure_reporting(self, training_args_kwargs: dict):
         report_to = []
@@ -610,7 +670,7 @@ class TrainerBuilderBase(abc.ABC):
         if self.cfg.torch_compile and getattr(torch, "_dynamo", None):
             torch._dynamo.config.suppress_errors = True
             torch._dynamo.config.accumulated_cache_size_limit = 256
-            if self.cfg.gradient_checkpointing:
+            if hf_checkpointing_enabled(self.cfg):
                 # pytorch/pytorch#166926: the checkpoint recompute must run the same Dynamo
                 # cache entry as the forward, which the LRU reordering does not guarantee.
                 eval_frame = getattr(
@@ -658,33 +718,18 @@ class TrainerBuilderBase(abc.ABC):
     def _configure_gradient_checkpointing(self, training_args_kwargs: dict):
         if self.cfg.layer_offloading:
             training_args_kwargs["layer_offloading"] = True
-        if self.cfg.activation_offloading == "hidden_states":
-            training_args_kwargs["gradient_checkpointing"] = True
-            gc_kwargs = dict(self.cfg.gradient_checkpointing_kwargs or {})
-            training_args_kwargs["gradient_checkpointing_kwargs"] = gc_kwargs
-            if gc_kwargs["use_reentrant"] is False:
-                training_args_kwargs["activation_offloading"] = (
-                    self.cfg.activation_offloading
-                )
-        elif self.cfg.activation_offloading:
-            # TRL offloader replaces HF recompute (re-added for full finetune in the
-            # model loader), so disable HF checkpointing and pass the mode through.
-            training_args_kwargs["gradient_checkpointing"] = False
-            training_args_kwargs["activation_offloading"] = (
-                self.cfg.activation_offloading
-            )
-        elif self.cfg.gradient_checkpointing is not None:
-            training_args_kwargs["gradient_checkpointing"] = (
-                self.cfg.gradient_checkpointing
-            )
-            if self.cfg.gradient_checkpointing_kwargs is not None:
-                training_args_kwargs["gradient_checkpointing_kwargs"] = (
-                    self.cfg.gradient_checkpointing_kwargs
-                )
-            else:
-                training_args_kwargs["gradient_checkpointing_kwargs"] = {
-                    "use_reentrant": False
-                }
+        training_args_kwargs[CHECKPOINTING_ARG] = hf_checkpointing_enabled(self.cfg)
+        training_args_kwargs[CHECKPOINTING_KWARGS_ARG] = checkpointing_kwargs(self.cfg)
+        if offload_placement(self.cfg, "all") == "cpu":
+            # checkpointing stays as configured; the TRL offloader offloads
+            # whatever the step saves
+            training_args_kwargs["activation_offloading"] = True
+        elif (
+            offload_placement(self.cfg, "hidden_states") == "cpu"
+            and not checkpointing_config(self.cfg).reentrant
+        ):
+            # reentrant hidden_states offload is a patch the model loader applies
+            training_args_kwargs["activation_offloading"] = "hidden_states"
 
     def _set_base_training_args(
         self, total_num_steps
@@ -714,6 +759,7 @@ class TrainerBuilderBase(abc.ABC):
             "dataloader_num_workers",
             "dataloader_pin_memory",
             "dataloader_prefetch_factor",
+            "dataloader_persistent_workers",
             "gradient_accumulation_steps",
             "learning_rate",
             "embedding_lr",
@@ -753,6 +799,10 @@ class TrainerBuilderBase(abc.ABC):
             )
 
         training_args_kwargs["include_tkps"] = self.cfg.include_tkps
+        if self.cfg.checkpoint_save_retry:
+            retry = self.cfg.checkpoint_save_retry
+            training_args_kwargs["checkpoint_save_retry_wait"] = retry["wait_seconds"]
+            training_args_kwargs["checkpoint_save_retries"] = retry["retries"]
         training_args_kwargs["max_steps"] = self.cfg.max_steps or total_num_steps or -1
         training_args_kwargs["num_train_epochs"] = self.cfg.num_epochs
 
@@ -761,7 +811,7 @@ class TrainerBuilderBase(abc.ABC):
             training_args_kwargs["max_length"] = self.cfg.sequence_len
 
         if self.cfg.fsdp_config:
-            training_args_kwargs["fsdp_config"] = self.cfg.fsdp_config
+            training_args_kwargs["fsdp_config"] = _fsdp_training_config(self.cfg)
             training_args_kwargs["fsdp"] = True
 
         self._configure_reporting(training_args_kwargs)

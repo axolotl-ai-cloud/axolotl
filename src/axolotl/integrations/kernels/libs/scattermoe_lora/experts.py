@@ -180,6 +180,24 @@ def _ep_factor_access_reason(experts):
 
 def _ep_local_peft_lora(experts):
     """Return this rank's PEFT-layout LoRA factors for both expert projections."""
+    # the SonicMoE ParamWrapper fast path hands the factors to the raw base module
+    handed = getattr(experts, "_sonicmoe_lora", None)
+    if handed is not None:
+        factors = []
+        for name in (_w1_name(experts), "down_proj"):
+            entry = handed.get(name)
+            if entry is None:
+                factors.append(None)
+                continue
+            lora_A, lora_B, scaling = entry
+            wrapper = (getattr(experts, "_sonicmoe_lora_wrappers", None) or {}).get(
+                name
+            )
+            local_A, local_B, _, _ = _ep_local_expert_lora(
+                lora_A, lora_B, experts, wrapper
+            )
+            factors.append((local_A, local_B, scaling))
+        return factors[0], factors[1]
     try:
         from peft.tuners.param_wrapper import ParamWrapper
     except ImportError:
@@ -200,6 +218,56 @@ def _ep_local_peft_lora(experts):
         local_A, local_B, _, _ = _ep_local_expert_lora(lora_A, lora_B, experts, param)
         factors.append((local_A, local_B, scaling))
     return factors[0], factors[1]
+
+
+def _handed_lora_as_scattermoe(experts):
+    """ScatterMoE-layout factors from the SonicMoE fast path's PEFT-layout handoff, if any.
+
+    The SonicMoE EP forward delegates NVFP4 experts to the ScatterMoE EP forward with the raw
+    base module, whose only LoRA is the ``_sonicmoe_lora`` dict the ParamWrapper fast path set.
+    """
+    handed = getattr(experts, "_sonicmoe_lora", None)
+    if not handed:
+        return None
+    from .layers import peft_lora_to_scattermoe
+
+    converted = {}
+    for name in (_w1_name(experts), "down_proj"):
+        entry = handed.get(name)
+        if entry is None:
+            continue
+        lora_A, lora_B, scaling = entry
+        wrapper = (getattr(experts, "_sonicmoe_lora_wrappers", None) or {}).get(name)
+        a, b, n_local, rank = _ep_local_expert_lora(lora_A, lora_B, experts, wrapper)
+        sm_A, sm_B = peft_lora_to_scattermoe(a, b, n_local, rank)
+        converted[name] = (sm_A, sm_B, scaling)
+    return converted or None
+
+
+def _legacy_mx_kernel_selected(experts, w1_attr, fp4_grouped_mode, gup_lora, down_lora):
+    """True when NVFP4 experts with LoRA are about to run on the legacy fused-MX Triton kernel."""
+    return (
+        fp4_grouped_mode is None
+        and gup_lora is not None
+        and down_lora is not None
+        and torch.cuda.is_available()
+        and is_nvfp4_param(_get_base_param(getattr(experts, w1_attr)))
+    )
+
+
+def _warn_legacy_mx_kernel(experts) -> None:
+    """Once per module: the fused-MX kernel is the fallback, not the fast NVFP4 LoRA path."""
+    if getattr(experts, "_axolotl_legacy_mx_warning_emitted", False):
+        return
+    experts._axolotl_legacy_mx_warning_emitted = True
+    warnings.warn(
+        "NVFP4 experts with LoRA are running on the legacy fused-MX Triton kernel "
+        "(scatter2scatter_lora_mx). It is the slowest NVFP4 LoRA path; prefer "
+        "nvfp4_merge_aware: true (SonicMoE) or dsv4_fp4_grouped_mode: nvfp4 where the "
+        "grouped fp4 GEMM is available for this GPU.",
+        RuntimeWarning,
+        stacklevel=3,
+    )
 
 
 def _warn_merge_aware_ep_unsupported(experts, reason: str) -> None:
@@ -301,6 +369,28 @@ def _get_base_param(param):
     return param
 
 
+def _fp4_weight_cache(module, gate_up_base) -> dict:
+    """Persistent grouped-fp4 weight cache for ``module``, shared by tied experts.
+
+    The cache outlives FSDP re-gathers by living on the module. Single-GPU, the marlin
+    backend frees the NVFP4 ``qdata`` after repacking and keeps the repacked weight in this
+    cache, so modules that hold the *same* expert tensor (DiffusionGemma ties its encoder
+    and decoder experts) must share one cache or the second module finds ``qdata`` gone.
+    The first module stashes its cache on the weight tensor; a tied module adopts it.
+    """
+    cache = module.__dict__.get("_dg_mxfp4_cache")
+    if cache is None:
+        cache = getattr(gate_up_base, "_dg_mxfp4_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            try:
+                gate_up_base._dg_mxfp4_cache = cache
+            except (AttributeError, RuntimeError):
+                pass
+        module.__dict__["_dg_mxfp4_cache"] = cache
+    return cache
+
+
 def _parallel_linear_maybe_lora(
     x,
     weight,
@@ -346,6 +436,12 @@ def _parallel_linear_maybe_lora(
     )
 
 
+def _mx_scales(module):
+    """``(gate_up, down)`` e8m0 scales of mxfp8-requantized experts, else None."""
+    gu = getattr(module, "gate_up_proj_mx_scale", None)
+    return None if gu is None else (gu, getattr(module, "down_proj_mx_scale", None))
+
+
 def _prepare_weights_and_lora(
     gu_param,
     dn_param,
@@ -356,6 +452,7 @@ def _prepare_weights_and_lora(
     down_lora,
     dtype,
     module=None,
+    mx_scales=None,
 ):
     """Resolve the gate_up / down weights (+ routing + LoRA) for the grouped GEMM.
 
@@ -364,7 +461,8 @@ def _prepare_weights_and_lora(
     routing / LoRA to that compact set (dequant happens inside the kernel K-loop; NVFP4
     reuses the MXWeights container with linear E4M3 block scales). Otherwise return bf16
     ``[E, in, out]`` weights (dequantizing FP4 explicitly when LoRA is absent, since the
-    fused kernel is LoRA-only and the FP4 tensors have no transpose).
+    fused kernel is LoRA-only and the FP4 tensors have no transpose). ``mx_scales`` are the
+    ``(gate_up, down)`` e8m0 scales of mxfp8 experts, dequantized here the same way.
 
     Returns ``(gate_up_weight, down_weight, sorted_expert_idxs, expert_offsets,
     gup_lora, down_lora)``.
@@ -408,6 +506,15 @@ def _prepare_weights_and_lora(
         # transpose, so dequantize to bf16 here.
         gate_up_weight = gu_param.dequantize(dtype).transpose(2, 1)
         down_weight = dn_param.dequantize(dtype).transpose(2, 1)
+    elif mx_scales is not None and mx_scales[0] is not None:
+        # mxfp8 experts off the grouped mxfp8 path (no LoRA on both projections): the e4m3 values
+        # only mean anything with their e8m0 scales
+        from .mxfp8_grouped import _dequant_mx_3d
+
+        gate_up_weight = (
+            _dequant_mx_3d(gu_param, mx_scales[0]).to(dtype).transpose(2, 1)
+        )
+        down_weight = _dequant_mx_3d(dn_param, mx_scales[1]).to(dtype).transpose(2, 1)
     else:
         gate_up_weight = gu_param.transpose(2, 1)
         down_weight = dn_param.transpose(2, 1)
@@ -572,13 +679,33 @@ from .runtime import RUNTIME  # noqa: E402
 
 
 def set_fp4_grouped_mode(mode):
-    RUNTIME.fp4_grouped_mode = mode
+    RUNTIME.grouped_mode = mode
 
 
 def set_fp4_dx_prefer_fp8(flag):
     RUNTIME.fp4_dx_prefer_fp8 = bool(flag)
 
 
+def _on_input_device(fn):
+    """Run the experts forward under the input's CUDA device context.
+
+    Under single-process multi-GPU (device_map naive model-parallel) a MoE layer may live on a
+    non-default device; the autotuned Triton kernels' ``do_bench`` benchmarking (and any implicit
+    default-device allocation) would then land on the wrong device -> illegal memory access. FSDP2
+    (one process per GPU, each on cuda:0) never hits this, so the guard is a no-op there."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(self, hidden_states, *args, **kwargs):
+        if hidden_states.is_cuda:
+            with torch.cuda.device(hidden_states.device):
+                return fn(self, hidden_states, *args, **kwargs)
+        return fn(self, hidden_states, *args, **kwargs)
+
+    return wrapper
+
+
+@_on_input_device
 def scattermoe_experts_forward(
     self,
     hidden_states: torch.Tensor,
@@ -614,9 +741,94 @@ def scattermoe_experts_forward(
     elif _has_peft_wrapper(self):
         _, gup_lora, down_lora = _unwrap_experts_lora(self)
 
+    _fp4_grouped_mode = RUNTIME.grouped_mode
+
+    # Native mxfp8 grouped path (moe_grouped_mode='mxfp8'): experts are OCP-MX fp8 (e4m3 param +
+    # e8m0 *_mx_scale buffer, from the load-time requant). Base GEMM reads fp8 in-register and
+    # applies the 32-wide e8m0 scale (W8A16); hardware-MX-native, portable Triton incl. sm120.
+    # the grouped mxfp8 / fp8_block trainers take a gated [E, 2I, H] gate_up_proj
+    _gated_gate_up = w1_attr == "gate_up_proj"
+    if (
+        _fp4_grouped_mode == "mxfp8"
+        and _gated_gate_up
+        and gup_lora is not None
+        and down_lora is not None
+    ):
+        gu_base = _get_base_param(self.gate_up_proj)
+        gu_scale = getattr(self, "gate_up_proj_mx_scale", None)
+        dn_scale = getattr(self, "down_proj_mx_scale", None)
+        if (
+            isinstance(gu_base, torch.Tensor)
+            and gu_base.dtype == torch.float8_e4m3fn
+            and gu_base.ndim == 3
+            and gu_scale is not None
+            and dn_scale is not None
+        ):
+            from .mxfp8_grouped import grouped_mxfp8_moe_train
+
+            _mx_recipe = lambda: (  # noqa: E731
+                (_get_base_param(self.gate_up_proj), self.gate_up_proj_mx_scale),
+                (_get_base_param(self.down_proj), self.down_proj_mx_scale),
+            )
+            return grouped_mxfp8_moe_train(
+                hidden_states,
+                top_k_index,
+                routing_weights,
+                gu_base,
+                gu_scale,
+                _get_base_param(self.down_proj),
+                dn_scale,
+                gup_lora,
+                down_lora,
+                getattr(self, "limit", None),
+                act_type=_detect_act_type(self),
+                weight_recipe=_mx_recipe,
+            )
+
+    # Native block-fp8 grouped path (moe_grouped_mode='fp8_block'): keep the checkpoint's 128x128
+    # block-fp8 experts (NO requant to nvfp4 -> ~17x better fidelity), base GEMM via DeepGEMM fp8xfp8
+    # (sm90 H200 / sm100 B200,B300) or a bf16-dequant fallback. Requires block-fp8 experts + LoRA.
+    if (
+        _fp4_grouped_mode == "fp8_block"
+        and _gated_gate_up
+        and gup_lora is not None
+        and down_lora is not None
+    ):
+        gu_base = _get_base_param(self.gate_up_proj)
+        gu_scale = getattr(self, "gate_up_proj_scale_inv", None)
+        dn_scale = getattr(self, "down_proj_scale_inv", None)
+        if (
+            isinstance(gu_base, torch.Tensor)
+            and gu_base.dtype == torch.float8_e4m3fn
+            and gu_base.ndim == 3
+            and gu_scale is not None
+            and dn_scale is not None
+        ):
+            from .fp8_grouped import grouped_fp8_moe_train
+
+            _fp8_recipe = lambda: (  # noqa: E731
+                (_get_base_param(self.gate_up_proj), self.gate_up_proj_scale_inv),
+                (_get_base_param(self.down_proj), self.down_proj_scale_inv),
+            )
+            return grouped_fp8_moe_train(
+                hidden_states,
+                top_k_index,
+                routing_weights,
+                gu_base,
+                gu_scale,
+                _get_base_param(self.down_proj),
+                dn_scale,
+                gup_lora,
+                down_lora,
+                getattr(self, "limit", None),
+                act_type=_detect_act_type(self),
+                weight_recipe=_fp8_recipe,
+                # persistent per-module cache for the moe_marlin_dx transposed packs
+                dx_cache=self.__dict__.setdefault("_fp8_dx_cache", {}),
+            )
+
     # Config-gated grouped fp4 path (NVFP4 experts + LoRA + available fp4 backend); faster +
     # lower-memory than the fused-Triton path at scale.
-    _fp4_grouped_mode = RUNTIME.fp4_grouped_mode
     if _fp4_grouped_mode is not None and gup_lora is not None and down_lora is not None:
         gu_base = _get_base_param(getattr(self, w1_attr))
         dn_base = _get_base_param(self.down_proj)
@@ -632,12 +844,12 @@ def scattermoe_experts_forward(
                     else "cpu"
                 )
                 raise RuntimeError(
-                    f"dsv4_fp4_grouped_mode={_fp4_grouped_mode!r} with LoRA selected the grouped "
+                    f"moe_grouped_mode={_fp4_grouped_mode!r} with LoRA selected the grouped "
                     f"NVFP4 MoE path, but no fused grouped backend resolved on this arch ({_cap}): "
                     "marlin, cutlass, and deepgemm are all unavailable. The legacy fused-MX kernel "
                     "(scatter2scatter_lora_mx) is unsafe on this arch (SIGSEGV on Blackwell), so it "
                     "is not used as a fallback. Run on a supported GPU (sm80+/sm90/sm100/sm120) or "
-                    "disable dsv4_fp4_grouped_mode."
+                    "disable moe_grouped_mode."
                 )
             # FSDP-safe: backward re-reads the (re-gathered) params via this recipe
             _recipe = lambda p=w1_attr: (  # noqa: E731
@@ -646,7 +858,7 @@ def scattermoe_experts_forward(
             )
             # persistent per-module cache so the backend requantizes the frozen weight to mxfp4
             # once, surviving FSDP re-gathers (the gathered param is fresh each step).
-            cache = self.__dict__.setdefault("_dg_mxfp4_cache", {})
+            cache = _fp4_weight_cache(self, gu_base)
             return grouped_fp4_moe_train(
                 hidden_states,
                 top_k_index,
@@ -663,23 +875,22 @@ def scattermoe_experts_forward(
                 prefer_fp8_dx=RUNTIME.fp4_dx_prefer_fp8,
             )
 
-    # NVFP4 experts + LoRA without dsv4_fp4_grouped_mode set would fall through to
+    _refuse_block_quantized_experts(self)
+
+    # NVFP4 experts + LoRA without moe_grouped_mode set would fall through to
     # _prepare_weights_and_lora -> selective_nvfp4_weights_fwd -> scatter2scatter_lora_mx, which
     # SIGSEGVs on Blackwell. Turn that silent crash into an actionable error (the grouped path is the
     # supported route for NVFP4+LoRA); non-Blackwell archs keep the legacy path.
-    if (
-        _fp4_grouped_mode is None
-        and gup_lora is not None
-        and down_lora is not None
-        and torch.cuda.is_available()
-        and torch.cuda.get_device_capability()[0] >= 10
-        and is_nvfp4_param(_get_base_param(getattr(self, w1_attr)))
+    if _legacy_mx_kernel_selected(
+        self, w1_attr, _fp4_grouped_mode, gup_lora, down_lora
     ):
-        raise RuntimeError(
-            "NVFP4 experts with LoRA require the grouped fp4 MoE path on Blackwell (sm100/sm120): "
-            "the legacy fused-MX kernel (scatter2scatter_lora_mx) SIGSEGVs on this arch. Set "
-            "dsv4_fp4_grouped_mode: nvfp4 in your config to enable the supported grouped GEMM path."
-        )
+        if torch.cuda.get_device_capability()[0] >= 10:
+            raise RuntimeError(
+                "NVFP4 experts with LoRA require the grouped fp4 MoE path on Blackwell (sm100/sm120): "
+                "the legacy fused-MX kernel (scatter2scatter_lora_mx) SIGSEGVs on this arch. Set "
+                "moe_grouped_mode: nvfp4 in your config to enable the supported grouped GEMM path."
+            )
+        _warn_legacy_mx_kernel(self)
 
     # BnB-4bit experts have no 4-bit-read kernel; the naive path full-dequants all E experts every
     # forward (~2.7x VRAM). Route to the chunked-dequant grouped MoE (bounded transient). Detect
@@ -767,6 +978,7 @@ def scattermoe_experts_forward(
             down_lora,
             hidden_states.dtype,
             module=self,
+            mx_scales=_mx_scales(self),
         )
 
     gates_h = _parallel_linear_maybe_lora(
@@ -916,14 +1128,42 @@ def scattermoe_experts_forward_ep(
     _has_gate = getattr(self, "has_gate", True)
     _w1_attr = _w1_name(self)
     _gup_lora_g, _down_lora_g = None, None
-    _sm_lora_g = getattr(self, "_scattermoe_lora", None)
+    _sm_lora_g = getattr(self, "_scattermoe_lora", None) or _handed_lora_as_scattermoe(
+        self
+    )
     if _sm_lora_g:
         _gup_lora_g = _sm_lora_g.get(_w1_attr)
         _down_lora_g = _sm_lora_g.get("down_proj")
     elif _has_peft_wrapper(self):
         _, _gup_lora_g, _down_lora_g = _unwrap_experts_lora(self)
 
-    _fp4_grouped_mode_g = RUNTIME.fp4_grouped_mode
+    # bnb-4bit experts: reading the parametrized attribute dequantizes every local expert to
+    # bf16 and autograd would hold that copy per layer, so take the chunked-dequant path on the
+    # routed rows (DeepEP's -1 sentinels are dropped there); checked before any weight access
+    if (
+        hasattr(self, "parametrizations")
+        and _w1_attr in self.parametrizations
+        and "down_proj" in self.parametrizations
+    ):
+        if not _has_gate:
+            raise NotImplementedError(
+                "bnb-4bit non-gated experts are not supported by the chunked-bnb MoE path"
+            )
+        from .chunked_bnb import chunked_bnb_moe
+
+        return chunked_bnb_moe(
+            hidden_states,
+            top_k_index,
+            top_k_weights.to(hidden_states.dtype),
+            self,
+            _gup_lora_g,
+            _down_lora_g,
+            self.num_experts,
+            act_type=_detect_act_type(self),
+            limit=getattr(self, "limit", None),
+        )
+
+    _fp4_grouped_mode_g = RUNTIME.grouped_mode
     if (
         _fp4_grouped_mode_g is not None
         and _gup_lora_g is not None
@@ -931,6 +1171,62 @@ def scattermoe_experts_forward_ep(
     ):
         _gu_base_g = _get_base_param(getattr(self, _w1_attr))
         _dn_base_g = _get_base_param(self.down_proj)
+        _is_fp8_3d_g = (
+            isinstance(_gu_base_g, torch.Tensor)
+            and _gu_base_g.dtype == torch.float8_e4m3fn
+            and _gu_base_g.ndim == 3
+        )
+        # mxfp8 experts (e4m3 param + e8m0 *_mx_scale buffer): same grouped path as the non-EP
+        # forward. Single-config kernels (no Triton autotune) -> no per-rank timing skew for DeepEP.
+        if _fp4_grouped_mode_g == "mxfp8" and _is_fp8_3d_g:
+            _gs = getattr(self, "gate_up_proj_mx_scale", None)
+            _ds = getattr(self, "down_proj_mx_scale", None)
+            if _gs is not None and _ds is not None:
+                from .mxfp8_grouped import grouped_mxfp8_moe_train
+
+                _mx_recipe_g = lambda: (  # noqa: E731
+                    (_get_base_param(self.gate_up_proj), self.gate_up_proj_mx_scale),
+                    (_get_base_param(self.down_proj), self.down_proj_mx_scale),
+                )
+                return grouped_mxfp8_moe_train(
+                    hidden_states,
+                    top_k_index,
+                    top_k_weights.to(hidden_states.dtype),
+                    _gu_base_g,
+                    _gs,
+                    _get_base_param(self.down_proj),
+                    _ds,
+                    _gup_lora_g,
+                    _down_lora_g,
+                    getattr(self, "limit", None),
+                    act_type=_detect_act_type(self),
+                    weight_recipe=_mx_recipe_g,
+                )
+        # Native block-fp8 experts (e4m3 param + *_scale_inv fp32 128x128 block scale).
+        if _fp4_grouped_mode_g == "fp8_block" and _is_fp8_3d_g:
+            _gs = getattr(self, "gate_up_proj_scale_inv", None)
+            _ds = getattr(self, "down_proj_scale_inv", None)
+            if _gs is not None and _ds is not None:
+                from .fp8_grouped import grouped_fp8_moe_train
+
+                _fp8_recipe_g = lambda: (  # noqa: E731
+                    (_get_base_param(self.gate_up_proj), self.gate_up_proj_scale_inv),
+                    (_get_base_param(self.down_proj), self.down_proj_scale_inv),
+                )
+                return grouped_fp8_moe_train(
+                    hidden_states,
+                    top_k_index,
+                    top_k_weights.to(hidden_states.dtype),
+                    _gu_base_g,
+                    _gs,
+                    _get_base_param(self.down_proj),
+                    _ds,
+                    _gup_lora_g,
+                    _down_lora_g,
+                    getattr(self, "limit", None),
+                    act_type=_detect_act_type(self),
+                    weight_recipe=_fp8_recipe_g,
+                )
         if is_nvfp4_param(_gu_base_g):
             from .grouped_train import grouped_fp4_available
 
@@ -939,7 +1235,7 @@ def scattermoe_experts_forward_ep(
                     _get_base_param(getattr(self, p)),
                     _get_base_param(self.down_proj),
                 )
-                _cache_g = self.__dict__.setdefault("_dg_mxfp4_cache", {})
+                _cache_g = _fp4_weight_cache(self, _gu_base_g)
                 return _grouped_fp4_ep_maybe_tiled(
                     hidden_states,
                     top_k_index,
@@ -955,6 +1251,23 @@ def scattermoe_experts_forward_ep(
                     _cache_g,
                     RUNTIME.fp4_dx_prefer_fp8,
                 )
+
+    _refuse_block_quantized_experts(self)
+
+    # same guard as the non-EP forward: on Blackwell the legacy fused-MX kernel is the wrong
+    # path for NVFP4 + LoRA (SIGSEGV on some layouts, 10x slower on others); the supported
+    # routes are the merge-aware grouped GEMM or dsv4_fp4_grouped_mode
+    if _legacy_mx_kernel_selected(
+        self, _w1_attr, _fp4_grouped_mode_g, _gup_lora_g, _down_lora_g
+    ):
+        if torch.cuda.get_device_capability()[0] >= 10:
+            raise RuntimeError(
+                "NVFP4 experts with LoRA under expert parallelism need the grouped fp4 MoE path on "
+                "Blackwell (sm100/sm120): the legacy fused-MX kernel (scatter2scatter_lora_mx) is "
+                "unsafe and an order of magnitude slower on this arch. Set nvfp4_merge_aware: true "
+                "(SonicMoE) or dsv4_fp4_grouped_mode: nvfp4."
+            )
+        _warn_legacy_mx_kernel(self)
 
     N = hidden_states.size(0)
     K = top_k_index.shape[1]
@@ -979,7 +1292,9 @@ def scattermoe_experts_forward_ep(
     ss = torch.arange(M, device=hidden_states.device, dtype=torch.int32)
 
     gup_lora, down_lora = None, None
-    sm_lora = getattr(self, "_scattermoe_lora", None)
+    sm_lora = getattr(self, "_scattermoe_lora", None) or _handed_lora_as_scattermoe(
+        self
+    )
     if sm_lora:
         gup_lora = sm_lora.get(_w1_attr)
         down_lora = sm_lora.get("down_proj")
@@ -996,6 +1311,7 @@ def scattermoe_experts_forward_ep(
             gup_lora,
             down_lora,
             hidden_states.dtype,
+            mx_scales=_mx_scales(self),
         )
     )
 
@@ -1043,6 +1359,114 @@ def scattermoe_experts_forward_ep(
 
 _SCATTERMOE_PATCHED = False
 
+# transformers' default experts implementation; applies the FP8 experts' `*_scale_inv`
+_STOCK_FP8_EXPERTS = "grouped_mm"
+
+
+def _block_quantized_expert_dtype(module) -> torch.dtype | None:
+    """The dtype of transformers' block-FP8 or packed-FP4 expert weights, which carry
+    ``*_scale_inv`` block scales the scattermoe kernels don't apply, else None (NVFP4Tensor,
+    MXFP4 and unquantized experts)."""
+    w1 = _w1_name(module)
+    weight = _get_base_param(getattr(module, w1, None))
+    if (
+        isinstance(weight, torch.Tensor)
+        and weight.dtype in (torch.float8_e4m3fn, torch.int8)
+        and getattr(module, f"{w1}_scale_inv", None) is not None
+    ):
+        return weight.dtype
+    return None
+
+
+def _refuse_block_quantized_experts(module) -> None:
+    dtype = _block_quantized_expert_dtype(module)
+    if dtype is not None:
+        raise NotImplementedError(
+            f"use_scattermoe has no kernel for {type(module).__name__} with block-quantized "
+            f"{dtype} expert weights: they carry *_scale_inv block scales the scattermoe "
+            "kernels don't apply. Without expert LoRA they run on transformers' FP8 experts "
+            "forward; drop the expert LoRA (lora_target_parameters), set moe_grouped_mode: "
+            "fp8_block for block-FP8 experts, use an NVFP4-expert or unquantized checkpoint, or "
+            "drop use_scattermoe."
+        )
+
+
+def _is_fp8_experts_interface(interface) -> bool:
+    # by name: a duplicate transformers import has its own FP8ExpertsInterface class
+    return any(c.__name__ == "FP8ExpertsInterface" for c in type(interface).__mro__)
+
+
+def _fp8_experts_dispatch(interface):
+    """The ``"scattermoe"`` entry of an FP8 experts ``interface``: the interface's stock FP8
+    forward for block-quantized experts without expert LoRA, else scattermoe, which runs
+    NVFP4Tensor and unquantized experts and refuses block-quantized ones it has no path for."""
+
+    def scattermoe_fp8_experts_forward(self, hidden_states, top_k_index, top_k_weights):
+        dtype = _block_quantized_expert_dtype(self)
+        if dtype is not None and not (
+            getattr(self, "_scattermoe_lora", None) or _has_peft_wrapper(self)
+        ):
+            # transformers' FP8 experts backward can't dequantize packed FP4
+            if (
+                dtype == torch.int8
+                and torch.is_grad_enabled()
+                and hidden_states.requires_grad
+            ):
+                raise NotImplementedError(
+                    f"{type(self).__name__} holds packed-FP4 expert weights, which have no "
+                    "backward in transformers' FP8 experts forward or in scattermoe, so "
+                    "gradients can't flow through these experts. Use an NVFP4-expert or "
+                    "unquantized checkpoint."
+                )
+            return interface[_STOCK_FP8_EXPERTS](
+                self, hidden_states, top_k_index, top_k_weights
+            )
+        return scattermoe_experts_forward(
+            self, hidden_states, top_k_index, top_k_weights
+        )
+
+    scattermoe_fp8_experts_forward._scattermoe_fp8_dispatch = True  # type: ignore[attr-defined]
+    return scattermoe_fp8_experts_forward
+
+
+def register_scattermoe_interface(interface) -> None:
+    """Register ``"scattermoe"`` in ``interface``: the expert-format dispatcher in an FP8 experts
+    interface, else the scattermoe forward. Never replaces an existing entry with the bare
+    scattermoe forward. Idempotent."""
+    if interface is None:
+        return
+    if _is_fp8_experts_interface(interface):
+        current = interface.get("scattermoe")
+        if not getattr(current, "_scattermoe_fp8_dispatch", False):
+            interface.register("scattermoe", _fp8_experts_dispatch(interface))
+    elif "scattermoe" not in interface:
+        interface.register("scattermoe", scattermoe_experts_forward)
+
+
+def bound_experts_interface(module):
+    """The ExpertsInterface ``type(module).forward`` dispatches through, else None.
+
+    Loading can create two transformers registries, and ``@use_experts_implementation`` closes
+    over one that may not be the one imported here."""
+    forward = type(module).forward
+    code = getattr(forward, "__code__", None)
+    if code is None:
+        return None
+    cells = dict(zip(code.co_freevars, forward.__closure__ or (), strict=False))
+    cell = cells.get("experts_interface")
+    return cell.cell_contents if cell is not None else None
+
+
+def register_scattermoe_model_interfaces(model) -> None:
+    """Register ``"scattermoe"`` in the interface every experts module of ``model`` dispatches
+    through, e.g. the FP8 one ``FP8Experts`` binds when the checkpoint is quantized."""
+    seen = set()
+    for module in model.modules():
+        if type(module) in seen:
+            continue
+        seen.add(type(module))
+        register_scattermoe_interface(bound_experts_interface(module))
+
 
 def _ensure_single_lora_ops():
     """Guarantee a single module instance of the autotuned ``kernels.lora_ops``.
@@ -1078,7 +1502,8 @@ def _ensure_single_lora_ops():
 
 
 def register_scattermoe_experts():
-    """Register ``"scattermoe"`` in the ExpertsInterface and the validator allowlist.
+    """Register ``"scattermoe"`` in the ExpertsInterface, transformers' FP8 experts interface
+    and the validator allowlist.
 
     Idempotent.
     """
@@ -1099,15 +1524,18 @@ def register_scattermoe_experts():
 
         from transformers.integrations import use_experts_implementation
 
-        canon = (
+        register_scattermoe_interface(
             inspect.signature(use_experts_implementation)
             .parameters["experts_interface"]
             .default
         )
-        if canon is not None and "scattermoe" not in canon:
-            canon.register("scattermoe", scattermoe_experts_forward)
     except (ImportError, KeyError, AttributeError):
         pass
+
+    # FP8Experts (fp8-quantized checkpoints) dispatch through their own registry.
+    from transformers.integrations.finegrained_fp8 import ALL_FP8_EXPERTS_FUNCTIONS
+
+    register_scattermoe_interface(ALL_FP8_EXPERTS_FUNCTIONS)
 
     # Route PEFT target_parameters expert LoRA to the fused kernel (bypassing the parametrization
     # merge) for experts-interface MoEs.

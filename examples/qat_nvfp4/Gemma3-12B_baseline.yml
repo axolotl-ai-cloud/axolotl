@@ -24,7 +24,7 @@ output_dir: ./outputs/out_gemma/
 
 sequence_len: 8096
 sample_packing: true
-attn_implementation: flash_attention_2
+attn_implementation: sdpa  # transformers >= 5.24 refuses flash attention on Gemma3ForConditionalGeneration
 
 wandb_entity:
 wandb_watch:
@@ -40,7 +40,7 @@ lr_scheduler: cosine
 learning_rate: 4e-5
 
 bf16: true
-tf32: true
+tf32: auto
 
 resume_from_checkpoint:
 logging_steps: 1
@@ -52,6 +52,9 @@ warmup_ratio: 0.1
 weight_decay: 0.0
 fsdp_version: 2
 
+activation_checkpointing:
+  enabled: true
+  implementation: fsdp
 fsdp_config:
   offload_params: false
   cpu_ram_efficient_loading: true
@@ -59,7 +62,6 @@ fsdp_config:
   transformer_layer_cls_to_wrap: Gemma3DecoderLayer
   state_dict_type: FULL_STATE_DICT
   reshard_after_forward: true
-  activation_checkpointing: true
 
 special_tokens:
 

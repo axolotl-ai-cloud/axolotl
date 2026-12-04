@@ -2,10 +2,13 @@ base_model: IFM/K2-Horizon-MoVA-36B-A4B
 trust_remote_code: true
 
 chat_template: tokenizer_default
+eot_tokens:
+  - "<|ifm|im_end|>"
 datasets:
-  - path: fozziethebeat/alpaca_messages_2k_test
+  - path: HuggingFaceH4/Multilingual-Thinking
     type: chat_template
     split: train
+    field_thinking: thinking
 
 val_set_size: 0.05
 output_dir: ./outputs/k2-horizon-mova-36b-a4b-qlora
@@ -36,11 +39,11 @@ learning_rate: 0.0002
 
 train_on_inputs: false
 bf16: auto
-tf32: true
+tf32: auto
 
-gradient_checkpointing: true
-gradient_checkpointing_kwargs:
-  use_reentrant: false
+activation_checkpointing:
+  enabled: true
+  reentrant: false
 
 logging_steps: 1
 attn_implementation: flash_attention_2
@@ -58,4 +61,3 @@ fsdp_config:
   transformer_layer_cls_to_wrap: K2HorizonDecoderLayer
   state_dict_type: FULL_STATE_DICT
   reshard_after_forward: true
-  activation_checkpointing: true

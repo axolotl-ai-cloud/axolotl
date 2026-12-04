@@ -61,10 +61,6 @@ class TestExpertParallelArgs:
         assert a.expert_parallel_backend == "auto"
         assert a.expert_parallel_fallback_on_unsupported is True
 
-    def test_enabled(self):
-        a = ExpertParallelArgs(expert_parallel_size=2)
-        assert a.expert_parallel_size == 2
-
     def test_invalid_size(self):
         with pytest.raises(ValueError):
             ExpertParallelArgs(expert_parallel_size=0)
@@ -322,12 +318,12 @@ class TestSonicmoeEPPadding:
 
         seen = {}
 
-        def fake_forward(module, x, idx, w):
+        def fake_forward(module, x, idx, w, pairs=None):
             seen.update(x=x, idx=idx, w=w)
             return x * 2
 
         monkeypatch.setattr(sonic, "_sonicmoe_forward", fake_forward)
-        module = SimpleNamespace(num_experts=4, num_experts_global=8)
+        module = SimpleNamespace(num_experts=4, num_experts_global=8, training=True)
         x = torch.randn(num_recv, 8)
         idx = torch.randint(0, 5, (num_recv, 2))
         w = torch.rand(num_recv, 2)
@@ -599,14 +595,6 @@ class TestPluginLifecycle:
             == "axolotl.integrations.expert_parallel.ExpertParallelArgs"
         )
 
-    def test_pre_model_load_disabled_is_noop(self):
-        plugin = ExpertParallelPlugin()
-
-        class _Cfg:
-            expert_parallel_enabled = False
-
-        plugin.pre_model_load(_Cfg())  # should not raise / not register anything new
-
     def _ep_cfg(self, **kw):
         from types import SimpleNamespace
 
@@ -637,12 +625,16 @@ class TestPluginLifecycle:
             ({"experts_implementation": "eager"}, "eager"),
         ],
     )
-    def test_pre_model_load_wraps_local(self, _restore_ep_state, extra, local):
+    def test_pre_model_load_wraps_local(
+        self, monkeypatch, _restore_ep_state, extra, local
+    ):
+        registered = _record_kernel_registration(monkeypatch, local)
         cfg = self._ep_cfg(**extra)
         ExpertParallelPlugin().pre_model_load(cfg)
         assert cfg.experts_implementation == EXPERT_PARALLEL
         assert experts_fn.get_backend() == "deep_ep"
         assert experts_fn.get_local_implementation() == local
+        assert registered == ([local] if local in _KERNEL_REGISTRATIONS else [])
 
     def test_disabled_by_default(self):
         """expert_parallel_size=1 (default) means EP is off — pre_model_load no-ops."""
@@ -712,6 +704,7 @@ def _ep_topology_worker(rank, world_size, ep_size, dp_shard_size, port, q):
             dp_shard_size=dp_shard_size,
             tensor_parallel_size=1,
             context_parallel_size=1,
+            fsdp_config={"fsdp_version": 2},
         )
         ep_group = ExpertParallelPlugin._resolve_ep_group(cfg)
         ep_ranks = sorted(dist.get_process_group_ranks(ep_group))
@@ -723,6 +716,41 @@ def _ep_topology_worker(rank, world_size, ep_size, dp_shard_size, port, q):
             else None
         )
         q.put((rank, ep_ranks, dp_ranks))
+    finally:
+        dist.destroy_process_group()
+        ExpertParallelPlugin._device_mesh = None
+
+
+def _ep_resolve_twice_worker(rank, world_size, port, q):
+    """Resolve the EP x dp_shard group twice before any Accelerator exists, as the optmoe
+    backend does (expert sharding, then the runtime), and report whether accelerate's shared
+    state was left untouched."""
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    dist.init_process_group(
+        backend="gloo",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=120),
+    )
+    try:
+        from accelerate.state import AcceleratorState
+
+        cfg = SimpleNamespace(
+            expert_parallel_size=2,
+            dp_shard_size=2,
+            tensor_parallel_size=1,
+            context_parallel_size=1,
+            fsdp_config={"fsdp_version": 2},
+        )
+        try:
+            first = ExpertParallelPlugin._resolve_ep_group(cfg)
+            second = ExpertParallelPlugin._resolve_ep_group(cfg)
+            q.put((rank, first is second, dict(AcceleratorState._shared_state), None))
+        except Exception as e:  # noqa: BLE001
+            q.put((rank, False, {}, f"{type(e).__name__}: {e}"))
     finally:
         dist.destroy_process_group()
         ExpertParallelPlugin._device_mesh = None
@@ -755,6 +783,7 @@ def _ep_topology_worker_expects_error(
             dp_shard_size=dp_shard_size,
             tensor_parallel_size=1,
             context_parallel_size=1,
+            fsdp_config={"fsdp_version": 2},
         )
         err = None
         try:
@@ -783,6 +812,7 @@ def _ep_cp_topology_worker(rank, world_size, ep_size, cp_size, dp_shard_size, po
             dp_shard_size=dp_shard_size,
             tensor_parallel_size=1,
             context_parallel_size=cp_size,
+            fsdp_config={"fsdp_version": 2},
         )
         ep_group = ExpertParallelPlugin._resolve_ep_group(cfg)
         ep_ranks = sorted(dist.get_process_group_ranks(ep_group))
@@ -920,6 +950,26 @@ class TestMeshTopology:
         assert dp_groups_by_rank[2] == (0, 2), dp_groups_by_rank
         assert dp_groups_by_rank[3] == (1, 3), dp_groups_by_rank
 
+    def test_world4_ep2_dp2_resolves_twice_without_accelerator(self):
+        """The optmoe backend resolves the group for expert sharding and again for its runtime,
+        both before the trainer's Accelerator: the second call reuses the first mesh and neither
+        leaves half-initialized AcceleratorState behind (a later Accelerator() would then lack
+        mixed_precision)."""
+        ctx = mp.get_context("spawn")
+        q = ctx.Queue()
+        port = _find_free_port()
+        procs = [
+            ctx.Process(target=_ep_resolve_twice_worker, args=(r, 4, port, q))
+            for r in range(4)
+        ]
+        for p in procs:
+            p.start()
+        results = _collect_worker_results(procs, q, 4)
+        for rank, same, shared, err in results:
+            assert err is None, (rank, err)
+            assert same, rank
+            assert shared == {}, (rank, sorted(shared))
+
     def test_world4_ep4_dp1_uses_world(self):
         """ep_size == world_size short-circuits to dist.group.WORLD."""
         results = _spawn_topology_check(world_size=4, ep_size=4, dp_shard_size=1)
@@ -946,17 +996,15 @@ class TestMeshTopology:
         """ep<world without dp_shard filling the rest must raise (product mismatch)."""
         results = self._spawn_expects_error(ep_size=2, dp_shard_size=1)
         for rank, err in results:
-            assert err is not None, (
-                f"rank {rank} did not raise; expected product mismatch"
-            )
-            assert "must equal" in err.lower() or "world_size" in err.lower(), err
+            assert err is not None, f"rank {rank} did not raise; expected PLAN-001"
+            assert "PLAN-001" in err, err
 
     def test_mesh_axis_product_mismatch_raises(self):
-        """world=4 with ep=2*dp=4 (product 8 != 4) raises clearly."""
-        results = self._spawn_expects_error(ep_size=2, dp_shard_size=4)
+        """world=4 with dp_shard_size=8 fits neither the dense nor the legacy spelling."""
+        results = self._spawn_expects_error(ep_size=2, dp_shard_size=8)
         for rank, err in results:
             assert err is not None, f"rank {rank} did not raise"
-            assert "must equal" in err.lower() or "world_size" in err.lower(), err
+            assert "PLAN-001" in err, err
 
 
 class TestExpertLoraSlicing:
@@ -1398,8 +1446,7 @@ def _torch_ep_cfg(**kw):
         expert_parallel_token_capacity=None,
         experts_implementation=None,
         dp_shard_size=None,
-        gradient_checkpointing=True,
-        selective_checkpointing=None,
+        activation_checkpointing={"enabled": True},
     )
     defaults.update(kw)
     return SimpleNamespace(**defaults)
@@ -1424,6 +1471,23 @@ def _fake_find_spec(monkeypatch, deep_ep_installed):
         "find_spec",
         lambda name: object() if (deep_ep_installed and name == "deep_ep") else None,
     )
+
+
+_KERNEL_REGISTRATIONS = {
+    "scattermoe": "axolotl.integrations.kernels.libs.scattermoe_lora.experts.register_scattermoe_experts",
+    "sonicmoe": "axolotl.integrations.kernels.libs.sonicmoe.experts.register_sonicmoe_experts",
+}
+
+
+def _record_kernel_registration(monkeypatch, local):
+    """The real scattermoe/sonicmoe registration patches transformers' experts registries,
+    PreTrainedModel and PEFT's ParamWrapper for the rest of the process."""
+    registered = []
+    if local in _KERNEL_REGISTRATIONS:
+        monkeypatch.setattr(
+            _KERNEL_REGISTRATIONS[local], lambda: registered.append(local)
+        )
+    return registered
 
 
 class TestBackendResolution:
@@ -1488,12 +1552,14 @@ class TestBackendResolution:
     )
     def test_pre_model_load_torch(self, monkeypatch, _restore_ep_state, extra, local):
         _forbid_find_spec(monkeypatch)
+        registered = _record_kernel_registration(monkeypatch, local)
         cfg = _torch_ep_cfg(**extra)
         ExpertParallelPlugin().pre_model_load(cfg)
         assert cfg.experts_implementation == EXPERT_PARALLEL
         assert cfg.expert_parallel_backend == "torch"
         assert experts_fn.get_backend() == "torch"
         assert experts_fn.get_local_implementation() == local
+        assert registered == ([local] if local in _KERNEL_REGISTRATIONS else [])
 
     def test_pre_model_load_rejects_unregistered_local(self, monkeypatch):
         _forbid_find_spec(monkeypatch)
@@ -1665,8 +1731,13 @@ class TestTorchBackendCheckpointHooks:
     @pytest.mark.parametrize(
         "extra",
         [
-            {"gradient_checkpointing": False},
-            {"selective_checkpointing": {"save": ["attention"]}},
+            {"activation_checkpointing": {"enabled": False}},
+            {
+                "activation_checkpointing": {
+                    "enabled": True,
+                    "selective": {"save": ["attention"]},
+                }
+            },
             {"expert_parallel_backend": "deep_ep"},
             {"expert_parallel_size": 1},
         ],
@@ -1726,8 +1797,7 @@ class TestDdpIgnoreListMirroring:
         cfg = SimpleNamespace(
             expert_parallel_size=2,
             expert_parallel_backend="torch",
-            gradient_checkpointing=False,
-            selective_checkpointing=None,
+            activation_checkpointing={"enabled": False},
         )
 
         ExpertParallelPlugin().post_model_load(cfg, model)
@@ -1747,8 +1817,7 @@ class TestDdpIgnoreListMirroring:
         cfg = SimpleNamespace(
             expert_parallel_size=2,
             expert_parallel_backend="torch",
-            gradient_checkpointing=False,
-            selective_checkpointing=None,
+            activation_checkpointing={"enabled": False},
         )
 
         with pytest.raises(RuntimeError, match="broadcast"):

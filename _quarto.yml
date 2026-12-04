@@ -79,13 +79,21 @@ quartodoc:
         - core.trainers.ebft.rewards
         - core.trainers.ebft.strided
         - core.trainers.ebft.trainer
+        - core.trainers.ebft.async_rollout
+        - core.trainers.ebft.async_trainer
         - core.trainers.grpo
         - core.trainers.grpo.args
         - core.trainers.grpo.trainer
-        - core.trainers.grpo.async_trainer
-        - core.trainers.grpo.fast_async_trainer
-        - core.trainers.grpo.replay_buffer
         - core.trainers.grpo.sampler
+        - core.trainers.async_grpo
+        - core.trainers.async_grpo.config
+        - core.trainers.async_grpo.trainer
+        - core.trainers.async_grpo.loss
+        - core.trainers.async_grpo.weight_sync
+        - core.trainers.async_grpo.progress
+        - core.trainers.async_grpo.rollout
+        - core.trainers.async_grpo.scoring
+        - core.trainers.async_grpo.traces
         - core.trainers.utils
     - title: Model Loading
       desc: Functionality for loading and patching models, tokenizers, etc.
@@ -104,6 +112,7 @@ quartodoc:
         - core.trainers.mixins.checkpoints
         - core.trainers.mixins.distributed_parallel
         - core.trainers.mixins.layer_offloading
+        - core.trainers.mixins.lora_merge_check
         - core.trainers.mixins.optimizer
         - core.trainers.mixins.packing
         - core.trainers.mixins.rng_state_loader
@@ -216,7 +225,6 @@ quartodoc:
         - monkeypatch.models.qwen3_moe.fused_attn
         - monkeypatch.models.qwen3_next.modeling
         - monkeypatch.models.qwen3_vl.fused_attn
-        - monkeypatch.models.voxtral.modeling
         - monkeypatch.peft.utils
         - monkeypatch.ring_attn.patch
         - monkeypatch.tiled_mlp.base
@@ -260,6 +268,7 @@ quartodoc:
         - utils.optimizers.adopt
         - utils.optimizers.qgalore
         - utils.data.streaming
+        - utils.data.packing
         - utils.data.sft
         - utils.data.rl
         - utils.data.lock
@@ -335,7 +344,6 @@ quartodoc:
         - integrations.liger.plugin
         - integrations.liger.utils
         - integrations.liger.models.base
-        - integrations.liger.models.deepseekv2
         - integrations.liger.models.jamba
         - integrations.liger.models.qwen3_5
         - integrations.liger.models.qwen3_5_moe
@@ -347,11 +355,10 @@ quartodoc:
         - integrations.mora.args
         - integrations.mora.plugin
         - integrations.nemo_gym.args
-        - integrations.nemo_gym.data_producer
         - integrations.nemo_gym.dataset
-        - integrations.nemo_gym.multi_turn
         - integrations.nemo_gym.plugin
         - integrations.nemo_gym.rewards
+        - integrations.nemo_gym.rollout
         - integrations.nemo_gym.server
         - integrations.spectrum
         - integrations.spectrum.args
@@ -437,6 +444,8 @@ website:
             - docs/support-matrix.qmd
             - section: "Model Guides"
               contents:
+                - docs/models/mistral-large-4.qmd
+                - docs/models/beam.qmd
                 - docs/models/k2-horizon.qmd
                 - docs/models/nex-n2.5.qmd
                 - docs/models/minicpm5.qmd
@@ -477,6 +486,7 @@ website:
                 - docs/models/qwen3.qmd
                 - docs/models/gemma4.qmd
                 - docs/models/gemma3n.qmd
+                - docs/models/glm53-flash.qmd
                 - docs/models/glm47-flash.qmd
                 - docs/models/glm46v.qmd
                 - docs/models/glm45.qmd
@@ -510,6 +520,8 @@ website:
             - docs/skypilot.qmd
             - docs/hf-jobs.qmd
             - docs/nebius-serverless.qmd
+            - docs/coreweave.qmd
+            - docs/runcrate.qmd
             - docs/amd_hpc.qmd
             - docs/mac.qmd
 
@@ -549,7 +561,7 @@ website:
             - docs/torchao.qmd
             - docs/custom_integrations.qmd
             - docs/sequence_parallelism.qmd
-            - docs/gradient_checkpointing.qmd
+            - docs/activation_checkpointing.qmd
             - docs/nd_parallelism.qmd
             - docs/expert_quantization.qmd
 

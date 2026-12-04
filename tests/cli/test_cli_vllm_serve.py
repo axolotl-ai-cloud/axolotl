@@ -228,3 +228,130 @@ def test_reasoning_parser_without_enable_flag(cli_runner, tmp_path, native_serve
     _run(cli_runner, tmp_path)
     cmd = calls[0][1]
     assert cmd[cmd.index("--reasoning-parser") + 1] == "deepseek_r1"
+
+
+@pytest.mark.parametrize(
+    "overrides, expected",
+    [
+        ({}, 2),
+        ({"trl": {"async_prefetch": True, "max_staleness": 3}}, 5),
+        (
+            {
+                "trl": {"async_prefetch": True, "max_staleness": 3},
+                "nemo_gym_enabled": True,
+                "nemo_gym_multi_turn": True,
+            },
+            6,
+        ),
+    ],
+)
+def test_max_loras_covers_async_grpo_adapters(overrides, expected):
+    from axolotl.cli.vllm_serve import _max_loras
+    from axolotl.utils.dict import DictDefault
+
+    cfg = DictDefault({"rl": "grpo", "trl": {}, **overrides})
+    assert _max_loras(cfg) == expected
+
+
+def _flag(cmd, name):
+    return cmd[cmd.index(name) + 1] if name in cmd else None
+
+
+@pytest.mark.parametrize(
+    "vllm, node_rank, expected",
+    [
+        (
+            {"data_parallel_size": 4},
+            0,
+            {"--data-parallel-size-local": "2", "--data-parallel-start-rank": None},
+        ),
+        (
+            {"data_parallel_size": 4},
+            1,
+            {"--data-parallel-size-local": "2", "--data-parallel-start-rank": "2"},
+        ),
+        (
+            {"tensor_parallel_size": 8, "pipeline_parallel_size": 2},
+            1,
+            {"--nnodes": "2", "--node-rank": "1", "--pipeline-parallel-size": "2"},
+        ),
+    ],
+)
+def test_native_multinode(
+    cli_runner, tmp_path, native_serve, vllm, node_rank, expected
+):
+    calls = native_serve(
+        vllm={"nnodes": 2, "master_addr": "10.0.0.1", **vllm},
+        trl={"vllm_lora_sync": True},
+        lora_r=16,
+    )
+    _run(cli_runner, tmp_path, ["--node-rank", str(node_rank)])
+    cmd = calls[0][1]
+    for name, value in expected.items():
+        assert _flag(cmd, name) == value
+    assert ("--headless" in cmd) is (node_rank > 0)
+    assert ("--api-server-count" in cmd) is (node_rank == 0)
+    assert "--enable-lora" in cmd
+
+
+@pytest.mark.parametrize(
+    "vllm, node_rank",
+    [
+        ({"data_parallel_size": 2}, 0),
+        ({"data_parallel_size": 2, "master_addr": "10.0.0.1"}, 2),
+        ({"data_parallel_size": 3, "master_addr": "10.0.0.1"}, 0),
+        ({"nnodes": 1}, 1),
+    ],
+)
+def test_native_multinode_rejects_invalid_layout(
+    cli_runner, tmp_path, native_serve, vllm, node_rank
+):
+    native_serve(vllm={"nnodes": 2, **vllm})
+    config = tmp_path / "config.yml"
+    config.write_text("base_model: dummy-model\n")
+    result = cli_runner.invoke(
+        cli, ["vllm-serve", str(config), "--node-rank", str(node_rank)]
+    )
+    assert isinstance(result.exception, ValueError)
+
+
+@pytest.mark.parametrize(
+    "overrides, returns",
+    [
+        ({"trl": {"async_prefetch": True, "top_k": 512}}, True),
+        ({"trl": {"async_prefetch": True, "top_p": 0.95, "top_k": 512}}, True),
+        ({"trl": {"async_prefetch": True, "top_p": 1.0, "top_k": 0}}, False),
+        ({"trl": {"async_prefetch": True}}, False),
+        # synchronous GRPO samples in its own engine
+        ({"trl": {"top_k": 512}}, False),
+        # EBFT and NeMo Gym agents sample without TRL's replay
+        ({"rl": "ebft", "trl": {"async_prefetch": True, "top_k": 512}}, False),
+        (
+            {
+                "trl": {"async_prefetch": True, "top_k": 512},
+                "nemo_gym_enabled": True,
+                "nemo_gym_multi_turn": True,
+            },
+            False,
+        ),
+    ],
+)
+def test_sampling_mask_follows_truncated_async_sampling(overrides, returns):
+    from axolotl.cli.vllm_serve import _returns_sampling_mask
+    from axolotl.utils.dict import DictDefault
+
+    cfg = DictDefault({"rl": "grpo", **overrides})
+    assert _returns_sampling_mask(cfg) is returns
+
+
+@pytest.mark.parametrize("vllm_030", [True, False])
+def test_native_top_k_returns_sampling_mask(
+    cli_runner, tmp_path, native_serve, monkeypatch, vllm_030
+):
+    monkeypatch.setattr("axolotl.cli.vllm_serve._vllm_at_least", lambda _v: vllm_030)
+    calls = native_serve(rl="grpo", trl={"async_prefetch": True, "top_k": 512})
+    _run(cli_runner, tmp_path)
+    _, cmd, _ = calls[0]
+    assert ("--return-sampling-mask" in cmd) is vllm_030
+    assert ("--enable-scale-out" in cmd) is vllm_030
+    assert _flag(cmd, "--logprobs-mode") == "processed_logprobs"

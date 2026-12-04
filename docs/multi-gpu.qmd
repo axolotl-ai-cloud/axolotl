@@ -94,11 +94,27 @@ fsdp_config:
 
 When using `auto_wrap_policy: SIZE_BASED_WRAP`, set `min_num_params` to the minimum parameter count a module must have to be wrapped (e.g. `100000000`).
 
+### Parallel layout {#sec-fsdp-layout}
+
+By default FSDP shards over every GPU. To compose it with other parallelisms, set the degrees so that `dp_replicate_size × dp_shard_size × context_parallel_size × tensor_parallel_size` equals the number of GPUs. An unset `dp_shard_size` takes the GPUs the others leave; the others default to 1. `dp_shard_size` is the dense FSDP degree, the same number transformers' `DistributedConfig` calls `fsdp_size` and torchtitan calls `dp_shard`. Expert parallelism (`expert_parallel_size`) regroups those ranks rather than adding GPUs, so it must divide `dp_shard_size`:
+
+```{.yaml}
+# 16 GPUs: dense weights FSDP-sharded 16 ways, experts split 8 ways within each node
+dp_shard_size: 16  # or leave unset
+expert_parallel_size: 8
+```
+
+Configs from earlier releases that wrote `dp_shard_size` under expert parallelism as the split inside an EP group (`dp_shard_size: 2` with `expert_parallel_size: 8` on 16 GPUs) still load and log a deprecation warning with the rewritten value; that spelling will be removed in a future release. A layout that does not fit the number of GPUs fails when the config loads, before the model does, with a suggested fix. See [N-D Parallelism](nd_parallelism.qmd) for the combinations Axolotl supports.
+
+The output head stays in the root FSDP group under either policy, together with its PEFT `lora_modules_to_save` copy and a tied input embedding. Fused heads (TRL's for DPO, KTO and GRPO, Cut Cross Entropy, Liger's fused linear cross entropy) read the head weight without running the module, so a group of its own would never be gathered for them and its gradient would not be reduced across ranks. As with the tied adapters below, the head then stays gathered across the root forward.
+
 With `peft_ensure_weight_tying: true`, tied embedding LoRA adapters and their output-head consumers stay in the root FSDP group under either wrapping policy. This keeps the shared parameters available for both uses and combines their gradients before FSDP/HSDP reduction. These weights remain gathered across the root forward, which can use more memory than separately wrapping the embedding and head. The root group follows the configured distributed mesh, including CP/EP data axes and TP on other layers. Keep the tied embedding and output head out of the tensor-parallel plan; TP-sharded adapters on those modules are rejected.
 
 ### Full checkpoints and resume
 
-`fsdp_config.state_dict_type: FULL_STATE_DICT` saves a single gathered model checkpoint and `optimizer.bin`. With expert parallelism, both checkpoints include every EP group's experts. Restore selects each rank's expert ownership before applying its FSDP/HSDP shard, including the different row and column packing of expert LoRA factors. LoRA/QLoRA Trainer checkpoints save only the adapter tensors; the frozen base model is loaded separately. Model-only intermediate checkpoints also write `pytorch_model_fsdp.bin` so Trainer uses the ownership-aware FSDP restore path.
+`fsdp_config.state_dict_type: FULL_STATE_DICT` saves a single gathered model checkpoint and `optimizer.bin`. With expert parallelism, both checkpoints include every EP group's experts. Restore selects each rank's expert ownership before applying its FSDP/HSDP shard, including the different row and column packing of expert LoRA factors. LoRA/QLoRA Trainer checkpoints save only the adapter tensors; the frozen base model is loaded separately. Model-only intermediate checkpoints also write `pytorch_model_fsdp.bin` so Trainer uses the ownership-aware FSDP restore path. For a single-adapter PEFT model this file is a small reference to the `adapter_model.safetensors` saved beside it rather than a second copy of the adapter; resume and best-model loading read the adapter file through the same ownership-aware restore. Full-parameter and multi-adapter checkpoints keep the complete state in `pytorch_model_fsdp.bin`, and checkpoints that already contain the complete state still load. With expert parallelism, the final LoRA export streams the adapter to rank 0's CPU through the same path as the intermediate checkpoints.
+
+With `adapter_checkpoint_format: sharded`, single-adapter PEFT saves skip the rank 0 gather: every rank writes the adapter slices it holds to `<dir>/.adapter_shards/`, and rank 0 consolidates them into the same `adapter_model.safetensors`. Checkpoints consolidate in the background while training continues; their `on_save` callbacks and `save_total_limit` rotation wait for it. The end-of-training export to `output_dir` is sharded too and consolidates before training returns. Set `adapter_final_save_format: gather` to keep sharded checkpoints but gather the final export. Quantized adapters, multiple adapters and other unsupported layouts fall back to the gather, and ranks that cannot see rank 0's filesystem send their slices to rank 0. Without expert parallelism, a checkpoint that also saves optimizer state (`save_only_model: false`) still gathers the adapter once into accelerate's `pytorch_model_fsdp.bin`.
 
 For `adamw_torch_8bit`, the full optimizer file records quantized codes, block scales, lookup tables, and shard ownership. Resuming with the same layout preserves these exactly. Changing the mesh is supported when the saved blocks remain compatible with the new optimizer shards. A change that regroups blocks with different scales raises a restore-time error; it does not silently requantize optimizer state or disallow the training configuration.
 
@@ -132,7 +148,7 @@ fsdp_limit_all_gathers | **REMOVED** (dropped with a warning)
 fsdp_cpu_ram_efficient_loading | cpu_ram_efficient_loading
 fsdp_state_dict_type | state_dict_type
 fsdp_use_orig_params | **REMOVED** (dropped with a warning; FSDP2 always trains original parameters)
-fsdp_activation_checkpointing | activation_checkpointing
+fsdp_activation_checkpointing | top-level `activation_checkpointing: {implementation: fsdp}`
 
 For more details, please see the migration guide in the [torchtitan repo](https://github.com/pytorch/torchtitan/blob/main/docs/fsdp.md). In Axolotl,
 if you were using the following FSDP1 config:

@@ -16,6 +16,8 @@ liger_layer_norm: true
 liger_fused_linear_cross_entropy: true
 seed: 42
 chat_template: qwen_25
+eot_tokens:
+  - "<|im_end|>"
 datasets:
   - path: AI-MO/NuminaMath-CoT
     type: chat_template
@@ -40,7 +42,7 @@ learning_rate: 5e-6
 eta_min: 7e-7
 
 bf16: true
-tf32: true
+tf32: auto
 
 resume_from_checkpoint:
 logging_steps: 1
@@ -52,6 +54,9 @@ warmup_ratio: 0.1
 weight_decay: 0.0
 fsdp_version: 2
 
+activation_checkpointing:
+  enabled: true
+  implementation: fsdp
 fsdp_config:
   offload_params: false
   cpu_ram_efficient_loading: true
@@ -59,7 +64,6 @@ fsdp_config:
   transformer_layer_cls_to_wrap: Qwen2DecoderLayer
   state_dict_type: FULL_STATE_DICT
   reshard_after_forward: true
-  activation_checkpointing: true
 
 special_tokens:
 

@@ -1,5 +1,6 @@
 """Builder for RLHF trainers"""
 
+import dataclasses
 import inspect
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from axolotl.core.trainers import (
 )
 from axolotl.core.trainers.dpo import DPOStrategy
 from axolotl.core.trainers.dpo.args import AxolotlDPOConfig
+from axolotl.core.trainers.mixins.named_eval import named_eval_trainer_class
 from axolotl.integrations.base import PluginManager
 from axolotl.loaders.utils import ensure_dtype
 from axolotl.utils.callbacks.qat import QATCallback
@@ -40,6 +42,37 @@ class HFRLTrainerBuilder(TrainerBuilderBase):
         callbacks = super().get_post_trainer_create_callbacks(trainer=trainer)
         return callbacks
 
+    def hook_post_create_trainer(self, trainer):
+        """Attach the fused LoRA kernels and the merge-aware forward to the adapter TRL
+        built inside the trainer."""
+        from peft import PeftModel
+
+        from axolotl.loaders.patch_manager import rl_trainer_builds_adapter
+
+        if (
+            (
+                self.cfg.lora_mlp_kernel
+                or self.cfg.lora_qkv_kernel
+                or self.cfg.lora_o_kernel
+            )
+            and rl_trainer_builds_adapter(self.cfg)
+            and isinstance(trainer.model, PeftModel)
+        ):
+            from axolotl.monkeypatch.lora_kernels import apply_lora_kernel_patches
+
+            # the kernels fall back to the plain forward while adapters are disabled, so
+            # the reference-model pass through the same module stays unpatched
+            apply_lora_kernel_patches(model=trainer.model, cfg=self.cfg)
+        if (
+            self.cfg.lora_merge_aware
+            and rl_trainer_builds_adapter(self.cfg)
+            and isinstance(trainer.model, PeftModel)
+        ):
+            from axolotl.monkeypatch.lora_merge_aware import configure_lora_merge_aware
+
+            configure_lora_merge_aware(self.cfg, trainer.model)
+        return trainer
+
     def _get_trainer_cls(self, trainer_kwargs: dict):
         """
         Returns trainer_cls and trainer_cls_args
@@ -57,16 +90,9 @@ class HFRLTrainerBuilder(TrainerBuilderBase):
         if self.cfg.rl in {RLType.GRPO, RLType.GDPO}:
             from axolotl.core.trainers.grpo import GRPOStrategy
 
-            async_grpo = bool(
-                self.cfg.trl
-                and (
-                    getattr(self.cfg.trl, "async_prefetch", False)
-                    or getattr(self.cfg.trl, "use_data_producer", False)
-                )
-            )
             trainer_cls = GRPOStrategy.get_trainer_class(
                 context_parallel=self.cfg.context_parallel_size > 1,
-                async_grpo=async_grpo,
+                async_grpo=GRPOStrategy.is_async(self.cfg),
             )
             trainer_cls_args.extend(GRPOStrategy.set_trainer_args(self.cfg))
             trainer_kwargs.update(GRPOStrategy.set_trainer_kwargs(self.cfg))
@@ -164,34 +190,25 @@ class HFRLTrainerBuilder(TrainerBuilderBase):
         elif self.cfg.rl in {RLType.GRPO, RLType.GDPO}:
             from axolotl.core.trainers.grpo import GRPOStrategy
 
-            async_grpo = bool(
-                self.cfg.trl
-                and (
-                    getattr(self.cfg.trl, "async_prefetch", False)
-                    or getattr(self.cfg.trl, "use_data_producer", False)
-                )
-            )
+            async_grpo = GRPOStrategy.is_async(self.cfg)
             training_args_cls = GRPOStrategy.get_training_args_class(
                 async_grpo=async_grpo
             )
-            training_args_kwargs.update(GRPOStrategy.set_training_args_kwargs(self.cfg))
             blocklist_args_kwargs = GRPOStrategy.get_blocklist_args_kwargs()
-            if not async_grpo:
-                # Filter out async/fast-async-only fields not in standard GRPOConfig.
-                # These are defined in FastAsyncGRPOConfig and only used by
-                # AxolotlAsyncGRPOConfig. Standard GRPOConfig rejects them.
-                import dataclasses
-
-                from trl import GRPOConfig as _BaseGRPOConfig
-
-                from axolotl.core.trainers.grpo.fast_async_trainer import (
-                    FastAsyncGRPOConfig,
+            if async_grpo:
+                training_args_kwargs.update(
+                    GRPOStrategy.set_async_training_args_kwargs(self.cfg)
                 )
-
-                async_only_fields = {
-                    f.name for f in dataclasses.fields(FastAsyncGRPOConfig)
-                } - {f.name for f in dataclasses.fields(_BaseGRPOConfig)}
-                blocklist_args_kwargs.extend(list(async_only_fields))
+                # `beta` (validated to 0) and other GRPOConfig-only keys have no
+                # counterpart in TRL's AsyncGRPOConfig.
+                async_fields = {f.name for f in dataclasses.fields(training_args_cls)}
+                blocklist_args_kwargs.extend(
+                    key for key in training_args_kwargs if key not in async_fields
+                )
+            else:
+                training_args_kwargs.update(
+                    GRPOStrategy.set_training_args_kwargs(self.cfg)
+                )
             if self.cfg.rl is RLType.GDPO:
                 training_args_kwargs.setdefault(
                     "multi_objective_aggregation", "normalize_then_sum"
@@ -207,6 +224,13 @@ class HFRLTrainerBuilder(TrainerBuilderBase):
             training_args_cls = EBFTStrategy.get_training_args_class(self.cfg)
             training_args_kwargs.update(EBFTStrategy.set_training_args_kwargs(self.cfg))
             blocklist_args_kwargs = EBFTStrategy.get_blocklist_args_kwargs(self.cfg)
+            if EBFTStrategy.is_async(self.cfg):
+                # As for async GRPO: GRPOConfig-only keys have no counterpart in
+                # TRL's AsyncGRPOConfig.
+                ebft_fields = {f.name for f in dataclasses.fields(training_args_cls)}
+                blocklist_args_kwargs.extend(
+                    key for key in training_args_kwargs if key not in ebft_fields
+                )
         else:
             raise ValueError(f"Unsupported RL: {self.cfg.rl}")
 
@@ -393,6 +417,7 @@ class HFRLTrainerBuilder(TrainerBuilderBase):
         trainer_kwargs, trainer_cls = self.hook_pre_create_trainer(
             trainer_kwargs, trainer_cls
         )
+        trainer_cls = named_eval_trainer_class(trainer_cls, self.eval_dataset)
 
         # Allow FP8-quantized models to be fine-tuned with LoRA adapters.
         # transformers' validate_quantization_for_training blocks FP8 because
@@ -425,7 +450,13 @@ class HFRLTrainerBuilder(TrainerBuilderBase):
                     _orig_validate_quant
                 )
         if self.cfg.fsdp_config or self.cfg.fsdp:
-            ensure_dtype(trainer.model, dtype=self.cfg.torch_dtype)
+            from axolotl.utils.lora_precision import is_lora_tensor_name
+
+            ensure_dtype(
+                trainer.model,
+                dtype=self.cfg.torch_dtype,
+                keep=is_lora_tensor_name if self.cfg.lora_fp32_gradients else None,
+            )
             if self.cfg.rl in [RLType.DPO, RLType.IPO] and trainer.ref_model:
                 ensure_dtype(trainer.ref_model, dtype=self.cfg.torch_dtype)
 

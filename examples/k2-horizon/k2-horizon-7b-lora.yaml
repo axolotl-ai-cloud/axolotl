@@ -2,10 +2,13 @@ base_model: IFM/K2-Horizon-7B
 trust_remote_code: true
 
 chat_template: tokenizer_default
+eot_tokens:
+  - "<|ifm|im_end|>"
 datasets:
-  - path: fozziethebeat/alpaca_messages_2k_test
+  - path: HuggingFaceH4/Multilingual-Thinking
     type: chat_template
     split: train
+    field_thinking: thinking
 
 val_set_size: 0.05
 output_dir: ./outputs/k2-horizon-7b-lora
@@ -36,11 +39,11 @@ learning_rate: 0.0002
 
 train_on_inputs: false
 bf16: auto
-tf32: true
+tf32: auto
 
-gradient_checkpointing: true
-gradient_checkpointing_kwargs:
-  use_reentrant: false
+activation_checkpointing:
+  enabled: true
+  reentrant: false
 
 logging_steps: 1
 attn_implementation: flash_attention_2

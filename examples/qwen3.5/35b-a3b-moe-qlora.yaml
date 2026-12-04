@@ -15,6 +15,8 @@ liger_rms_norm_gated: true
 torch_compile: false
 
 chat_template: qwen3_5
+eot_tokens:
+  - "<|im_end|>"
 datasets:
   - path: mlabonne/FineTome-100k
     type: chat_template
@@ -68,10 +70,12 @@ lr_scheduler: cosine
 learning_rate: 0.0002
 
 bf16: auto
-tf32: true
+tf32: auto
 
-gradient_checkpointing: true
-activation_offloading: true
+activation_checkpointing:
+  enabled: true
+  offload:
+    all: cpu
 resume_from_checkpoint:
 logging_steps: 1
 attn_implementation: flash_attention_2

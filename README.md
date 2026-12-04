@@ -31,6 +31,8 @@
 ## 🎉 Latest Updates
 
 - 2026/10:
+  - MistralAI's [Mistral Large 4](https://docs.axolotl.ai/docs/models/mistral-large-4.html) is now supported in Axolotl, with merge-aware NVFP4 LoRA and expert-parallel training.
+  - Reflection's [Beam](https://docs.axolotl.ai/docs/models/beam.html) is now supported in Axolotl, with QLoRA and expert-parallel LoRA configs including NVFP4.
   - [Distributed training improvements](https://github.com/axolotl-ai-cloud/axolotl/pull/4091) keep EP groups node-local when the topology permits, add DeepSpeed Ulysses support through `context_parallel_size`, and fix expert-LoRA resume and FSDP2 activation checkpointing with LoRA.
 - 2026/09:
   - New model support has been added in Axolotl for [MiniCPM5](https://docs.axolotl.ai/docs/models/minicpm5.html), [Nex-N2.5-mini](https://docs.axolotl.ai/docs/models/nex-n2.5.html), [Qwen3.6](https://docs.axolotl.ai/docs/models/qwen3.5.html), [Qwen3.8-Flash-Next](https://docs.axolotl.ai/docs/models/qwen3.8-flash-next.html), and [K2 Horizon](https://docs.axolotl.ai/docs/models/k2-horizon.html).
@@ -40,7 +42,7 @@
   - New training options: [MixLoRA](https://github.com/axolotl-ai-cloud/axolotl/tree/main/src/axolotl/integrations/mixlora) adds routed LoRA experts to dense models, and [Dynamic Fine-Tuning (DFT)](https://github.com/axolotl-ai-cloud/axolotl/pull/4008) weights the SFT loss by token probability.
   - [Ringmaster context parallelism](https://docs.axolotl.ai/docs/sequence_parallelism.html) adds Ulysses and combined Ulysses/Ring (USP) support, sample packing, and CP fixes for GDN, KDA, and Mamba/Mamba2 models.
   - [Torch all-to-all Expert Parallelism](https://docs.axolotl.ai/docs/custom_integrations.html#expert-parallelism-integration) enables MoE training over NVLink or PCIe without requiring DeepEP. Expanded [N-D parallelism](https://docs.axolotl.ai/docs/nd_parallelism.html) supports EP with FSDP2, HSDP, and context parallelism, plus FSDP2 + tensor parallelism.
-  - [Selective activation checkpointing](https://docs.axolotl.ai/docs/gradient_checkpointing.html#selective-activation-checkpointing-sac) adds rules to save specific projections or large matrix multiplications, with optional CPU offload to tune the memory/recomputation tradeoff.
+  - [Selective activation checkpointing](https://docs.axolotl.ai/docs/activation_checkpointing.html#selective-activation-checkpointing-sac) adds rules to save specific projections or large matrix multiplications, with optional CPU offload to tune the memory/recomputation tradeoff.
   - Improved [plugin integration](https://docs.axolotl.ai/docs/custom_integrations.html) includes new cloud provider interfaces for launching training jobs, with support for [Nebius Serverless Jobs](https://docs.axolotl.ai/docs/nebius-serverless.html).
 - 2026/08:
   - New model support has been added in Axolotl for [Ling 3.0](https://docs.axolotl.ai/docs/models/ling3.html), [Muse Glimmer](https://docs.axolotl.ai/docs/models/muse-glimmer.html), [North Micro Vision Instruct](https://docs.axolotl.ai/docs/models/cohere-north-micro-vision-instruct.html) and [Shieldstral](https://docs.axolotl.ai/docs/models/shieldstral.html).
@@ -130,7 +132,7 @@ uv venv --python 3.12
 source .venv/bin/activate
 
 uv pip install torch==2.14.0 torchvision
-uv pip install --no-build-isolation axolotl[deepspeed]
+uv pip install axolotl[deepspeed]
 
 # Download example axolotl configs, deepspeed configs
 axolotl fetch examples
@@ -157,6 +159,7 @@ Other installation approaches are described [here](https://docs.axolotl.ai/docs/
 - [Novita](https://novita.ai/gpus-console?templateId=311)
 - [JarvisLabs.ai](https://jarvislabs.ai/templates/axolotl)
 - [Latitude.sh](https://latitude.sh/blueprint/989e0e79-3bf6-41ea-a46b-1f246e309d5c)
+- [Runcrate](https://docs.axolotl.ai/docs/runcrate.html)
 
 </details>
 
