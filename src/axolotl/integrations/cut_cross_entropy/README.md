@@ -2,24 +2,16 @@
 
 Cut Cross Entropy (CCE) reduces VRAM usage through optimization on the cross-entropy operation during loss calculation.
 
-See https://github.com/apple/ml-cross-entropy
-
-## Requirements
-
-- PyTorch 2.4.0 or higher
+See https://github.com/axolotl-ai-cloud/ml-cross-entropy, Axolotl's fork of https://github.com/apple/ml-cross-entropy.
 
 ## Installation
 
-Run the following command to install `cut_cross_entropy[transformers]` if you don't have it already.
+Axolotl installs it as a dependency: the `axolotl-cut-cross-entropy` package on PyPI, imported as `cut_cross_entropy`.
 
-- If you are in dev environment
-```bash
-python scripts/cutcrossentropy_install.py | sh
-```
+An environment that still has the older git install (`cut-cross-entropy`) should replace it. Both packages write the same files, so reinstall after removing the old one:
 
-- If you are installing from pip
 ```bash
-pip3 uninstall -y cut-cross-entropy && pip3 install "cut-cross-entropy[transformers] @ git+https://github.com/axolotl-ai-cloud/ml-cross-entropy.git@v0.3.0"
+pip uninstall -y cut-cross-entropy && pip install --force-reinstall --no-deps "axolotl-cut-cross-entropy==0.3.2"
 ```
 
 ## Usage

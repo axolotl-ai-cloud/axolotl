@@ -20,7 +20,6 @@
 #   KERNELS         space separated: fa2 fa3 fa4  (fa2)
 #   EXTRAS          comma separated pyproject extras   (fla,ringmaster,ray,deepspeed; aarch64: ringmaster,ray)
 #                   deepspeed is sdist-only and is built here with DS_BUILD_OPS=0
-#   WITH_CCE        1 builds the cut-cross-entropy plugin wheel from its pinned git tag (1)
 #   PREPROCESS      1 tokenizes the dataset on staging (1)
 #   SPLIT_SIZE      split(1) chunk size, empty for no split (empty)
 #   STAGING_VENV    venv used for hf/kernels/axolotl preprocess ($BUNDLE/../.venv-airgap-staging)
@@ -34,8 +33,6 @@ TARGET_ARCH=${TARGET_ARCH:-$(uname -m)}
 TORCH_BACKEND=${TORCH_BACKEND:-cu130}
 KERNELS=${KERNELS:-fa2}
 if [ "${TARGET_ARCH:-$(uname -m)}" = aarch64 ]; then EXTRAS=${EXTRAS-ringmaster,ray}; else EXTRAS=${EXTRAS-fla,ringmaster,ray,deepspeed}; fi
-WITH_CCE=${WITH_CCE:-1}
-CCE_REQ=${CCE_REQ:-cut-cross-entropy[transformers] @ git+https://github.com/axolotl-ai-cloud/ml-cross-entropy.git@v0.3.0}
 PREPROCESS=${PREPROCESS:-1}
 SPLIT_SIZE=${SPLIT_SIZE:-}
 STAGING_VENV=${STAGING_VENV:-$(dirname "$BUNDLE")/.venv-airgap-staging}
@@ -143,11 +140,6 @@ step_wheels() {
   log "build axolotl wheel"
   (cd "$BUNDLE/axolotl" && uv build --wheel --python "$PY_MINOR" --out-dir "$BUNDLE/wheelhouse")
 
-  if [ "$WITH_CCE" = 1 ]; then
-    log "build cut-cross-entropy wheel"
-    uvx --python "$PY_MINOR" pip wheel --no-deps -w "$BUNDLE/wheelhouse" "$CCE_REQ"
-  fi
-
   log "check wheelhouse"
   local missing=0 name norm
   while read -r name; do
@@ -155,19 +147,16 @@ step_wheels() {
     ls "$BUNDLE/wheelhouse" | tr 'A-Z.-' 'a-z__' | grep -q "^${norm}-" || { echo "MISSING: $name"; missing=1; }
   done < <(grep '==' "$BUNDLE/requirements.target.txt" | cut -d= -f1 | sed 's/\[.*//')
   ls "$BUNDLE"/wheelhouse/axolotl-*.whl >/dev/null
-  if [ "$WITH_CCE" = 1 ]; then ls "$BUNDLE"/wheelhouse/cut_cross_entropy-*.whl >/dev/null; fi
   [ $missing = 0 ] || log "WARNING: wheels are missing (see above); the target install will fail until they are added"
 }
 
 step_staging_env() {
   log "staging environment at $STAGING_VENV"
   local whl; whl=$(ls "$BUNDLE"/wheelhouse/axolotl-*.whl | head -1)
-  local extra_whl=()
-  if [ "$WITH_CCE" = 1 ]; then extra_whl=("$BUNDLE"/wheelhouse/cut_cross_entropy-*.whl); fi
   if [ "$HOST_ARCH" = "$TARGET_ARCH" ]; then
     uv venv --clear --python "$PY_MINOR" "$STAGING_VENV"
     uv pip sync --python "$STAGING_VENV/bin/python" --offline --no-index --no-build --find-links "$BUNDLE/wheelhouse" "$BUNDLE/requirements.target.txt"
-    uv pip install --python "$STAGING_VENV/bin/python" --offline --no-index --no-build --no-deps "$whl" "${extra_whl[@]}"
+    uv pip install --python "$STAGING_VENV/bin/python" --offline --no-index --no-build --no-deps "$whl"
   else
     uv venv --clear --python 3.12 "$STAGING_VENV"
     uv pip install --python "$STAGING_VENV/bin/python" --torch-backend "$TORCH_BACKEND" "$whl"
@@ -222,7 +211,7 @@ step_manifest() {
     echo "python_file:    $(ls "python-mirror/$PBS_RELEASE/")"
     echo "target_arch:    $TARGET_ARCH"
     echo "torch_backend:  $TORCH_BACKEND"
-    echo "extras:         $EXTRAS$([ "$WITH_CCE" = 1 ] && echo ' + cut-cross-entropy')"
+    echo "extras:         $EXTRAS"
     echo "kernels:        $KERNELS"
     echo "wheel_count:    $(find wheelhouse -name '*.whl' | wc -l)"
     echo "hf_refs:"

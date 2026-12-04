@@ -73,6 +73,7 @@ dependencies = [
     # Axolotl contribs
     "axolotl-contribs-lgpl==0.0.7",
     "axolotl-contribs-mit==0.0.6",
+    "axolotl-cut-cross-entropy[transformers]==0.3.2",
 
     # Telemetry
     "posthog==6.7.11",

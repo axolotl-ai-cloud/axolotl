@@ -41,8 +41,6 @@ RUN if [ "$NIGHTLY_BUILD" = "true" ] ; then \
             "datasets @ git+https://github.com/huggingface/datasets.git@main"; \
     fi
 
-RUN python scripts/cutcrossentropy_install.py --uv | sh
-
 # So we can test the Docker image
 RUN uv pip install black mypy pre-commit types-requests quartodoc jupyter blobfile tiktoken \
     codecov-cli pytest==9.1.1 pytest-cov pytest-retry pytest-sugar pytest-testmon==2.3.0 pytest-xdist tbparse

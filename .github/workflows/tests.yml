@@ -143,7 +143,6 @@ jobs:
         run: |
           wheel=$(ls dist/axolotl-*.whl)
           uv pip install "${wheel}[modal,baseten,ringmaster]" --override /tmp/torch-pin.txt
-          python scripts/cutcrossentropy_install.py --uv | sh
           uv pip install pytest==9.1.1 pytest-retry pytest-sugar pytest-xdist tbparse
 
       - name: Make sure PyTorch version wasn't clobbered
@@ -269,7 +268,6 @@ jobs:
               '.github/workflows/tests.yml',
               'pyproject.toml',
               'requirements*.txt',
-              'scripts/cutcrossentropy_install.py',
               'cicd/Dockerfile*',
             ];
             const DISTRIBUTED_CPU_PATHS = [
@@ -311,7 +309,6 @@ jobs:
               '.github/actions/testmon-save/',
               '.github/actions/testmon-selection/',
               'pyproject.toml',
-              'scripts/cutcrossentropy_install.py',
             ];
             const LANES = { run_multigpu: MULTIGPU_PATHS, run_distributed_cpu: DISTRIBUTED_CPU_PATHS };
             if (context.eventName !== 'pull_request') {
