@@ -18,6 +18,12 @@ from pydantic import (
 
 from axolotl.utils.datasets import get_default_process_count
 from axolotl.utils.logging import get_logger
+from axolotl.utils.schemas.activation_checkpointing import (
+    ActivationCheckpointingConfig,
+)
+from axolotl.utils.schemas.checkpoint_mirror import CheckpointMirrorConfig
+from axolotl.utils.schemas.checkpoint_publish import CheckpointPublishConfig
+from axolotl.utils.schemas.checkpoint_save_retry import CheckpointSaveRetryConfig
 from axolotl.utils.schemas.datasets import (
     DatasetConfig,
     DPODataset,
@@ -45,7 +51,7 @@ from axolotl.utils.schemas.enums import (
 )
 from axolotl.utils.schemas.export import ExportConfig
 from axolotl.utils.schemas.fp8 import FP8Config
-from axolotl.utils.schemas.fsdp import FSDPConfig
+from axolotl.utils.schemas.fsdp import FSDP2MixedPrecisionPolicy, FSDPConfig
 from axolotl.utils.schemas.integrations import (
     CometConfig,
     GradioConfig,
@@ -63,13 +69,9 @@ from axolotl.utils.schemas.model import (
     SpecialTokensConfig,
 )
 from axolotl.utils.schemas.multimodal import MultiModalConfig
-from axolotl.utils.schemas.peft import LoraConfig, MixLoraConfig, ReLoRAConfig
+from axolotl.utils.schemas.peft import LoraConfig, ReLoRAConfig
 from axolotl.utils.schemas.quantization import PTQConfig, QATConfig
-from axolotl.utils.schemas.training import (
-    HyperparametersConfig,
-    JaggedLRConfig,
-    SelectiveCheckpointingConfig,
-)
+from axolotl.utils.schemas.training import HyperparametersConfig, JaggedLRConfig
 from axolotl.utils.schemas.trl import TRLConfig
 from axolotl.utils.schemas.validation import (
     ValidationMixin,
@@ -197,7 +199,6 @@ class AxolotlInputConfig(
     ModelInputConfig,
     ModelOutputConfig,
     LoraConfig,
-    MixLoraConfig,
     ReLoRAConfig,
     JaggedLRConfig,
     HyperparametersConfig,
@@ -304,10 +305,17 @@ class AxolotlInputConfig(
         default=None,
         json_schema_extra={"description": "Reward modelling: `True` or `False`"},
     )
+    checkpoint_publish: CheckpointPublishConfig | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": "Publish LoRA or merged weights as a full checkpoint "
+            "followed by XOR deltas, to a local directory, S3, or a destination plugin."
+        },
+    )
     dynamic_checkpoint: DynamicCheckpointConfig | None = Field(
         default=None,
         json_schema_extra={
-            "description": "Configuration for dynamic checkpointing (trigger by file or signal). "
+            "description": "Configuration for dynamic checkpointing (trigger by file). "
             "Set 'enabled: true' to activate this feature."
         },
     )
@@ -333,6 +341,16 @@ class AxolotlInputConfig(
         },
     )
     dpo_label_smoothing: float | None = None
+    dpo_ld_alpha: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        json_schema_extra={
+            "description": "LD-DPO length desensitization: weight on the log-probabilities of the tokens a "
+            "response has beyond the shorter response of its pair (1.0 = unweighted, 0.0 = ignore them). "
+            "Applies to every DPO loss type, including apo_zero."
+        },
+    )
     precompute_ref_log_probs: bool | None = Field(
         default=None,
         json_schema_extra={
@@ -342,7 +360,11 @@ class AxolotlInputConfig(
 
     dpo_use_liger_kernel: bool | None = Field(
         default=None,
-        json_schema_extra={"description": "Whether to use Liger kernel for DPO loss."},
+        json_schema_extra={
+            "description": "Deprecated by TRL. Apply Liger's layer kernels in DPO; "
+            "TRL's fused LM head scores the tokens and keeps Liger's fused linear "
+            "cross entropy off."
+        },
     )
 
     dpo_padding_free: bool | None = None
@@ -470,6 +492,12 @@ class AxolotlInputConfig(
     dataloader_pin_memory: bool | None = None
     dataloader_num_workers: int | None = None
     dataloader_prefetch_factor: int | None = None
+    dataloader_persistent_workers: bool | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": "Keep DataLoader workers alive between epochs and evaluations instead of restarting them. Needs dataloader_num_workers > 0. Workers keep their own dataset copy, so per-epoch dataset state (e.g. IterableDataset.set_epoch shuffling) does not reach them."
+        },
+    )
     dataloader_drop_last: bool | None = None
 
     accelerator_config: dict[str, Any] | None = None
@@ -626,43 +654,31 @@ class AxolotlInputConfig(
             "description": "bool to use CUDA tf32 or 'auto' for automatic detection - require >=ampere"
         },
     )
-    float32: bool | None = None
-
-    gradient_checkpointing: Literal["offload", "offload_disk"] | bool | None = Field(
-        default=False,
-        json_schema_extra={
-            "description": "Whether to use gradient checkpointing. Available options are: true, false, 'offload', 'offload_disk'. https://huggingface.co/docs/transformers/v4.18.0/en/performance#gradient-checkpointing"
-        },
-    )
-    gradient_checkpointing_kwargs: dict[str, Any] | None = Field(
-        default=None,
-        json_schema_extra={
-            "description": "Additional kwargs to pass to the trainer for gradient checkpointing"
-        },
-    )
-    selective_checkpointing: SelectiveCheckpointingConfig | bool | None = Field(
+    float32: bool | None = Field(
         default=None,
         json_schema_extra={
             "description": (
-                "Selective activation checkpointing: within each gradient-checkpointed "
-                "layer, save the listed ops during forward instead of recomputing them "
-                "in backward. `true` saves attention (SDPA/flash-attention). Requires "
-                "gradient_checkpointing with non-reentrant checkpointing."
+                "Load and keep the weights, and so the optimizer's master weights, in "
+                "FP32. Autocast stays explicit: with `bf16: true` (or `fp16: true`) "
+                "compute runs in that dtype on FP32 masters; with `bf16` unset or "
+                "`auto` training runs in pure FP32 without autocast (flash attention "
+                "and cut cross entropy then refuse the config). Contradicts "
+                "`bfloat16`/`float16`. BF16 masters stay the default; FP32 masters "
+                "cost memory (Qwen3-30B-A3B full fine-tune, EP8 on 8xB200: 65.1 vs "
+                "43.7 GiB peak allocated per rank)."
             )
         },
     )
-    activation_offloading: Literal["legacy", "disk", "hidden_states"] | bool | None = (
-        Field(
-            default=False,
-            json_schema_extra={
-                "description": (
-                    "Whether to offload activations. Options: true/false, 'legacy', "
-                    "'disk' (TRL offloader), or 'hidden_states' (checkpoint input "
-                    "offload; non-reentrant by default, ALST-style when "
-                    "gradient_checkpointing_kwargs.use_reentrant is true)."
-                )
-            },
-        )
+
+    activation_checkpointing: ActivationCheckpointingConfig = Field(
+        default_factory=lambda: ActivationCheckpointingConfig(enabled=False),
+        json_schema_extra={
+            "description": (
+                "Activation checkpointing (recompute each decoder layer in backward) "
+                "and activation offloading. `true` enables transformers' activation "
+                "checkpointing. See docs/activation_checkpointing.qmd."
+            )
+        },
     )
     layer_offloading: bool | None = Field(
         default=False,
@@ -736,6 +752,18 @@ class AxolotlInputConfig(
             "description": "Optimizer steps per cross-step label-balancing refinement window for non-streaming training. Requires balance_labels. Defaults to within-step refinement only."
         },
     )
+    label_keep_prob: dict[int, float] | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": "Advanced: {token_id: keep_prob}. Each trained label equal to a listed token id is kept with probability keep_prob and otherwise masked to -100, re-drawn independently per position every optimizer step (inputs unchanged; eval is not masked). Ids must be exactly what the chat template emits; find them with `axolotl preprocess --debug` or tokenizer.convert_tokens_to_ids."
+        },
+    )
+    label_keep_prob_normalize: Literal["dropped", "original"] | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": "Loss normalization with label_keep_prob. 'dropped' (default) divides by the trained-token count after masking, like ordinary label masking. 'original' divides by the count before masking, so each other token's weight is unchanged."
+        },
+    )
     sample_packing_group_size: int | None = Field(
         default=100_000,
         json_schema_extra={
@@ -755,7 +783,7 @@ class AxolotlInputConfig(
     sample_packing_mp_start_method: str | None = Field(
         default=None,
         json_schema_extra={
-            "description": "The multiprocessing start method to use for packing. Should be 'fork', 'spawn' or 'forkserver'"
+            "description": "The multiprocessing start method to use for packing: 'fork', 'spawn' or 'forkserver'. Defaults to 'forkserver' where available (Linux, macOS), else the platform default."
         },
     )
     eval_sample_packing: bool | None = Field(
@@ -906,7 +934,8 @@ class AxolotlInputConfig(
         json_schema_extra={
             "description": "Use hybrid attention for Gemma 4: flash_attention_2 for sliding window layers "
             "and sdpa for global (full_attention) layers. Global layers have head_dim=512 which "
-            "exceeds flash attention's supported size."
+            "exceeds flash attention's supported size. Text-only: flash attention ignores the "
+            "bidirectional image-token mask, so leave it off for vision training."
         },
     )
 
@@ -1229,7 +1258,7 @@ class AxolotlInputConfig(
     torch_compile_regional: bool | None = Field(
         default=False,
         json_schema_extra={
-            "description": "With torch_compile, compile each repeated decoder block separately (accelerate's regional compilation) instead of the whole model. Cuts cold-start compile time, but on torch 2.14 it breaks gradient_checkpointing: the checkpoint recompute can run a different Dynamo cache entry than the forward (pytorch/pytorch#166926). Off by default; only enable without gradient checkpointing."
+            "description": "With torch_compile, compile each repeated decoder block separately (accelerate's regional compilation) instead of the whole model. Cuts cold-start compile time, but on torch 2.14 it breaks activation_checkpointing: the checkpoint recompute can run a different Dynamo cache entry than the forward (pytorch/pytorch#166926). Off by default; only enable without activation checkpointing."
         },
     )
     torch_compile_options: dict[str, bool | int | float | str] | None = Field(
@@ -1283,6 +1312,12 @@ class AxolotlInputConfig(
             "description": "Set to `no` to skip evaluation, `epoch` at end of each epoch, leave empty to infer from `eval_steps`"
         },
     )
+    eval_on_start: bool | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": "Run an evaluation before the first training step. Leave empty to keep the default (on whenever evaluation is enabled); set to false to skip the step-0 eval"
+        },
+    )
 
     save_steps: int | float | None = Field(
         default=None,
@@ -1304,6 +1339,18 @@ class AxolotlInputConfig(
     )
     save_total_limit: int | None = Field(
         default=None, json_schema_extra={"description": "Checkpoints saved at a time"}
+    )
+    checkpoint_save_retry: CheckpointSaveRetryConfig | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": "Retry checkpoint file writes that fail with a full disk, exceeded quota or I/O error once, after a pause, before the save fails. See https://docs.axolotl.ai/docs/checkpoint_saving.html"
+        },
+    )
+    checkpoint_mirror: CheckpointMirrorConfig | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": "Copy each checkpoint from output_dir to a shared directory in the background, so output_dir can be fast local storage. See https://docs.axolotl.ai/docs/checkpoint_saving.html"
+        },
     )
     save_first_step: bool | None = Field(
         default=None,
@@ -1332,6 +1379,18 @@ class AxolotlInputConfig(
         default=False,
         json_schema_extra={
             "description": "Save only the model weights, skipping the optimizer. Using this means you can't resume from checkpoints."
+        },
+    )
+    adapter_checkpoint_format: Literal["gather", "sharded"] | None = Field(
+        default="gather",
+        json_schema_extra={
+            "description": "How FSDP2 writes PEFT adapters, for checkpoint-N saves and the end-of-training export to output_dir. 'gather' assembles every adapter tensor on rank 0 before writing adapter_model.safetensors. 'sharded' has every rank write the slices it holds to <dir>/.adapter_shards/, with no cross-rank tensor transfer when every rank sees the output directory, then rank 0 consolidates them into the same adapter_model.safetensors. Checkpoints consolidate on a background thread while training continues: one consolidation runs at a time, and a save that finds one running and one queued waits. Until a checkpoint is consolidated, its on_save callbacks (checkpoint mirror, publishers) and save_total_limit rotation are held back, and training end waits for it; a resume from an unconsolidated checkpoint finishes the consolidation first. The final export waits for outstanding checkpoint consolidations, then consolidates its own shards before training returns. Requires an adapter, fsdp_version 2 with state_dict_type FULL_STATE_DICT (with or without expert_parallel_size), tensor_parallel_size 1, no rl, load_best_model_at_end false, and hub_strategy end when hub_model_id is set; config validation rejects anything else. Single-process runs, multiple adapters, and quantized adapter tensors fall back to 'gather' at save time."
+        },
+    )
+    adapter_final_save_format: Literal["gather", "sharded"] | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": "Override adapter_checkpoint_format for the end-of-training export only. Unset follows adapter_checkpoint_format; 'gather' keeps sharded checkpoints but writes the final adapter through the rank 0 gather, e.g. to byte-compare a sharded checkpoint against a gathered export of the same weights."
         },
     )
     use_tensorboard: bool | None = Field(
@@ -1676,6 +1735,16 @@ class AxolotlInputConfig(
 
         return data
 
+    @field_validator("activation_checkpointing", mode="before")
+    @classmethod
+    def expand_activation_checkpointing(cls, value):
+        # also accepts true/false/null; readers rely on the block always being present
+        if value is None or value is False:
+            return {"enabled": False}
+        if value is True:
+            return {}
+        return value
+
     @field_validator("large_head_attention", mode="before")
     @classmethod
     def validate_large_head_attention(cls, value):
@@ -1729,6 +1798,54 @@ class AxolotlInputConfig(
                 f"Allowed: {sorted(INDUCTOR_COMPILE_OPTIONS_ALLOWLIST)}."
             )
         return value
+
+    @field_validator("label_keep_prob")
+    @classmethod
+    def check_label_keep_prob(cls, value):
+        if value is None:
+            return value
+        if not value:
+            raise ValueError("label_keep_prob must list at least one token id")
+        for token_id, keep_prob in value.items():
+            if token_id < 0:
+                raise ValueError(
+                    f"label_keep_prob token ids must be non-negative, got {token_id}"
+                )
+            if not 0.0 <= keep_prob <= 1.0:
+                raise ValueError(
+                    f"label_keep_prob[{token_id}] must be in [0, 1], got {keep_prob}"
+                )
+        return value
+
+    @model_validator(mode="after")
+    def check_label_keep_prob_trainer(self):
+        if self.label_keep_prob_normalize and not self.label_keep_prob:
+            raise ValueError("label_keep_prob_normalize requires label_keep_prob")
+        if not self.label_keep_prob:
+            return self
+        conflicts = [
+            name
+            for name in (
+                "rl",
+                "reward_model",
+                "process_reward_model",
+                "kd_trainer",
+                "diffusion_lm",
+            )
+            if getattr(self, name, None)
+        ]
+        if conflicts:
+            raise ValueError(
+                "label_keep_prob is only supported for SFT / causal LM training, "
+                f"not with: {', '.join(conflicts)}"
+            )
+        if (self.tensor_parallel_size or 1) > 1:
+            raise ValueError(
+                "label_keep_prob is not supported with tensor_parallel_size > 1: ranks "
+                "that share a batch draw different masks, so the TP ranks would compute "
+                "a shared loss on different targets"
+            )
+        return self
 
     @model_validator(mode="after")
     def check_label_balanced_packing(self):
@@ -1805,6 +1922,23 @@ class AxolotlInputConfig(
                 "fp32_norm_classes is set but fp32_norms is not enabled; "
                 "it will be ignored."
             )
+        return self
+
+    @model_validator(mode="after")
+    def check_fsdp2_mixed_precision_policy(self):
+        policy = self.fsdp_config.mixed_precision_policy if self.fsdp_config else None
+        if isinstance(policy, FSDP2MixedPrecisionPolicy) and self.lora_fp32_gradients:
+            conflicting = [
+                key
+                for key in ("param_dtype", "reduce_dtype")
+                if getattr(policy, key) is not None
+            ]
+            if conflicting:
+                raise ValueError(
+                    f"fsdp_config.mixed_precision_policy.{conflicting[0]} conflicts with "
+                    "lora_fp32_gradients, which sets the FSDP2 param_dtype to native and "
+                    "reduce_dtype to float32. Drop one of them."
+                )
         return self
 
     @model_validator(mode="after")
@@ -2101,9 +2235,9 @@ class AxolotlConfigWCapabilities(AxolotlInputConfig):
     @model_validator(mode="before")
     @classmethod
     def check_beta_and_trl_beta_match(cls, data):
-        if data.get("beta") and data.get("trl", {}).get("beta"):
-            if data["beta"] != data["trl"]["beta"]:
-                raise ValueError("beta and trl.beta must match or one must be removed")
+        trl_beta = (data.get("trl") or {}).get("beta")
+        if data.get("rl_beta") and trl_beta and data["rl_beta"] != trl_beta:
+            raise ValueError("rl_beta and trl.beta must match or one must be removed")
         return data
 
     @model_validator(mode="after")
@@ -2120,11 +2254,11 @@ class AxolotlConfigWCapabilities(AxolotlInputConfig):
     @model_validator(mode="before")
     @classmethod
     def check_qat_config(cls, data):
-        qat_cfg = data.get("qat", {})
-        if not qat_cfg:
+        qat_cfg = data.get("qat")
+        if qat_cfg is None:
             return data
 
-        if data.get("peft"):
+        if data.get("adapter") or data.get("peft"):
             raise ValueError("QAT and PEFT cannot be used together.")
 
         if data.get("load_in_8bit"):
@@ -2151,6 +2285,12 @@ class AxolotlConfigWCapabilities(AxolotlInputConfig):
             data["dataloader_num_workers"] = data.get("capabilities").get("n_gpu", 1)
             data["dataloader_pin_memory"] = True
             data["dataloader_prefetch_factor"] = 256
+        if data.get("dataloader_persistent_workers") and not data.get(
+            "dataloader_num_workers"
+        ):
+            raise ValueError(
+                "dataloader_persistent_workers requires dataloader_num_workers > 0"
+            )
 
         return data
 

@@ -383,6 +383,12 @@ def _distributed_nf4_worker(rank, case):
                 id(p) for group in optimizer.param_groups for p in group["params"]
             } == {id(p) for p in model.parameters() if p.requires_grad}
         else:
+            if plugin.activation_checkpointing:
+                from axolotl.monkeypatch.accelerate.fsdp2 import fsdp2_apply_ac
+
+                # accelerate's `_prepare_fsdp2` order
+                plugin.set_auto_wrap_policy(model)
+                model = fsdp2_apply_ac(accelerator, model)
             model = fsdp2_prepare_model(accelerator, model)
         torch_fsdp.fully_shard = real_fully_shard
         del unprepared.state_dict
@@ -2047,7 +2053,7 @@ def _staged_nf4_config(**overrides):
             {"peft": {"loftq_config": {"loftq_bits": 4}}},
             "value-dependent LoRA init",
         ),
-        ({"tensor_parallel_size": 2}, "tensor, expert or context parallelism"),
+        ({"tensor_parallel_size": 2}, "tensor or context parallelism"),
         (
             {"deepspeed": "deepspeed_configs/zero3.json"},
             "deepspeed and fsdp cannot be used together",
@@ -2290,8 +2296,12 @@ def test_staged_nf4_validation_expert_parallel():
 
     config = _staged_nf4_config(nf4_backend="bitsandbytes")
     assert _EPConfig(**config).expert_parallel_size == 1
-    with pytest.raises(ValueError, match="tensor, expert or context parallelism"):
-        _EPConfig(**dict(config, expert_parallel_size=2))
+    # expert slices are cut from rank zero's packed weights, so EP composes with staging
+    config = dict(config, expert_parallel_size=2)
+    config["fsdp_config"] = dict(
+        config["fsdp_config"], state_dict_type="FULL_STATE_DICT"
+    )
+    assert _EPConfig(**config).expert_parallel_size == 2
 
 
 @pytest.mark.slow

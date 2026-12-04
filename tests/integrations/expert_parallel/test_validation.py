@@ -149,3 +149,75 @@ class TestTopologyHelper:
             ),
         )
         validate_expert_parallel_topology(cfg)
+
+
+@pytest.mark.parametrize(
+    "fallback, outcome", [(True, "will be skipped"), (False, "loading will fail")]
+)
+def test_explicit_deep_ep_without_deep_ep_warns_at_validation(
+    monkeypatch, caplog, fallback, outcome
+):
+    from axolotl.integrations.expert_parallel import args
+
+    monkeypatch.setattr(args, "find_spec", lambda name: None)
+    with caplog.at_level("WARNING"):
+        ExpertParallelArgs(
+            expert_parallel_size=8,
+            expert_parallel_backend="deep_ep",
+            expert_parallel_fallback_on_unsupported=fallback,
+        )
+    assert "`deep_ep` is not installed" in caplog.text and outcome in caplog.text
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        ExpertParallelArgs(expert_parallel_size=8, expert_parallel_backend="auto")
+        ExpertParallelArgs(expert_parallel_size=1, expert_parallel_backend="deep_ep")
+    assert "deep_ep" not in caplog.text
+
+
+@pytest.mark.usefixtures("ep_plugin")
+class TestOptMoEModeValidation:
+    """Config warnings follow the resolved ``expert_parallel_optmoe_mode``."""
+
+    @staticmethod
+    def _validate(min_base_cfg, caplog, **kw):
+        with caplog.at_level("WARNING"):
+            cfg = _validate(
+                min_base_cfg, expert_parallel_backend="optmoe", **FULL_FSDP, **kw
+            )
+        return cfg, caplog.text
+
+    def test_fused_mode_warns_about_ignored_local_kernel(self, min_base_cfg, caplog):
+        cfg, text = self._validate(
+            min_base_cfg,
+            caplog,
+            expert_parallel_optmoe_mode="fused",
+            experts_implementation="batched_mm",
+        )
+        assert cfg.expert_parallel_optmoe_mode == "fused"
+        assert "(experts_implementation: batched_mm) is ignored" in text
+
+    @pytest.mark.parametrize("mode", ["auto", "dispatch"])
+    def test_other_modes_keep_quiet_about_local_kernel(
+        self, min_base_cfg, caplog, mode
+    ):
+        cfg, text = self._validate(
+            min_base_cfg,
+            caplog,
+            expert_parallel_optmoe_mode=mode,
+            experts_implementation="batched_mm",
+        )
+        assert cfg.expert_parallel_optmoe_mode == mode
+        assert "is ignored" not in text
+
+    def test_dispatch_mode_warns_about_precision(self, min_base_cfg, caplog):
+        _, text = self._validate(
+            min_base_cfg,
+            caplog,
+            expert_parallel_optmoe_mode="dispatch",
+            expert_parallel_optmoe_precision="mxfp8",
+        )
+        assert "expert_parallel_optmoe_precision only applies" in text
+
+    def test_default_mode_is_auto(self, min_base_cfg, caplog):
+        cfg, _ = self._validate(min_base_cfg, caplog)
+        assert cfg.expert_parallel_optmoe_mode == "auto"

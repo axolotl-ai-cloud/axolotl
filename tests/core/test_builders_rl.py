@@ -11,6 +11,7 @@ from transformers import CLIPImageProcessor, LlavaProcessor
 from axolotl.core.builders import HFRLTrainerBuilder
 from axolotl.utils.data import prepare_preference_datasets
 from axolotl.utils.dict import DictDefault
+from axolotl.utils.schemas.enums import RLType
 
 from tests.constants import ALPACA_MESSAGES_CONFIG_REVISION, alpaca_messages_dpo_rows
 
@@ -87,8 +88,7 @@ class TestHFRLTrainerBuilder:
         assert training_arguments.dataloader_num_workers == 1
         assert training_arguments.dataloader_pin_memory is True
 
-        # TODO(wing): restore once trl releases 0.22.0
-        # assert training_arguments.gradient_checkpointing is True
+        assert training_arguments.gradient_checkpointing is False
 
     def test_dpo_training_arguments(self, dpo_cfg, model, tokenizer):
         dpo_cfg["precompute_ref_log_probs"] = True
@@ -103,6 +103,24 @@ class TestHFRLTrainerBuilder:
         assert training_arguments.label_smoothing == 0.1
         assert training_arguments.precompute_ref_log_probs is True
         assert training_arguments.loss_type == ["sigmoid", "sft"]
+        assert training_arguments.loss_weights == [1.0, 0.5]
+
+    def test_dpo_ld_alpha_and_liger_reach_trl_config(self, dpo_cfg, model, tokenizer):
+        """ld_alpha rides the same strategy hook as the loss list into TRL's DPOConfig, and
+        liger leaves the loss list intact."""
+        dpo_cfg["dpo_loss_type"] = ["apo_zero", "hinge"]
+        dpo_cfg["dpo_loss_weights"] = [1.0, 0.5]
+        dpo_cfg["dpo_ld_alpha"] = 0.3
+        dpo_cfg["dpo_use_liger_kernel"] = True
+        dpo_cfg["dpo_use_weighting"] = (
+            False  # TRL rejects weighting together with liger
+        )
+        builder = HFRLTrainerBuilder(dpo_cfg, model, tokenizer)
+        training_arguments, _ = builder._build_training_arguments(100)
+
+        assert training_arguments.ld_alpha == 0.3
+        assert training_arguments.use_liger_kernel is True
+        assert training_arguments.loss_type == ["apo_zero", "hinge"]
         assert training_arguments.loss_weights == [1.0, 0.5]
 
     def test_orpo_training_arguments(self, orpo_cfg, model, tokenizer):
@@ -171,6 +189,42 @@ def rand_reward_func(prompts, completions) -> list[float]:
             if str(rewards_dir) in sys.path:
                 sys.path.remove(str(rewards_dir))
 
+    def test_async_grpo_training_arguments(
+        self, grpo_cfg, model, tokenizer, tmp_path, monkeypatch
+    ):
+        from axolotl.core.trainers.grpo import (
+            AxolotlAsyncGRPOConfig,
+            AxolotlAsyncGRPOTrainer,
+        )
+
+        rewards_dir = tmp_path / "rewards_test"
+        self._write_rewards_file(rewards_dir)
+        monkeypatch.syspath_prepend(str(rewards_dir))
+        cfg = grpo_cfg
+        cfg.rl = RLType.GDPO
+        cfg.trl.update(
+            beta=0.0,
+            use_vllm=True,
+            async_prefetch=True,
+            weight_sync_steps=2,
+            max_staleness=3,
+            reward_num_workers=2,
+            scoring_token_budget=64,
+        )
+        builder = HFRLTrainerBuilder(cfg, model, tokenizer)
+        training_arguments, _ = builder._build_training_arguments(100)
+        trainer_cls, _ = builder._get_trainer_cls({})
+
+        assert isinstance(training_arguments, AxolotlAsyncGRPOConfig)
+        assert trainer_cls is AxolotlAsyncGRPOTrainer
+        assert training_arguments.weight_sync_steps == 2
+        assert training_arguments.max_staleness == 3
+        assert training_arguments.reward_num_workers == 2
+        assert training_arguments.scoring_token_budget == 64
+        assert training_arguments.num_generations == 4
+        assert training_arguments.multi_objective_aggregation == "normalize_then_sum"
+        assert not hasattr(training_arguments, "beta")
+
     def test_dpo_vision_dataset_uses_processor(
         self, dpo_cfg, model, tokenizer, processor
     ):
@@ -199,6 +253,8 @@ def rand_reward_func(prompts, completions) -> list[float]:
         self, grpo_cfg, model, tokenizer, processor, tmp_path
     ):
         from axolotl.utils.collators.mm_rl import MultimodalRLExampleNormalizer
+
+        model.config.image_token_id = 0
 
         rewards_dir = tmp_path / "rewards_test"
         self._write_rewards_file(rewards_dir)
@@ -369,3 +425,28 @@ def rand_reward_func(prompts, completions) -> list[float]:
             # remove imported module from path
             if cfg_string == "grpo_cfg" and str(rewards_dir) in sys.path:
                 sys.path.remove(str(rewards_dir))
+
+
+def test_dpo_builder_attaches_fused_lora_kernels_after_trl_wraps(
+    dpo_cfg, model, tokenizer
+):
+    """DPO hands TRL the LoRA config, so the kernels are patched onto trainer.model."""
+    from types import SimpleNamespace
+
+    from peft import LoraConfig, get_peft_model
+
+    cfg = dpo_cfg.copy()
+    cfg.update(
+        {"adapter": "lora", "lora_r": 4, "lora_alpha": 8, "lora_qkv_kernel": True}
+    )
+    builder = HFRLTrainerBuilder(cfg, model, tokenizer)
+    peft_model = get_peft_model(
+        model, LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "v_proj"])
+    )
+    with patch("axolotl.monkeypatch.lora_kernels.apply_lora_kernel_patches") as patched:
+        builder.hook_post_create_trainer(SimpleNamespace(model=peft_model))
+        patched.assert_called_once()
+        assert patched.call_args.kwargs["model"] is peft_model
+    with patch("axolotl.monkeypatch.lora_kernels.apply_lora_kernel_patches") as patched:
+        builder.hook_post_create_trainer(SimpleNamespace(model=model))
+        patched.assert_not_called()

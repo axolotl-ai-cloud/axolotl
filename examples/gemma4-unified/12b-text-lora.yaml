@@ -45,9 +45,9 @@ lr_scheduler: cosine
 learning_rate: 0.0002
 
 bf16: auto
-tf32: true
+tf32: auto
 
-gradient_checkpointing: true
+activation_checkpointing: true
 logging_steps: 1
 
 gemma4_hybrid_attn_impl: true

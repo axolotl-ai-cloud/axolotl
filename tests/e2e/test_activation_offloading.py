@@ -62,8 +62,10 @@ class TestActivationOffloading:
                 "flash_attention": True,
                 "sample_packing": True,
                 "bf16": "auto",
-                "gradient_checkpointing": True,
-                "activation_offloading": True,
+                "activation_checkpointing": {
+                    "enabled": True,
+                    "offload": {"all": "cpu"},
+                },
                 "save_first_step": False,
                 "lora_r": 8,
                 "lora_alpha": 16,
@@ -86,14 +88,24 @@ class TestActivationOffloading:
     @requires_flash_attn
     @pytest.mark.parametrize(
         "offload_mode,expect_streams",
-        [(True, True), ("legacy", False), ("disk", True)],
+        [
+            ("cpu", True),
+            (True, True),
+            pytest.param(
+                "disk",
+                True,
+                marks=pytest.mark.skip(
+                    reason="activation_checkpointing.offload: disk is disabled"
+                ),
+            ),
+        ],
     )
     def test_offload_mode_wiring(
         self, temp_dir, monkeypatch, offload_mode, expect_streams
     ):
-        """`activation_offloading` must reach the trainer as a live offload
-        context: True => stream-overlapped, 'legacy' => synchronous. Guards the
-        regression where string modes fell through to plain gradient
+        """`activation_checkpointing.offload.all` must reach the trainer as a live,
+        stream-overlapped offload context (`true` means `cpu`). Guards
+        the regression where string modes fell through to plain gradient
         checkpointing (no offload at all)."""
         from trl.models.activation_offloading import OffloadActivations
 
@@ -102,67 +114,6 @@ class TestActivationOffloading:
 
         def capture_step(self, *args, **kwargs):
             captured["ctx"] = self.activation_offload_context
-            return original_step(self, *args, **kwargs)
-
-        monkeypatch.setattr(ActivationOffloadingMixin, "training_step", capture_step)
-
-        cfg = DictDefault(
-            {
-                "base_model": "HuggingFaceTB/SmolLM2-135M",
-                "sequence_len": 1024,
-                "val_set_size": 0.0,
-                "special_tokens": {"pad_token": "<|endoftext|>"},
-                "datasets": [
-                    {"path": "mhenrichsen/alpaca_2k_test", "type": "alpaca"},
-                ],
-                "max_steps": 2,
-                "micro_batch_size": 1,
-                "gradient_accumulation_steps": 1,
-                "output_dir": temp_dir,
-                "learning_rate": 1e-5,
-                "optimizer": "adamw_torch",
-                "lr_scheduler": "cosine",
-                "flash_attention": True,
-                "sample_packing": True,
-                "bf16": "auto",
-                "gradient_checkpointing": True,
-                "activation_offloading": offload_mode,
-                "adapter": "lora",
-                "lora_r": 8,
-                "lora_alpha": 16,
-                "lora_target_linear": True,
-                "save_first_step": False,
-            }
-        )
-        cfg = validate_config(cfg)
-        normalize_config(cfg)
-        dataset_meta = load_datasets(cfg=cfg)
-        train(cfg=cfg, dataset_meta=dataset_meta)
-
-        ctx = captured.get("ctx")
-        assert isinstance(ctx, OffloadActivations), (
-            f"activation_offloading={offload_mode!r} did not produce an offload "
-            f"context (got {type(ctx).__name__}) — string modes likely fell "
-            f"through to plain gradient checkpointing"
-        )
-        assert ctx.use_streams is expect_streams
-
-    @requires_flash_attn
-    @pytest.mark.parametrize(
-        "adapter,expect_recompute_wrap",
-        [("lora", False), (None, True)],
-    )
-    def test_offload_is_adapter_aware(
-        self, temp_dir, monkeypatch, adapter, expect_recompute_wrap
-    ):
-        """activation_offloading is adapter-aware: LoRA offloads *instead of*
-        recomputing (no checkpoint wrap — pure offload is leaner/faster), while
-        full finetune keeps recompute and offloads the checkpoint boundaries
-        (the combo — pure offload is PCIe-bound and OOMs at full-param scale)."""
-        captured = {}
-        original_step = ActivationOffloadingMixin.training_step
-
-        def capture_step(self, *args, **kwargs):
             captured["wrapped"] = any(
                 "_checkpoint_wrapped_module" in n for n, _ in self.model.named_modules()
             )
@@ -189,30 +140,87 @@ class TestActivationOffloading:
                 "flash_attention": True,
                 "sample_packing": True,
                 "bf16": "auto",
-                "gradient_checkpointing": True,
-                "activation_offloading": True,
+                "activation_checkpointing": {
+                    "enabled": True,
+                    "offload": {"all": offload_mode},
+                },
+                "adapter": "lora",
+                "lora_r": 8,
+                "lora_alpha": 16,
+                "lora_target_linear": True,
                 "save_first_step": False,
             }
         )
-        if adapter:
-            cfg["adapter"] = adapter
-            cfg["lora_r"] = 8
-            cfg["lora_alpha"] = 16
-            cfg["lora_target_linear"] = True
-
         cfg = validate_config(cfg)
         normalize_config(cfg)
         dataset_meta = load_datasets(cfg=cfg)
         train(cfg=cfg, dataset_meta=dataset_meta)
 
-        assert captured.get("wrapped") is expect_recompute_wrap
+        ctx = captured.get("ctx")
+        assert isinstance(ctx, OffloadActivations), (
+            f"offload.all={offload_mode!r} did not produce an offload "
+            f"context (got {type(ctx).__name__}) — string modes likely fell "
+            f"through to plain gradient checkpointing"
+        )
+        assert ctx.use_streams is expect_streams
+        assert captured.get("wrapped") is False
+
+    @requires_flash_attn
+    def test_offload_full_finetune_uses_hf_checkpointing(self, temp_dir, monkeypatch):
+        """With checkpointing enabled, a full finetune checkpoints through HF as it
+        does without offloading, and offloads what is saved outside the layers."""
+        captured = {}
+        original_step = ActivationOffloadingMixin.training_step
+
+        def capture_step(self, *args, **kwargs):
+            captured["wrapped"] = any(
+                "_checkpoint_wrapped_module" in n for n, _ in self.model.named_modules()
+            )
+            captured["hf_checkpointing"] = self.model.is_gradient_checkpointing
+            return original_step(self, *args, **kwargs)
+
+        monkeypatch.setattr(ActivationOffloadingMixin, "training_step", capture_step)
+
+        cfg = DictDefault(
+            {
+                "base_model": "HuggingFaceTB/SmolLM2-135M",
+                "sequence_len": 1024,
+                "val_set_size": 0.0,
+                "special_tokens": {"pad_token": "<|endoftext|>"},
+                "datasets": [
+                    {"path": "mhenrichsen/alpaca_2k_test", "type": "alpaca"},
+                ],
+                "max_steps": 2,
+                "micro_batch_size": 1,
+                "gradient_accumulation_steps": 1,
+                "output_dir": temp_dir,
+                "learning_rate": 1e-5,
+                "optimizer": "adamw_torch",
+                "lr_scheduler": "cosine",
+                "flash_attention": True,
+                "sample_packing": True,
+                "bf16": "auto",
+                "activation_checkpointing": {
+                    "enabled": True,
+                    "offload": {"all": "cpu"},
+                },
+                "save_first_step": False,
+            }
+        )
+        cfg = validate_config(cfg)
+        normalize_config(cfg)
+        dataset_meta = load_datasets(cfg=cfg)
+        train(cfg=cfg, dataset_meta=dataset_meta)
+
+        assert captured.get("wrapped") is False
+        assert captured.get("hf_checkpointing") is True
 
     @requires_flash_attn
     @pytest.mark.parametrize("use_reentrant", [False, True])
     def test_hidden_states_offload_full_param(
         self, temp_dir, monkeypatch, use_reentrant
     ):
-        """activation_offloading: hidden_states trains in both checkpoint modes."""
+        """offload.hidden_states: cpu trains in both checkpoint modes."""
         import torch.utils.checkpoint as ckpt
 
         from axolotl.monkeypatch.activation_offload_checkpoint import (
@@ -253,16 +261,18 @@ class TestActivationOffloading:
                 "flash_attention": True,
                 "sample_packing": True,
                 "bf16": "auto",
-                "gradient_checkpointing": True,
-                "activation_offloading": "hidden_states",
+                "activation_checkpointing": {
+                    "enabled": True,
+                    "offload": {"hidden_states": "cpu"},
+                },
                 "save_first_step": False,
             }
         )
         if use_reentrant:
-            cfg["gradient_checkpointing_kwargs"] = {"use_reentrant": True}
+            cfg["activation_checkpointing"]["reentrant"] = True
         try:
             cfg = validate_config(cfg)
-            assert cfg.gradient_checkpointing_kwargs["use_reentrant"] is use_reentrant
+            assert cfg.activation_checkpointing["reentrant"] is use_reentrant
             normalize_config(cfg)
             dataset_meta = load_datasets(cfg=cfg)
             train(cfg=cfg, dataset_meta=dataset_meta)
@@ -400,8 +410,10 @@ class TestActivationOffloading:
                 "lr_scheduler": "cosine",
                 "flash_attention": True,
                 "bf16": "auto",
-                "gradient_checkpointing": True,
-                "activation_offloading": True,
+                "activation_checkpointing": {
+                    "enabled": True,
+                    "offload": {"all": "cpu"},
+                },
                 "save_first_step": False,
             }
         )

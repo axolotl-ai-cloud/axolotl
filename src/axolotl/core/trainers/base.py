@@ -17,7 +17,8 @@ from typing import Any, Callable, Literal, Optional
 import datasets
 import safetensors
 import torch
-from accelerate.state import AcceleratorState
+from accelerate.state import AcceleratorState, PartialState
+from accelerate.utils.memory import clear_device_cache
 from datasets import Dataset
 from peft import PeftModel
 from torch.utils.data import (
@@ -35,21 +36,25 @@ from transformers import (
     TrainerState,
 )
 from transformers.trainer import TRAINING_ARGS_NAME
-from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, has_length, seed_worker
+from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, has_length
 from transformers.utils import SAFE_WEIGHTS_NAME, is_peft_available
 from trl.experimental.utils import pad_to_length
 from typing_extensions import override
 
+from axolotl.core.checkpoint_retry import retry_call
 from axolotl.core.trainers.constants import TOKENS_STATE_FILE
 from axolotl.core.trainers.mixins import (
     ActivationOffloadingMixin,
     CheckpointSaveMixin,
+    CheckpointWriteRetryMixin,
     DistributedParallelMixin,
     LayerOffloadingMixin,
     OptimizerMixin,
     PackingMixin,
     RngLoaderMixin,
     SchedulerMixin,
+    ShardedAdapterSaveMixin,
+    with_checkpoint_write_retry,
 )
 from axolotl.core.trainers.utils import (
     sanitize_kwargs_for_ds_tagging,
@@ -65,6 +70,7 @@ from axolotl.utils.distributed import (
     is_distributed,
     is_main_process,
 )
+from axolotl.utils.label_dropout import LabelDropout
 from axolotl.utils.logging import get_logger
 from axolotl.utils.samplers import (
     LabelBalancedRandomSampler,
@@ -73,8 +79,14 @@ from axolotl.utils.samplers import (
 )
 from axolotl.utils.samplers.utils import get_dataset_label_counts
 from axolotl.utils.schemas.fp8 import DEFAULT_FP8_RECIPE
+from axolotl.utils.worker_seed import seed_worker
 
 LOG = get_logger(__name__)
+
+
+def _write_json(path: str, data: Any, **kwargs) -> None:
+    with open(path, "w", encoding="utf-8") as stream:
+        json.dump(data, stream, **kwargs)
 
 
 def model_loss_accepts_num_items_in_batch(model) -> bool:
@@ -112,6 +124,7 @@ REDUCTION_FNS = {
 
 
 class AxolotlTrainer(
+    CheckpointWriteRetryMixin,
     PackingMixin,
     SchedulerMixin,
     OptimizerMixin,
@@ -119,6 +132,7 @@ class AxolotlTrainer(
     CheckpointSaveMixin,
     LayerOffloadingMixin,
     ActivationOffloadingMixin,
+    ShardedAdapterSaveMixin,
     DistributedParallelMixin,
     Trainer,
 ):
@@ -192,6 +206,12 @@ class AxolotlTrainer(
         )
         if self.args.orpo_alpha:
             self.loss_fct = torch.nn.CrossEntropyLoss(reduction="none")
+        label_keep_prob = getattr(self.args, "label_keep_prob", None)
+        self._label_dropout = (
+            LabelDropout(label_keep_prob, seed=self.args.seed)
+            if label_keep_prob
+            else None
+        )
 
     def _init_training_state(
         self,
@@ -417,7 +437,7 @@ class AxolotlTrainer(
             sequential=self.args.sample_packing_sequentially,
             drop_last=True,
             num_processes=self.args.dataset_num_proc,
-            mp_start_method=self.args.sample_packing_mp_start_method or "fork",
+            mp_start_method=self.args.sample_packing_mp_start_method,
         )
 
         len(sampler)
@@ -686,6 +706,26 @@ class AxolotlTrainer(
         from deepspeed.utils import groups
 
         return groups._get_sequence_parallel_group()
+
+    @override
+    def get_batch_samples(self, epoch_iterator, num_batches, device):
+        dropout = self._label_dropout
+        if dropout is None:
+            return super().get_batch_samples(epoch_iterator, num_batches, device)
+        step, rank = self.state.global_step, self.args.process_index
+        if self.args.label_keep_prob_normalize == "original":
+            # count trained tokens before masking so other tokens' weights are unchanged
+            batch_samples, num_items_in_batch = super().get_batch_samples(
+                epoch_iterator, num_batches, device
+            )
+            for micro_step, batch in enumerate(batch_samples):
+                dropout.apply(batch, dropout.generator(step, rank, micro_step))
+            return batch_samples, num_items_in_batch
+        return super().get_batch_samples(
+            dropout.iter_applied(epoch_iterator, num_batches, step, rank),
+            num_batches,
+            device,
+        )
 
     @override
     def _get_num_items_in_batch(self, batch_samples, device):
@@ -1036,6 +1076,9 @@ class AxolotlTrainer(
         use_configured_state = accelerator_config.get("use_configured_state", False)
         if not use_configured_state:
             AcceleratorState._reset_state(reset_partial_state=True)
+            # the reset drops the CPU choice TrainingArguments made for use_cpu
+            if self.args.use_cpu:
+                PartialState(cpu=True)
 
         super().create_accelerator_and_postprocess()
 
@@ -1079,6 +1122,8 @@ class AxolotlTrainer(
         train_eval = "train" if "loss" in logs else "eval"
         metric_ndigits = int(os.getenv("AXOLOTL_METRIC_NDIGITS", "5"))
 
+        eval_prefix = getattr(self, "_eval_metric_key_prefix", None) or "eval"
+
         for key, metric_data in self._stored_metrics[train_eval].items():
             values = torch.tensor(metric_data["values"])  # type: ignore[arg-type]
             reduction_type = metric_data["reduction"]
@@ -1088,6 +1133,8 @@ class AxolotlTrainer(
                 raise NotImplementedError(
                     "Metric reduction must be one of [mean, min, max, sum]"
                 )
+            if train_eval == "eval" and key.startswith("eval_"):
+                key = eval_prefix + key[len("eval") :]
             logs[key] = round(fn(values).item(), metric_ndigits)
 
         if self.reports_token_perplexity and "loss" in logs:
@@ -1095,11 +1142,13 @@ class AxolotlTrainer(
                 logs["ppl"] = round(math.exp(logs["loss"]), metric_ndigits)
             except OverflowError:
                 logs["ppl"] = float("inf")
-        if self.reports_token_perplexity and "eval_loss" in logs:
+        if self.reports_token_perplexity and f"{eval_prefix}_loss" in logs:
             try:
-                logs["eval_ppl"] = round(math.exp(logs["eval_loss"]), metric_ndigits)
+                logs[f"{eval_prefix}_ppl"] = round(
+                    math.exp(logs[f"{eval_prefix}_loss"]), metric_ndigits
+                )
             except OverflowError:
-                logs["eval_ppl"] = float("inf")
+                logs[f"{eval_prefix}_ppl"] = float("inf")
 
         if is_main_process():
             # Add memory usage
@@ -1240,6 +1289,8 @@ class AxolotlTrainer(
             )
             return False
 
+    # this override writes before reaching the mixins, so it opens the retry scope itself
+    @with_checkpoint_write_retry
     def _save_checkpoint(self, model, trial, **kwargs):
         # make sure the checkpoint dir exists, since trainer is flakey
         checkpoint_folder = f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}"
@@ -1269,10 +1320,8 @@ class AxolotlTrainer(
                     "Resume requires ignore_data_skip: true, which does not restore the previous data position.",
                     exc,
                 )
-            with open(
-                os.path.join(output_dir, "balanced_sampler.json"), "w", encoding="utf-8"
-            ) as stream:
-                json.dump(saved, stream, indent=2)
+            sampler_path = os.path.join(output_dir, "balanced_sampler.json")
+            retry_call(sampler_path, _write_json, sampler_path, saved, indent=2)
 
         # EP-sharded expert LoRA is never gathered by the FSDP/DCP saves, and FSDP2 + a quantized
         # (NVFP4/Float8) frozen base breaks the DCP sharded save ("Failed to validate global plan").
@@ -1312,8 +1361,7 @@ class AxolotlTrainer(
                 ),
             }
             tokens_state_path = os.path.join(output_dir, TOKENS_STATE_FILE)
-            with open(tokens_state_path, "w", encoding="utf-8") as f:
-                json.dump(tokens_state, f)
+            retry_call(tokens_state_path, _write_json, tokens_state_path, tokens_state)
 
         engine = getattr(self, "model_wrapped", None)
         save_checkpoint = getattr(engine, "save_checkpoint", None)
@@ -1349,16 +1397,18 @@ class AxolotlTrainer(
                     engine.save_checkpoint = previous
 
         # Reclaim VRAM held by the FSDP full-state-dict gather.
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        clear_device_cache(garbage_collection=True)
 
         return result
 
     # TODO(wing): remove once https://github.com/huggingface/transformers/pull/39866/files is merged
     def _save(self, output_dir: Optional[str] = None, state_dict=None):
-        # If we are executing this function, we are the process zero, so we don't check for that.
         output_dir = output_dir if output_dir is not None else self.args.output_dir
+        # save_model calls _save on every rank; non-writers only stay to join the load-time TP gathers
+        if not self.args.should_save and not getattr(
+            self, "is_distributed_loading_by_transformers", False
+        ):
+            return
         os.makedirs(output_dir, exist_ok=True)
         LOG.info(f"Saving model checkpoint to {output_dir}")
         self._save_fsdp2_model_only_checkpoint(output_dir, state_dict)
@@ -1381,6 +1431,21 @@ class AxolotlTrainer(
             if not is_peft_available()
             else (PreTrainedModel, PeftModel)
         )
+        save_kwargs = {}
+        if getattr(self, "is_fsdp_enabled", False) and is_peft_available():
+            unwrapped = (
+                self.model
+                if isinstance(self.model, supported_classes)
+                else self.accelerator.unwrap_model(self.model, keep_torch_compile=False)
+            )
+            if isinstance(unwrapped, PeftModel):
+                from axolotl.monkeypatch.accelerate.fsdp2_checkpoint import (
+                    peft_save_embedding_layers,
+                )
+
+                save_kwargs["save_embedding_layers"] = peft_save_embedding_layers(
+                    unwrapped
+                )
         # Save a trained model and configuration using `save_pretrained()`.
         # They can then be reloaded using `from_pretrained()`
         if not isinstance(self.model, supported_classes):
@@ -1397,8 +1462,9 @@ class AxolotlTrainer(
                     output_dir,
                     state_dict=state_dict,
                     is_main_process=self.accelerator.is_main_process,
+                    **save_kwargs,
                 )
-            else:
+            elif self.args.should_save:
                 LOG.info(
                     "Trainer.model is not a `PreTrainedModel`, only saving its state dict."
                 )
@@ -1412,7 +1478,11 @@ class AxolotlTrainer(
                 output_dir,
                 state_dict=state_dict,
                 is_main_process=self.accelerator.is_main_process,
+                **save_kwargs,
             )
+
+        if not self.args.should_save:
+            return
 
         if self.processing_class is not None:
             self.processing_class.save_pretrained(output_dir)

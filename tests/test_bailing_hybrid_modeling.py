@@ -3,13 +3,12 @@
 import pytest
 import torch
 
+from tests.accelerator import DEVICE_TYPE, gpu_available
+
 # `import fla` succeeds without triton; the kernels and modules used here do not
 pytest.importorskip("fla.ops.kda", reason="Ling 3.0 linear attention needs fla-core")
 
 from safetensors.torch import load_file, save_file  # noqa: E402
-from transformers.conversion_mapping import (  # noqa: E402
-    register_checkpoint_conversion_mapping,
-)
 
 from axolotl.model_support.bailing_hybrid import _weight_conversions  # noqa: E402
 from axolotl.model_support.bailing_hybrid.configuration_bailing_moe_v3 import (  # noqa: E402
@@ -20,6 +19,7 @@ from axolotl.model_support.bailing_hybrid.modeling_bailing_moe_v3 import (  # no
     BailingMoeV3KimiDeltaAttention,
     cu_seqlens_from_position_ids,
 )
+from axolotl.utils.weight_conversions import register_weight_conversions  # noqa: E402
 
 CONFIG_KWARGS = dict(
     vocab_size=64,
@@ -88,7 +88,7 @@ class TestBailingHybridModeling:
     @pytest.fixture(autouse=True)
     def register_conversions(self):
         for key, entries in _weight_conversions().items():
-            register_checkpoint_conversion_mapping(key, list(entries), overwrite=True)
+            register_weight_conversions(key, list(entries))
 
     def test_layer_types_alternate_kda_and_mla(self, config, model):
         assert config.layer_types == [
@@ -298,15 +298,13 @@ class TestPackedDocumentIsolation:
         assert not torch.allclose(changed[:, :4], baseline[:, :4])
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="CUDA required for fla kernels"
-)
+@pytest.mark.skipif(not gpu_available(), reason="GPU required for fla kernels")
 class TestBailingHybridForward:
     """Mask handling through the real linear-attention kernels."""
 
     @pytest.fixture(name="model")
     def cuda_model_fixture(self, model):
-        return model.cuda()
+        return model.to(DEVICE_TYPE)
 
     def test_packed_batch_splits_documents(self, model):
         """The hybrid model as axolotl feeds it: no attention mask, position_ids

@@ -57,7 +57,7 @@ description: Frequently asked questions
 
 **Q: vLLM is not working with Axolotl**
 
-> A: Axolotl requires `vllm>=0.30.0`, which pins torch 2.13.0. Please ensure you use the right version.
+> A: Axolotl requires `vllm>=0.34.0`, which pins torch 2.14.0. Please ensure you use the right version.
 
 **Q: FA2 2.8.0 `undefined symbol` runtime error on CUDA 12.4**
 
@@ -147,7 +147,7 @@ description: Frequently asked questions
 
 **Q: `ValueError("Backward pass should have cleared tracker of all tensors")`
 
-> A: This may happen due to edge cases in using the modern OffloadActivations context manager for CUDA streams. If you encounter this error, you may have success using the naive implementation with `offload_activations: legacy` in your YAML.
+> A: This may happen due to edge cases in the OffloadActivations context manager. Try `activation_checkpointing.offload.hidden_states: cpu` instead of `offload.all`, and please report the config that triggers it.
 
 **Q: `Error parsing tool_calls arguments as JSON.`
 

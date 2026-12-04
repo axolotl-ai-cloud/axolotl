@@ -15,16 +15,16 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from tests.accelerator import DEVICE_TYPE, gpu_available
+
 
 def _requires_cuda():
-    return pytest.mark.skipif(
-        not torch.cuda.is_available(), reason="CUDA not available"
-    )
+    return pytest.mark.skipif(not gpu_available(), reason="GPU not available")
 
 
 pytestmark = _requires_cuda()
 
-DEVICE = "cuda"
+DEVICE = DEVICE_TYPE
 
 
 # ────────────────────────────── Helpers ──────────────────────────────
@@ -236,6 +236,9 @@ def _build_scattermoe_block(hidden, intermediate, num_experts, top_k, dtype, dev
     return block
 
 
+@pytest.mark.skip_xpu(
+    reason="the scattermoe Triton launch enters torch.cuda.device(), which rejects xpu devices"
+)
 def test_tiled_scattermoe_gated_mlp_parity():
     """ScatterMoEGatedMLP: tiled vs un-tiled fwd+bwd parity in bf16.
 

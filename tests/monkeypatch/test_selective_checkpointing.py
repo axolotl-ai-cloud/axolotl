@@ -906,7 +906,7 @@ class TestRuleWarnings:
     def test_no_rules_message_unchanged(self, sac_log):
         self._drain(build_sac_context_fn(["attention"]))
         assert self._warnings(sac_log) == [
-            f"selective_checkpointing: no op matched the save policy after "
+            f"activation_checkpointing.selective: no op matched the save policy after "
             f"{_NO_MATCH_WARN_REGIONS} checkpoint regions. Your attention "
             "implementation may not be dispatcher-visible (e.g. a custom kernel "
             "not registered via torch.library); everything is being recomputed "
@@ -1108,9 +1108,6 @@ class TestRuleFunctional:
         assert state.saved_op_names == {"shape:aten::addmm", "shape:aten::mm"}
 
     @requires_cuda
-    @pytest.mark.skipif(
-        not hasattr(torch, "_grouped_mm"), reason="requires torch._grouped_mm"
-    )
     def test_grouped_mm_shape_rule(self):
         n_experts, tokens, k, n = 4, 64, 512, 64
         gen = torch.Generator(device="cpu").manual_seed(3)
@@ -1329,9 +1326,13 @@ class TestRegisteredSaves:
             _activation_checkpoint_wrapper_fn,
         )
 
-        assert "context_fn" not in _activation_checkpoint_wrapper_fn().keywords
+        def checkpoint_keywords():
+            wrapped = _activation_checkpoint_wrapper_fn()(torch.nn.Linear(2, 2))
+            return wrapped.checkpoint_fn.keywords
+
+        assert "context_fn" not in checkpoint_keywords()
         selective_checkpointing.register_mandatory_save(ops={"aten::topk"})
-        assert callable(_activation_checkpoint_wrapper_fn().keywords["context_fn"])
+        assert callable(checkpoint_keywords()["context_fn"])
 
 
 class _TopkModule(torch.nn.Module):
@@ -1616,3 +1617,11 @@ class TestHigherOrderOps:
         ):
             assert cls.supports_higher_order_operators is True
             assert cls.ignore_compile_internals() is True
+
+
+def test_attention_group_includes_torch_varlen_custom_op():
+    """varlen_attn is a custom op opaque to dispatch modes; the attention group must name it."""
+    pytest.importorskip("torch.nn.attention.varlen")
+    from axolotl.monkeypatch.selective_checkpointing import _aten_attention_ops
+
+    assert torch.ops.torch_attn._varlen_attn.default in _aten_attention_ops()

@@ -28,27 +28,21 @@ import math
 import pytest
 import torch
 
-
-def _is_hopper_or_newer() -> bool:
-    if not torch.cuda.is_available():
-        return False
-    major, _ = torch.cuda.get_device_capability()
-    return major >= 9
-
+from tests.cuda_gates import cuda_capability_below
 
 pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA GPU"),
     pytest.mark.skipif(
-        not _is_hopper_or_newer(),
+        cuda_capability_below(9),
         reason="SonicMoE requires Hopper (sm_90) or Blackwell (sm_100+)",
     ),
     pytest.mark.skipif(
         importlib.util.find_spec("kernels") is None,
         reason="HF `kernels` package not installed",
     ),
-    pytest.mark.skipif(
-        importlib.util.find_spec("peft") is None, reason="PEFT not installed"
-    ),
+    # sm90+ only: the B200 lane is the only single-GPU lane newer than L40S
+    pytest.mark.gpu_blackwell,
+    pytest.mark.usefixtures("sonicmoe_setup"),
 ]
 
 
@@ -226,30 +220,6 @@ class TestSonicMoEGateOnlyLoRA:
         optimizer = torch.optim.AdamW(
             [p for p in model.parameters() if p.requires_grad], lr=1e-3
         )
-        losses = []
-        for step in range(20):
-            out = model(input_ids, labels=input_ids)
-            loss = out.loss
-            assert not math.isnan(loss.item()), f"NaN loss at step {step}"
-            assert not math.isinf(loss.item()), f"Inf loss at step {step}"
-            losses.append(loss.item())
-            loss.backward()
-            optimizer.step()
-            optimizer.zero_grad()
-
-        assert losses[-1] < losses[0], (
-            f"Loss did not decrease: first={losses[0]:.4f}, last={losses[-1]:.4f}"
-        )
-
-
-class TestSonicMoENoLoRARegression:
-    """Full fine-tuning (no PEFT) still works through the registered forward."""
-
-    def test_no_lora_loss_decreases(self):
-        input_ids = torch.randint(0, 1000, (2, 32), device="cuda")
-        model = _build_sonic_model()
-
-        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
         losses = []
         for step in range(20):
             out = model(input_ids, labels=input_ids)

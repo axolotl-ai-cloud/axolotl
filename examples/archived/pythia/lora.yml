@@ -29,7 +29,7 @@ micro_batch_size: 4
 num_epochs: 4
 learning_rate: 0.00001
 bf16: auto
-tf32: true
+tf32: auto
 resume_from_checkpoint:
 weight_decay: 0.1
 evals_per_epoch: 4

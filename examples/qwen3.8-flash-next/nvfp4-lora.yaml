@@ -66,8 +66,8 @@ learning_rate: 0.0002
 warmup_ratio: 0.1
 
 bf16: auto
-tf32: true
-gradient_checkpointing: true
+tf32: auto
+activation_checkpointing: true
 
 logging_steps: 1
 saves_per_epoch: 1

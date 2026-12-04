@@ -9,6 +9,7 @@ from typing import List, Optional, Type, Union
 import safetensors
 import torch
 from accelerate import init_empty_weights
+from accelerate.utils.memory import clear_device_cache
 from bitsandbytes.nn import Linear4bit, Params4bit
 from fastcore.parallel import parallel
 from torch import Tensor, nn
@@ -271,6 +272,6 @@ def load_sharded_model_quant(
     if cfg.local_rank == 0 and verbose:
         print(f"Loaded model weights in {time.time() - start:.3f} seconds")
     # cleanup any extra memory usage from parallel loading
-    torch.cuda.empty_cache()
+    clear_device_cache()
 
     return model

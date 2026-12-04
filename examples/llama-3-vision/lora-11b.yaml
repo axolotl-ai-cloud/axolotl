@@ -45,9 +45,9 @@ learning_rate: 0.0002
 
 bf16: true
 fp16:
-tf32: true
+tf32: auto
 
-gradient_checkpointing: true
+activation_checkpointing: true
 logging_steps: 1
 # flash_attention: true  # use for text-only mode
 attn_implementation: sdpa

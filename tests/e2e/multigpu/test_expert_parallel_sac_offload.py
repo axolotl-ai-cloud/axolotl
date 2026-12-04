@@ -11,7 +11,7 @@ from transformers.testing_utils import get_torch_dist_unique_port
 
 from axolotl.utils.dict import DictDefault
 
-from tests.e2e.utils import most_recent_subdir, require_torch_2_7_0
+from tests.e2e.utils import most_recent_subdir
 
 
 def _load_safetensors(directory, glob="model*.safetensors"):
@@ -31,7 +31,6 @@ def _read_grad_norm(out_dir):
 
 
 class TestExpertParallelSacOffload:
-    @require_torch_2_7_0
     def test_chunked_dispatch_offload_gradient_parity(self, temp_dir):
         """One SGD step with EP2 must apply the same update whether the dispatch runs
         unchunked without checkpointing or chunked under SAC offload with the dispatch
@@ -96,11 +95,14 @@ class TestExpertParallelSacOffload:
             if chunked_offload:
                 cfg["expert_parallel_dispatch_chunks"] = 2
                 cfg["expert_parallel_save_dispatch"] = True
-                cfg["gradient_checkpointing"] = True
-                cfg["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
                 # every SAC-saved tensor goes through the offload engine, and the
                 # empty save list leaves only the plugin's registered saves
-                cfg["selective_checkpointing"] = {"save": [], "offload": True}
+                cfg["activation_checkpointing"] = {
+                    "enabled": True,
+                    "reentrant": False,
+                    "selective": {"save": []},
+                    "offload": {"selective": "cpu"},
+                }
             out_dir.mkdir(parents=True, exist_ok=True)
             with open(out_dir / "config.yaml", "w", encoding="utf-8") as fout:
                 fout.write(yaml.dump(cfg.to_dict(), Dumper=yaml.Dumper))

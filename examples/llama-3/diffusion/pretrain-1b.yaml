@@ -38,7 +38,7 @@ learning_rate: 3e-4
 attn_implementation: sdpa
 
 bf16: auto
-tf32: true
+tf32: auto
 
 logging_steps: 1
 save_strategy: steps
