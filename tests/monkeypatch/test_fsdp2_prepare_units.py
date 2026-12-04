@@ -174,6 +174,67 @@ def test_unsharded_tensors_are_broadcast_contiguous(monkeypatch):
     torch.testing.assert_close(model.table, expanded)
 
 
+def test_override_follows_nested_wrappers_to_the_sharded_one():
+    """Offload around checkpointing nests two wrappers; when both match the wrap policy
+    (size-based), the outer one is the unit and takes the layer's override."""
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+        checkpoint_wrapper,
+        offload_wrapper,
+    )
+
+    from axolotl.monkeypatch.accelerate import fsdp2
+
+    model = _tiny_llama()
+    layer = model.model.layers[0]
+    model.model.layers[0] = offload_wrapper(checkpoint_wrapper(layer))
+    outer = model.model.layers[0]
+    inner = outer._checkpoint_wrapped_module
+
+    def size_policy(module):
+        return sum(p.numel() for p in module.parameters()) >= sum(
+            p.numel() for p in layer.parameters()
+        )
+
+    wrappers = fsdp2._checkpointed_layers_to_skip(model, size_policy)
+    assert wrappers == {layer: inner, inner: outer}
+    assert fsdp2._outermost_wrapper(layer, wrappers) is outer
+    plain = model.model.layers[1]
+    assert fsdp2._outermost_wrapper(plain, wrappers) is plain
+
+
+def test_offloaded_checkpointed_layer_override_goes_on_its_unit(monkeypatch):
+    """With transformer-based wrapping the offload wrapper is not a unit, so the
+    checkpoint wrapper inside it keeps the layer's override."""
+    from torch.distributed.fsdp import MixedPrecisionPolicy
+
+    from axolotl.monkeypatch.accelerate import fsdp2
+
+    policies = {}
+    monkeypatch.setattr(
+        torch.distributed.fsdp,
+        "fully_shard",
+        lambda module, **kwargs: (
+            policies.setdefault(module, kwargs["mp_policy"]) and module
+        ),
+    )
+    model = _tiny_llama()
+    model._axolotl_fsdp2_mp_policy = {
+        "overrides": [{"modules": ["model.layers.0"], "param_dtype": "float32"}]
+    }
+    plugin = _transformer_plugin()
+    plugin.activation_checkpointing_offload = True
+    plugin.mixed_precision_policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16)
+    accelerator = _accelerator(plugin)
+    fsdp2.fsdp2_apply_ac(accelerator, model)
+    fsdp2.fsdp2_prepare_model(accelerator, model)
+
+    first = model.model.layers[0]
+    unit = first._checkpoint_wrapped_module
+    assert first not in policies
+    assert policies[unit].param_dtype == torch.float32
+    assert unit._checkpoint_wrapped_module not in policies
+
+
 def _record_fully_shard(monkeypatch):
     calls = []
     monkeypatch.setattr(

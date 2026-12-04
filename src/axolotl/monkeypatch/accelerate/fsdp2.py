@@ -672,6 +672,16 @@ def _checkpointed_layers_to_skip(
     }
 
 
+def _outermost_wrapper(
+    module: torch.nn.Module, wrappers: dict[torch.nn.Module, torch.nn.Module]
+) -> torch.nn.Module:
+    """The wrapper that takes ``module``'s FSDP unit, through nested wrappers such as
+    activation offload around activation checkpointing."""
+    while module in wrappers:
+        module = wrappers[module]
+    return module
+
+
 def _root_fully_shard_kwargs(model: torch.nn.Module, fsdp2_kwargs: dict) -> dict:
     """Leave ``reshard_after_forward`` to torch for a trained root, which keeps it gathered
     after forward: backward starts with the root (embedding, head, final norm), so
@@ -1033,7 +1043,7 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
         )
         # the wrapper takes the layer's unit, so it takes the layer's override too
         override_units = {
-            checkpointed_layers.get(module, module): policy
+            _outermost_wrapper(module, checkpointed_layers): policy
             for module, policy in override_units.items()
         }
 
