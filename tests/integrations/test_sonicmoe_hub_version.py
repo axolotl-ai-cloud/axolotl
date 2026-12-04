@@ -1,5 +1,11 @@
 """The sonic-moe hub entry resolves to a kernel version `get_kernel` accepts."""
 
+import os
+import subprocess
+import sys
+import textwrap
+from unittest.mock import Mock
+
 import pytest
 
 pytest.importorskip("kernels")
@@ -71,3 +77,76 @@ def test_plugin_fixes_the_entry_before_loading(mapping, monkeypatch):
     with pytest.raises(Stop):
         kernels_plugin.KernelsPlugin().pre_model_load(DictDefault(use_sonicmoe=True))
     assert mapping["sonic-moe"]["version"] == 4
+
+
+# Without the kernels plugin, `experts_implementation: sonicmoe` reaches transformers'
+# sonicmoe forward, which loads the kernel itself. A fresh interpreter keeps
+# transformers' mapping as shipped; only the hub is mocked.
+_NO_PLUGIN_LOAD = textwrap.dedent(
+    """
+    import sys
+    import types
+    from unittest import mock
+
+    from kernels._internals import load
+    from transformers.integrations import sonicmoe
+
+    from axolotl.loaders.patch_manager import PatchManager
+
+    assert "axolotl.integrations.kernels.plugin" not in sys.modules
+    if sys.argv[1] == "patched":
+        PatchManager.apply_pre_model_load_patches(mock.Mock(spec=PatchManager))
+
+    seen = []
+
+    def resolve(*, kernel, **_):
+        seen.append(kernel.version)
+        enums = types.SimpleNamespace(ActivationType=object)
+        return types.SimpleNamespace(enums=enums, moe_general_routing_inputs=object)
+
+    with (
+        mock.patch.object(sonicmoe, "is_sonicmoe_loadable", return_value=True),
+        mock.patch.object(load, "_get_hf_api"),
+        mock.patch.object(load, "get_kernel_with_resolver", side_effect=resolve),
+    ):
+        try:
+            sonicmoe.load_sonicmoe_kernel()
+        except TypeError as err:
+            print("TypeError", err)
+    print(seen)
+    """
+)
+
+
+def _no_plugin_load(variant):
+    env = {k: v for k, v in os.environ.items() if k != "USE_HUB_KERNELS"}
+    return subprocess.run(
+        [sys.executable, "-c", _NO_PLUGIN_LOAD, variant],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=True,
+    ).stdout
+
+
+def test_model_load_patches_fix_the_entry_without_the_plugin():
+    out = _no_plugin_load("patched")
+    assert "TypeError" not in out
+    assert out.strip().splitlines()[-1] == "[KernelVersion.Version(version=4)]"
+
+
+def test_shipped_entry_fails_without_the_model_load_patches():
+    """Control: the same load on transformers' own entry is the 5.25.1 failure."""
+    out = _no_plugin_load("bare")
+    assert "TypeError 'int' object is not an instance of 'str'" in out
+
+
+def test_model_load_patches_call_the_fix(monkeypatch):
+    from axolotl.integrations.kernels import plugin as kernels_plugin
+    from axolotl.loaders.patch_manager import PatchManager
+
+    fix = Mock(return_value=False)
+    monkeypatch.setattr(kernels_plugin, "_fix_sonicmoe_hub_version", fix)
+    PatchManager.apply_pre_model_load_patches(Mock(spec=PatchManager))
+    fix.assert_called_once_with()

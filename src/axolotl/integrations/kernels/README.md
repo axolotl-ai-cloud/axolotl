@@ -51,8 +51,9 @@ uv pip install kernels "nvidia-cutlass-dsl==4.6.0" "apache-tvm-ffi>=0.1.10,<0.2"
 
 **Hub kernel version.** Transformers 5.25.1 loads kernel version 4 of `kernels-community/sonic-moe`
 (5.25.0 loaded the `ep-support` branch). 5.25.1 writes that as `revision: 4`, which `kernels`
-rejects because a revision must be a string, so when SonicMoE is enabled Axolotl rewrites the
-entry to `version: 4`, matching transformers main.
+rejects because a revision must be a string, so Axolotl rewrites the entry to `version: 4`,
+matching transformers main. The rewrite runs before every model load, so it also covers
+`experts_implementation: sonicmoe` without this plugin.
 
 **cutlass-dsl 4.8 with the hub kernel.** The version 4 build of `kernels-community/sonic-moe`
 (kernel commit 740c4da) vendors quack 0.6.4, which still calls `nvvm.mbarrier_arrive(None, addr, ...)`
