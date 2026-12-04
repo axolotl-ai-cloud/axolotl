@@ -416,7 +416,9 @@ def add_measured_configs(tuner: Any) -> int:
     if kernel not in _MEASURED_KERNELS:
         return 0
     sm100 = [c for c in tuner.configs if _quack_fields(c).get("device_capacity") == 10]
-    template = sm100[0] if sm100 else None
+    if not sm100:
+        return 0
+    template = sm100[0]
     inner = getattr(template, "kwargs", {}).get("config")
     if not is_dataclass(inner) or isinstance(inner, type):
         return 0
