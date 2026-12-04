@@ -14,7 +14,12 @@ from typing import Any
 import numpy as np
 import torch
 
-from axolotl.core.trainers.async_grpo.progress import STOP_KEY, ProgressCollator
+from axolotl.core.trainers.async_grpo.progress import (
+    STOP_KEY,
+    ProgressCollator,
+    RolloutStop,
+)
+from axolotl.core.trainers.async_grpo.rollout import SAMPLE_REWARDS
 
 TRACE_ID = "trace_id"
 
@@ -43,11 +48,20 @@ class TraceRecorder:
 
 @dataclass
 class TraceCollator(ProgressCollator):
-    """TRL's collator that records each micro-batch's samples for the trace hook."""
+    """TRL's collator that records each micro-batch's samples for the trace hook.
+
+    Each sample's reward columns leave its metrics first, which TRL's collator
+    averages into the logs.
+    """
 
     recorder: TraceRecorder | None = None
 
     def torch_call(self, examples: list[Any]) -> dict[str, Any]:
+        (rows,) = examples
+        if not isinstance(rows, RolloutStop):
+            for row in rows:
+                for sample in row.samples:
+                    sample["rewards"] = sample["metrics"].pop(SAMPLE_REWARDS, {})
         batch = super().torch_call(examples)
         if self.recorder is not None and STOP_KEY not in batch:
             (rows,) = examples
@@ -89,8 +103,7 @@ def rollout_traces(
                 rewards[name].append(float(value))
             advantages.append(float(advantage))
         else:
-            for key, value in sample["metrics"].items():
-                if key.startswith("rewards/"):
-                    rewards[key.removeprefix("rewards/")].append(float(value))
+            for name, value in sample.get("rewards", {}).items():
+                rewards[name].append(float(value))
             advantages.append(float(sample["advantage"]))
     return prompts, completions, dict(rewards), advantages

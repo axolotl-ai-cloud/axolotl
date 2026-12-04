@@ -1,4 +1,4 @@
-"""Rollout-process extensions for TRL's async GRPO worker.
+"""Rollout-process extensions for TRL's async GRPO rollout loop.
 
 Everything here runs inside the CUDA-free child process TRL's
 ``AsyncRolloutWorker`` spawns, so it keeps its imports light.
@@ -7,10 +7,8 @@ Everything here runs inside the CUDA-free child process TRL's
 from __future__ import annotations
 
 import asyncio
-import functools
 import importlib
 import multiprocessing as mp
-import queue
 import time
 import warnings
 from typing import Any
@@ -19,11 +17,10 @@ import numpy as np
 
 from axolotl.core.trainers.async_grpo.trl_compat import (
     AsyncRolloutLoop,
-    AsyncRolloutWorker,
+    Rollout,
     RolloutGroup,
     RolloutSample,
     TrainingSequence,
-    add_response_schema,
     is_async_callable,
     print_prompt_completions_sample,
     sampler_fields,
@@ -39,6 +36,9 @@ SCORE_PAYLOAD = "_trainer_score"
 # Rows a sample's group produced, in its metrics until the trainer's sample filter
 # takes it out, so the filter can tell when it has seen the whole group.
 GROUP_ROWS = "_group_rows"
+# Each reward column's value for the sample, in its metrics until the collator takes
+# it out for the ``on_rollouts_scored`` hook.
+SAMPLE_REWARDS = "_rewards"
 
 
 def compute_group_advantages(
@@ -158,90 +158,35 @@ class RewardProcessPool:
         self._workers = []
 
 
-def _decode_as_message(tokenizer, ids, *args, **kwargs) -> dict[str, str]:
-    return {
-        "role": "assistant",
-        "content": tokenizer.decode(ids, skip_special_tokens=True),
-    }
-
-
 class AxolotlRolloutLoop(AsyncRolloutLoop):
     """TRL's rollout loop with GRPOTrainer's reward options and parallel scoring.
 
+    Reads ``reward_weights``, ``multi_objective_aggregation``, ``scale_rewards``,
+    ``reward_num_workers`` and ``skip_zero_advantage_batches`` from axolotl's config.
     Subclasses that score each rollout themselves set ``_provides_rollout_reward``
-    and return the reward from ``_generate_one``; it is scored as one more reward
+    and return the reward in ``Rollout.reward``; it is scored as one more reward
     column, named ``_rollout_reward_name``, after the reward functions.
 
     With ``trainer_scored``, the trainer adds reward columns that need the GPU, so
     this process scores its own columns but leaves the advantage pending: samples
     carry a NaN advantage and a payload under ``SCORE_PAYLOAD`` (the group's row
     count, the columns scored here and ``_trainer_score_payload``). Otherwise, with
-    ``skip_zero_advantage``, a group whose every advantage is zero is not sent: like
-    TRL's loop, it scores to no sample and its bare id goes on the queue.
+    ``skip_zero_advantage_batches``, a group whose every advantage is zero is not
+    sent: like TRL's loop, it scores to no sample and its bare id goes on the queue.
     """
 
     _provides_rollout_reward: bool = False
+    _tokens_per_rollout: float
     _rollout_reward_name = "rollout_reward"
-    # Whether completions go through the chat template's response parser, which reads
-    # tool calls out of them. Loops that decode text themselves, or get messages from
-    # an agent, set this to False and need no parser.
-    _parses_responses = True
-    # Whether completions are sampled through TRL's `_generate_one_turn`, which records
+    # Whether completions are sampled through TRL's `generate_one_turn`, which records
     # the candidate set top-k/top-p sampled each token from and the sampler's top
     # log-probs score centering needs. Loops that call vLLM, or an agent, themselves
     # set this to False.
     _samples_through_trl = True
-    # Whether the trainer process needs the vllm package; the loop itself only
-    # talks HTTP, so a loop sampling from another server can do without it.
-    _requires_vllm = True
 
-    def __init__(
-        self,
-        *,
-        reward_weights: list[float] | None = None,
-        multi_objective_aggregation: str = "sum_then_normalize",
-        scale_rewards: str = "group",
-        reward_num_workers: int = 1,
-        trainer_scored: bool = False,
-        skip_zero_advantage: bool = False,
-        **kwargs,
-    ):
+    def __init__(self, config, *, trainer_scored: bool = False, **kwargs):
         self._trainer_scored = trainer_scored
-        self._skip_zero_advantage = skip_zero_advantage
-        provides_rollout_reward = self._provides_rollout_reward
-        if trainer_scored:
-            # TRL refuses a loop without a reward source; the trainer is one here.
-            self._provides_rollout_reward = True
-        tokenizer = kwargs["processing_class"]
-        has_parser = (
-            getattr(tokenizer, "response_template", None) is not None
-            or getattr(tokenizer, "response_schema", None) is not None
-        )
-        decode_responses = False
-        if (
-            not has_parser
-            and self._parses_responses
-            and not (kwargs.get("tools") or kwargs.get("environment_factory"))
-        ):
-            # TRL ships response parsers, which read tool calls out of completions, for
-            # some chat templates only and refuses to start on any other. Without
-            # tools, the decoded completion is the whole assistant message.
-            try:
-                kwargs["processing_class"] = add_response_schema(tokenizer)
-                has_parser = True
-            except ValueError:
-                decode_responses = True
-        skip_parser = not has_parser and (
-            decode_responses or not self._parses_responses
-        )
-        if skip_parser:
-            tokenizer.response_template = ""  # passes TRL's check for a parser
-        try:
-            super().__init__(**kwargs)
-        finally:
-            if skip_parser:
-                tokenizer.response_template = None
-        self._provides_rollout_reward = provides_rollout_reward
+        super().__init__(config, **kwargs)
         replay = self.sampling_replay  # type: ignore[has-type]
         if replay and not self._samples_through_trl:
             LOG.warning(
@@ -251,23 +196,16 @@ class AxolotlRolloutLoop(AsyncRolloutLoop):
             )
             # TRL would otherwise require vLLM's sampling-mask route at startup.
             self.sampling_replay = False
-        if decode_responses:
-            tokenizer.parse_response = functools.partial(_decode_as_message, tokenizer)
-            LOG.info(
-                "TRL has no response parser for this chat template; completions are "
-                "decoded as plain assistant messages."
-            )
+        # TRL always ends the names with a "rollout" column for `Rollout.reward`;
+        # here it exists only for loops that set that reward.
+        self.reward_func_names.pop()
         if self._provides_rollout_reward:
             self.reward_func_names.append(self._rollout_reward_name)
-        # `_generate_one` gets only the prompt; subclasses that need the whole row
+        # `generate_one` gets only the prompt; subclasses that need the whole row
         # look it up here by group.
         self._group_rows: dict[int, dict] = {}
-        if trainer_scored:
-            # The trainer owns the weights and advantages, and logs completions once
-            # they are scored.
-            reward_weights = None
-            self.log_completions = False
         num_columns = len(self.reward_func_names)
+        reward_weights = None if trainer_scored else config.reward_weights
         if reward_weights is None:
             reward_weights = [1.0] * num_columns
         if len(reward_weights) != num_columns:
@@ -276,8 +214,9 @@ class AxolotlRolloutLoop(AsyncRolloutLoop):
                 f"{num_columns} reward sources ({self.reward_func_names})"
             )
         self._reward_weights = np.asarray(reward_weights, dtype=float)
-        self._aggregation = multi_objective_aggregation
-        self._scale_rewards = scale_rewards
+        self._aggregation = config.multi_objective_aggregation
+        self._scale_rewards = config.scale_rewards
+        self._skip_zero_advantage = config.skip_zero_advantage_batches
         # Validates the options before any rollout is generated.
         compute_group_advantages(
             np.zeros((num_columns, 1)),
@@ -286,22 +225,28 @@ class AxolotlRolloutLoop(AsyncRolloutLoop):
             self._scale_rewards,
         )
         self._reward_pool = (
-            RewardProcessPool(self.reward_funcs, reward_num_workers)
-            if reward_num_workers > 1 and self.reward_funcs
+            RewardProcessPool(self.reward_funcs, config.reward_num_workers)
+            if config.reward_num_workers > 1 and self.reward_funcs
             else None
         )
 
-    def run(self) -> None:
+    async def generate_one(self, prompt, tools, group_id=0) -> Rollout:
+        # Overridden so that TRL's check for a reward source passes: axolotl's trainer
+        # checks it, counting the trainer-side scorers TRL does not know about.
+        return await super().generate_one(prompt, tools, group_id=group_id)
+
+    def _run(self) -> None:
         try:
-            super().run()
+            super()._run()
         finally:
             if self._reward_pool is not None:
                 self._reward_pool.close()
 
     def _repeat_iterator(self):
-        for group_id, row in super()._repeat_iterator():
-            self._group_rows[group_id] = row
-            yield group_id, row
+        for group_id, row_index, row in super()._repeat_iterator():
+            if row is not None:
+                self._group_rows[group_id] = row
+            yield group_id, row_index, row
 
     def _trainer_score_payload(
         self, group: RolloutGroup, index: int, sequence: TrainingSequence
@@ -318,11 +263,9 @@ class AxolotlRolloutLoop(AsyncRolloutLoop):
         return await asyncio.to_thread(func, **kwargs)
 
     async def _score_loop(self, stop_event: asyncio.Event) -> None:
-        if self._reward_pool is None:
-            await super()._score_loop(stop_event)
-            return
-        # Several groups score at once; TRL's loop scores one at a time.
-        max_concurrent = len(self._reward_pool)
+        # Several groups score at once with a reward process pool; TRL's loop scores
+        # one at a time.
+        max_concurrent = len(self._reward_pool) if self._reward_pool else 1
         tasks: set[asyncio.Task] = set()
         try:
             while not stop_event.is_set():
@@ -343,16 +286,16 @@ class AxolotlRolloutLoop(AsyncRolloutLoop):
                     continue
                 if group is None:
                     break
-                tasks.add(asyncio.create_task(self._score_and_push(group, stop_event)))
+                tasks.add(asyncio.create_task(self._score_and_push(group)))
             if tasks:
                 await asyncio.gather(*tasks)
         finally:
             for task in tasks:
                 task.cancel()
 
-    async def _score_and_push(
-        self, group: RolloutGroup, stop_event: asyncio.Event
-    ) -> None:
+    async def _score_and_push(self, group: RolloutGroup) -> None:
+        """TRL's ``_score_loop`` body for one group, metrics and token allowance
+        accounting included."""
         wait_scoring = time.monotonic() - group.queued_at
         t0 = time.monotonic()
         samples = await self._score_group(group)
@@ -362,8 +305,8 @@ class AxolotlRolloutLoop(AsyncRolloutLoop):
                 "rollout/score_s": now - t0,
                 "rollout/score_wait_s": wait_scoring,
                 "rollout/score_queue_size": float(self._groups_to_score.qsize()),
-                "rollout/inflight": float(self._inflight),
-                "rollout/generated_tok_s": (
+                "rollout/concurrency": float(self._concurrency),
+                "rollout/generated_tokens_per_s": (
                     float(
                         self._total_completion_tokens - self._pushed_completion_tokens  # type: ignore[has-type]
                     ),
@@ -374,35 +317,30 @@ class AxolotlRolloutLoop(AsyncRolloutLoop):
         self._pushed_completion_tokens = self._total_completion_tokens
         self._pushed_at = now
 
-        if self.log_completions and samples:
+        # The trainer logs trainer-scored completions once they have advantages.
+        if self.config.log_completions and samples and not self._trainer_scored:
             print_prompt_completions_sample(
                 prompts=[s.prompt for s in samples],
                 completions=[s.completion for s in samples],
-                rewards={"reward": [s.metrics["reward_kept"] for s in samples]},
+                rewards={"reward": [s.metrics["reward_trained"] for s in samples]},
                 advantages=[s.advantage for s in samples],
                 step=self._total_groups_scored,
-                num_samples=self.num_completions_to_print,
+                num_samples=self.config.num_completions_to_print,
             )
         self._total_groups_scored += 1
 
         for item in samples or [group.group_id]:
-            t_blocked = None
-            while True:
-                try:
-                    if isinstance(item, RolloutSample):
-                        item.enqueued_at = time.time()
-                    self.rollout_buffer.put_nowait(item)
-                    break
-                except queue.Full:
-                    if stop_event.is_set():
-                        return
-                    if t_blocked is None:
-                        t_blocked = time.monotonic()
-                    await asyncio.sleep(0.1)
-            if t_blocked is not None:
-                self._push_metrics(
-                    {"rollout/backpressure_s": time.monotonic() - t_blocked}
-                )
+            self._put_in_buffer(item)
+        self._rollouts_unqueued -= self.config.num_generations
+        tokens = sum(
+            len(seq.input_ids) for seqs in group.completions_sequences for seq in seqs
+        )
+        tokens /= self.config.num_generations
+        self._tokens_per_rollout = (
+            tokens
+            if not self._tokens_per_rollout
+            else 0.9 * self._tokens_per_rollout + 0.1 * tokens
+        )
 
     async def _score_group(self, group: RolloutGroup) -> list[RolloutSample]:
         self._group_rows.pop(group.group_id, None)
@@ -420,6 +358,12 @@ class AxolotlRolloutLoop(AsyncRolloutLoop):
                 ]
             )
         )
+        for name, rewards in zip(self.reward_func_names, all_rewards, strict=False):
+            if len(rewards) != len(group.completions):
+                raise ValueError(
+                    f"The reward function '{name}' returned {len(rewards)} rewards, "
+                    f"but {len(group.completions)} were expected (one per completion)."
+                )
         for env_type in self._env_reward_types:
             all_rewards.append(
                 [
@@ -434,6 +378,22 @@ class AxolotlRolloutLoop(AsyncRolloutLoop):
             [[np.nan if r is None else r for r in column] for column in all_rewards],
             dtype=float,
         ).reshape(len(all_rewards), len(group.completions))
+        num_completions = len(group.completions_ids)
+        num_distinct = len({tuple(ids) for ids in group.completions_ids})
+        self._rates["completions/duplicate_frac"][0] += num_completions - num_distinct
+        self._rates["completions/duplicate_frac"][1] += num_completions
+        for name, func_rewards in zip(
+            self.reward_func_names, rewards_per_func, strict=True
+        ):
+            func_scored = func_rewards[~np.isnan(func_rewards)]
+            if len(func_scored):
+                self._rates[f"rewards/{name}/mean"][0] += float(func_scored.sum())
+                self._rates[f"rewards/{name}/mean"][1] += len(func_scored)
+        if self.tools or any(group.tool_call_counts):
+            self._rates["tools/call_frequency"][0] += sum(group.tool_call_counts)
+            self._rates["tools/call_frequency"][1] += len(group.tool_call_counts)
+            self._rates["tools/failure_frequency"][0] += sum(group.tool_failure_counts)
+            self._rates["tools/failure_frequency"][1] += sum(group.tool_call_counts)
         if self._trainer_scored:
             return self._pending_samples(group, rewards_per_func)
         rewards, advantages = compute_group_advantages(
@@ -444,39 +404,49 @@ class AxolotlRolloutLoop(AsyncRolloutLoop):
         )
         scored_rewards = rewards[~np.isnan(rewards)]
         reward_std = float(scored_rewards.std()) if scored_rewards.size else np.nan
-        # TRL's names: `reward` over every scored completion, `reward_kept` (per
+        # TRL's names: `reward` over every scored completion, `reward_trained` (per
         # sample) over those sent to the trainer.
         zero_signal = not advantages.any()
         self._rates["reward"][0] += float(scored_rewards.sum())
         self._rates["reward"][1] += scored_rewards.size
-        self._rates["frac_reward_zero_std"][0] += zero_signal
-        self._rates["frac_reward_zero_std"][1] += 1
+        self._rates["frac_zero_std_groups"][0] += zero_signal
+        self._rates["frac_zero_std_groups"][1] += 1
+        if zero_signal and scored_rewards.size:
+            self._rates["reward_zero_std_groups"][0] += float(scored_rewards.mean())
+            self._rates["reward_zero_std_groups"][1] += 1
         if zero_signal and self._skip_zero_advantage:
             return []
 
-        tool_metrics = self._tool_metrics(group)
+        used_columns = ~np.all(np.isnan(rewards_per_func), axis=1)
+        group_std = {
+            f"rewards/{name}/group_std": float(np.nanstd(column))
+            for name, column, used in zip(
+                self.reward_func_names, rewards_per_func, used_columns, strict=True
+            )
+            if used
+        }
         samples = []
-        for i, (prompt, completion, sequences, advantage, reward, extra) in enumerate(
+        for i, (prompt, completion, sequences, advantage, reward) in enumerate(
             zip(
                 group.prompts,
                 group.completions,
                 group.completions_sequences,
                 advantages,
                 rewards,
-                tool_metrics,
                 strict=True,
             )
         ):
             metrics = {
-                "reward_kept": float(reward),
-                "reward_std": reward_std,
-                **{
-                    f"rewards/{name}": float(value)
-                    for name, value in zip(
-                        self.reward_func_names, rewards_per_func[:, i], strict=True
+                "reward_trained": float(reward),
+                "reward_group_std": reward_std,
+                **group_std,
+                SAMPLE_REWARDS: dict(
+                    zip(
+                        self.reward_func_names,
+                        rewards_per_func[:, i].tolist(),
+                        strict=True,
                     )
-                },
-                **extra,
+                ),
             }
             for seq in sequences:
                 samples.append(
@@ -489,15 +459,13 @@ class AxolotlRolloutLoop(AsyncRolloutLoop):
     def _pending_samples(
         self, group: RolloutGroup, rewards_per_func: np.ndarray
     ) -> list[RolloutSample]:
-        tool_metrics = self._tool_metrics(group)
         group_rows = sum(len(sequences) for sequences in group.completions_sequences)
         samples = []
-        for i, (prompt, completion, sequences, extra) in enumerate(
+        for i, (prompt, completion, sequences) in enumerate(
             zip(
                 group.prompts,
                 group.completions,
                 group.completions_sequences,
-                tool_metrics,
                 strict=True,
             )
         ):
@@ -508,7 +476,7 @@ class AxolotlRolloutLoop(AsyncRolloutLoop):
                     "rewards": rewards_per_func[:, i].tolist(),
                     **self._trainer_score_payload(group, i, seq),
                 }
-                metrics = {**extra, SCORE_PAYLOAD: payload}
+                metrics = {SCORE_PAYLOAD: payload}
                 samples.append(
                     self._make_sample(
                         group, prompt, completion, seq, float("nan"), metrics
@@ -533,63 +501,6 @@ class AxolotlRolloutLoop(AsyncRolloutLoop):
             group_id=group.group_id,
             metrics={**metrics, GROUP_ROWS: group_rows},
         )
-
-    @staticmethod
-    def _tool_metrics(group: RolloutGroup) -> list[dict[str, float]]:
-        if sum(group.tool_call_counts) > 0:
-            return [
-                {
-                    "tools/call_frequency": float(n_calls),
-                    "tools/failure_frequency": (n_failures / n_calls)
-                    if n_calls > 0
-                    else 0.0,
-                }
-                for n_calls, n_failures in zip(
-                    group.tool_call_counts, group.tool_failure_counts, strict=True
-                )
-            ]
-        return [{}] * len(group.completions)
-
-
-class AxolotlAsyncRolloutWorker(AsyncRolloutWorker):
-    """``AsyncRolloutWorker`` whose child process runs :class:`AxolotlRolloutLoop`,
-    or the subclass passed as ``loop_cls``."""
-
-    _loop_cls = AxolotlRolloutLoop
-
-    def __init__(
-        self, *, loop_cls: type[AxolotlRolloutLoop] | None = None, **kwargs: Any
-    ):
-        if loop_cls is not None:
-            self._loop_cls = loop_cls
-        if self._loop_cls._requires_vllm:
-            super().__init__(**kwargs)
-            return
-        # TRL refuses to build the worker without vllm installed, which the loop
-        # never imports.
-        import trl.experimental.async_grpo.async_rollout_worker as trl_worker
-
-        check = trl_worker.is_vllm_available
-        trl_worker.is_vllm_available = lambda: True
-        try:
-            super().__init__(**kwargs)
-        finally:
-            trl_worker.is_vllm_available = check
-
-    def stop(self) -> None:
-        # A child that died on its own (it raised) stays counted as a waiter on the
-        # stop event, and multiprocessing's Event.set() waits for every waiter to
-        # wake, so TRL's stop() would hang the trainer instead of re-raising.
-        process = self._process  # type: ignore[has-type]
-        if (
-            process is not None
-            and process._popen is not None
-            and not process.is_alive()
-        ):
-            process.join()
-            self._process = None
-            return
-        super().stop()
 
 
 def resolve_rollout_loop(fqn: str) -> type[AxolotlRolloutLoop]:

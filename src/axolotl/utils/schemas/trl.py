@@ -338,26 +338,31 @@ class TRLConfig(BaseModel):
     queue_maxsize: int | None = Field(
         default=None,
         json_schema_extra={
-            "description": "Async GRPO: rollout samples buffered between the rollout "
-            "worker and the trainer. TRL defaults to 1024."
+            "description": "Deprecated and ignored: async GRPO holds generation to "
+            "`max_staleness` optimizer steps of tokens instead of a bounded queue."
         },
     )
     request_timeout: int | None = Field(
         default=None,
         json_schema_extra={
-            "description": "Async GRPO: timeout in seconds of one generation request to "
-            "the rollout servers. TRL defaults to 600."
+            "description": "Deprecated and ignored: `vllm_server_timeout` bounds every "
+            "async GRPO request to the vLLM server."
         },
     )
     weight_sync_timeout: int | None = Field(
         default=None,
         json_schema_extra={
-            "description": "Async GRPO: timeout in seconds of one weight transfer to vLLM; "
-            "a transfer that does not finish raises instead of hanging. TRL defaults to "
-            "1800."
+            "description": "Deprecated and ignored: `vllm_server_timeout` bounds every "
+            "async GRPO weight sync call."
         },
     )
     heartbeat_stale_after_s: float | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": "Deprecated: use `rollout_worker_timeout`.",
+        },
+    )
+    rollout_worker_timeout: float | None = Field(
         default=None,
         json_schema_extra={
             "description": "Async GRPO: seconds without a rollout worker heartbeat after "
@@ -367,9 +372,8 @@ class TRLConfig(BaseModel):
     fork_threshold_tokens: int | None = Field(
         default=None,
         json_schema_extra={
-            "description": "Async GRPO multi-turn: a re-tokenization drift in the last "
-            "answer smaller than this many tokens is realigned as context; a larger one "
-            "forks a new training row. TRL defaults to 1024."
+            "description": "Deprecated and ignored: an async GRPO multi-turn rollout "
+            "starts a new training row at every re-tokenization drift."
         },
     )
     max_tool_calling_iterations: int | None = Field(
@@ -390,16 +394,22 @@ class TRLConfig(BaseModel):
     max_inflight_tasks: int | None = Field(
         default=None,
         json_schema_extra={
-            "description": "Async GRPO: concurrent generation requests sent to vLLM. "
-            "Defaults to max_staleness x samples per optimizer step."
+            "description": "Deprecated: use `max_concurrent_rollouts`.",
+        },
+    )
+    max_concurrent_rollouts: int | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": "Async GRPO: most rollouts in flight to the vLLM server at "
+            "once; the trainer lowers it while the server's KV cache is full. TRL "
+            "defaults to 512."
         },
     )
     token_budget: int | None = Field(
         default=None,
         json_schema_extra={
             "description": "Async GRPO: max unique tokens packed into one rank's "
-            "micro-batch. Defaults to the vLLM server's max_model_len; <= 0 packs "
-            "micro_batch_size samples per rank instead."
+            "micro-batch. Defaults to the vLLM server's max_model_len."
         },
     )
     scoring_token_budget: int | None = Field(
@@ -465,7 +475,7 @@ class TRLConfig(BaseModel):
         default=True,
         json_schema_extra={
             "description": "Async GRPO: drop samples whose advantage is zero (no learning "
-            "signal) before packing, logged as sample/dropped_zero_adv_total. With "
+            "signal) before packing, logged as sample/dropped_zero_adv_count. With "
             "rewards scored on the trainer they are taken out of the loss instead."
         },
     )

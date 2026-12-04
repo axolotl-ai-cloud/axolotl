@@ -15,10 +15,7 @@ from transformers import AttentionInterface, PreTrainedModel, TrainerCallback
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
 from transformers.masking_utils import build_selection_mask
 from transformers.trainer_utils import SaveStrategy
-from tree_recurrence.integrations.trl import (
-    ChainFixedCountBatcher,
-    hidden_layer_types,
-)
+from tree_recurrence.integrations.trl import hidden_layer_types
 
 from axolotl.core.trainers.async_grpo.config import AxolotlAsyncGRPOConfig
 from axolotl.core.trainers.async_grpo.dispatch import (
@@ -35,7 +32,6 @@ from axolotl.core.trainers.async_grpo.progress import (
     StopAwareDataset,
 )
 from axolotl.core.trainers.async_grpo.rollout import (
-    AxolotlAsyncRolloutWorker,
     AxolotlRolloutLoop,
     resolve_rollout_loop,
 )
@@ -56,9 +52,7 @@ from axolotl.core.trainers.async_grpo.trl_compat import (
     TREE_ATTENTION,
     AsyncGRPOTrainer,
     EmptyIterableDataset,
-    FixedCountBatcher,
     RolloutQueueDataset,
-    add_fused_lm_head,
     check_version,
     install_runtime_patches,
     patched_trainer_module,
@@ -145,14 +139,6 @@ def _route_qsa_tree_attention(model: PreTrainedModel, shares_prefixes: bool) -> 
     AttentionInterface.register(TREE_ATTENTION, _qsa_tree_attention)
 
 
-def _add_fused_lm_head_to_base(model, **kwargs):
-    # The fused head reads the backbone and lm_head of the transformers model, so it
-    # goes under PEFT's wrapper, as TRL places it before wrapping.
-    add_fused_lm_head(
-        model.get_base_model() if is_peft_model(model) else model, **kwargs
-    )
-
-
 class _EmptyStepCallback(TrainerCallback):
     """What an optimizer step whose micro-batches hold no trained token does.
 
@@ -172,7 +158,7 @@ class _EmptyStepCallback(TrainerCallback):
         trainer = self._trainer
         if trainer._step_trains_nothing:
             trainer.model.zero_grad(set_to_none=True)
-            trainer._metrics["train"]["batch/empty_steps_total"].append(1.0)
+            trainer._metrics["train"]["batch/empty_steps_count"].append(1.0)
         else:
             trainer._weights_updated = True
 
@@ -288,8 +274,7 @@ class AxolotlAsyncGRPOTrainer(
                 "`cispo`."
             )
         if not reward_funcs and not (
-            kwargs.get("rollout_worker")
-            or kwargs.get("environment_factory")
+            kwargs.get("environment_factory")
             or loop_cls._provides_rollout_reward
             or self._trainer_scorers
         ):
@@ -322,33 +307,22 @@ class AxolotlAsyncGRPOTrainer(
                     "loop's own reward, then the trainer-side scorers)"
                 )
 
-        replacements: dict[str, Any] = {
-            "AsyncRolloutWorker": functools.partial(
-                AxolotlAsyncRolloutWorker,
-                loop_cls=loop_cls,
-                reward_weights=args.reward_weights,
-                multi_objective_aggregation=args.multi_objective_aggregation,
-                scale_rewards=args.scale_rewards,
-                reward_num_workers=args.reward_num_workers,
-                trainer_scored=bool(self._trainer_scorers),
-                skip_zero_advantage=args.skip_zero_advantage_batches,
-                **(args.rollout_loop_kwargs or {}),
-            )
+        # TRL builds the rollout worker from these, in place of its class attributes.
+        self.loop_cls = loop_cls
+        self._rollout_loop_kwargs = {
+            "trainer_scored": bool(self._trainer_scorers),
+            **(args.rollout_loop_kwargs or {}),
         }
+        replacements: dict[str, Any] = {}
         if args.external_weight_sync:
-            if kwargs.get("weight_transfer") is not None:
-                raise ValueError(
-                    "external_weight_sync publishes weights through a plugin and "
-                    "does not take a weight_transfer."
-                )
             if args.token_budget is None:
                 # TRL would ask the vLLM server for its max_model_len.
                 raise ValueError(
                     "external_weight_sync needs token_budget (`trl.token_budget`)."
                 )
-            kwargs["weight_transfer"] = ExternalWeightTransfer()
+            replacements["WeightTransferClient"] = lambda **_: ExternalWeightTransfer()
         if args.vllm_lora_alias:
-            replacements["VLLMClient"] = functools.partial(
+            replacements["AsyncVLLMClient"] = functools.partial(
                 AliasingVLLMClient, alias=args.vllm_lora_alias
             )
         self._share_prefixes = True
@@ -365,7 +339,6 @@ class AxolotlAsyncGRPOTrainer(
             _set_tree_attention(
                 model.get_base_model() if is_peft_model(model) else model
             )
-            replacements["add_fused_lm_head"] = _add_fused_lm_head_to_base
             self._share_prefixes = packing_support(model).shares_prefixes
             if recurrent_layer_types(model.config):
                 hide_layer_types = hidden_layer_types(model)
@@ -395,7 +368,7 @@ class AxolotlAsyncGRPOTrainer(
         # Every rank holds the same `_lora_sync` decision, so all of them raise. Merged
         # sync folds the adapter into the base weights, which a quantized base can't take.
         if (
-            kwargs.get("weight_transfer") is None
+            not args.external_weight_sync
             and not self._lora_sync
             and _is_quantized(self.model)
         ):
@@ -450,6 +423,12 @@ class AxolotlAsyncGRPOTrainer(
                 else None,
             )
 
+    def _init_lora_sync(self, model) -> bool:
+        # Weights published by a plugin reach no vLLM server of the trainer's.
+        if self.args.external_weight_sync:
+            return False
+        return super()._init_lora_sync(model)
+
     def _epochs_consumed(self) -> bool:
         """Whether ``num_train_epochs`` passes over the prompts were consumed."""
         if self._epoch_stop_groups is None:
@@ -471,14 +450,13 @@ class AxolotlAsyncGRPOTrainer(
             else None
         )
         if not self._trainer_scorers:
-            token_batcher, count_batcher = (
-                (FreshTokenBudgetBatcher, FixedCountBatcher)
+            token_batcher = (
+                FreshTokenBudgetBatcher
                 if self._share_prefixes
-                else (FreshChainTokenBudgetBatcher, ChainFixedCountBatcher)
+                else FreshChainTokenBudgetBatcher
             )
             replacements: dict[str, Any] = {
                 "TokenBudgetBatcher": _stop_aware(token_batcher),
-                "FixedCountBatcher": _stop_aware(count_batcher),
                 "DataCollatorForRollout": functools.partial(
                     TraceCollator,
                     recorder=self._trace_recorder,
@@ -495,9 +473,10 @@ class AxolotlAsyncGRPOTrainer(
                 rollout_queue=self.rollout_queue,
                 model_version_fn=lambda: self.model_version,
                 check_health_fn=self.rollout_worker.check_health,
-                stale_after_s=self.args.heartbeat_stale_after_s,
+                stale_after_s=self.args.rollout_worker_timeout,
                 metrics=self._metrics["train"],
                 dropped_groups=self._dropped_groups,
+                token_allowance=self.rollout_worker.token_allowance,
                 max_staleness=self.args.max_staleness,
                 report_to=self.args.report_to,
             )
@@ -509,6 +488,14 @@ class AxolotlAsyncGRPOTrainer(
                     "token_budget unset; defaulting to vLLM max_model_len="
                     f"{self.args.token_budget}"
                 )
+            # TRL's generation allowance: max_staleness steps of tokens ahead.
+            dataset.lookahead_tokens = (
+                max(self.args.max_staleness, 1)
+                * steps
+                * num_processes
+                * self.args.token_budget
+            )
+            self.rollout_worker.token_allowance.value = dataset.lookahead_tokens
             check_step_capacity(
                 group_rows=self.args.num_generations,
                 steps=steps,

@@ -17,6 +17,8 @@ import pytest
 from aiohttp import web
 from datasets import Dataset
 
+from axolotl.core.trainers.async_grpo.config import AxolotlAsyncGRPOConfig
+from axolotl.core.trainers.async_grpo.rollout import SAMPLE_REWARDS
 from axolotl.integrations.nemo_gym.rewards import NemoGymVerifyReward
 from axolotl.integrations.nemo_gym.rollout import (
     NemoGymRolloutLoop,
@@ -87,22 +89,48 @@ class _Tokenizer:
     pad_token_id = EOS
 
 
-def nemo_gym_loop(rows, **kwargs):
-    kwargs.setdefault("agent_servers", {"unused": "http://127.0.0.1:1"})
-    kwargs.setdefault("reward_funcs", [])
+def nemo_gym_loop(
+    rows,
+    agent_servers=None,
+    reward_funcs=(),
+    num_generations=2,
+    max_completion_length=256,
+    **config,
+):
+    args = AxolotlAsyncGRPOConfig(
+        output_dir="unused",
+        use_cpu=True,
+        report_to=[],
+        num_generations=num_generations,
+        max_completion_length=max_completion_length,
+        # No vLLM server answers: TRL's KV capacity probes give up at once.
+        vllm_server_base_url="http://127.0.0.1:1",
+        **config,
+    )
     return NemoGymRolloutLoop(
+        args,
+        agent_servers=agent_servers or {"unused": "http://127.0.0.1:1"},
         model_name="m",
         dataset=Dataset.from_list(rows),
+        reward_funcs=list(reward_funcs),
         processing_class=_Tokenizer(),
         eos_token_ids=[EOS],
         rollout_buffer=queue.Queue(),
         model_version_value=mp.Value("i", 0),
+        token_allowance=mp.Value("q", 1 << 40),
         heartbeat_value=mp.Value("d", 0.0),
         failed_event=mp.Event(),
         exception_info_queue=mp.Queue(),
         metrics_queue=mp.Queue(),
-        **kwargs,
     )
+
+
+def _drain(metrics_queue):
+    pushed = []
+    with contextlib.suppress(queue.Empty):
+        while True:
+            pushed.append(metrics_queue.get(timeout=0.5))
+    return pushed
 
 
 @pytest.fixture(autouse=True)
@@ -212,7 +240,7 @@ class TestNemoGymRolloutLoop:
             return run
 
         loop = nemo_gym_loop(
-            [row("a"), row("b")], num_generations=2, max_inflight_tasks=2
+            [row("a"), row("b")], num_generations=2, max_concurrent_rollouts=2
         )
 
         async def drive():
@@ -238,8 +266,12 @@ class TestNemoGymRolloutLoop:
             by_group.setdefault(sample.group_id, []).append(sample)
 
         # Group 0 went to agent a, group 1 to agent b.
-        assert {s.metrics["rewards/nemo_gym"] for s in by_group[0]} <= {1.0, 2.0, 3.0}
-        assert {s.metrics["rewards/nemo_gym"] for s in by_group[1]} >= {10.0}
+        assert {s.metrics[SAMPLE_REWARDS]["nemo_gym"] for s in by_group[0]} <= {
+            1.0,
+            2.0,
+            3.0,
+        }
+        assert {s.metrics[SAMPLE_REWARDS]["nemo_gym"] for s in by_group[1]} >= {10.0}
         for group in by_group.values():
             assert sorted(s.advantage for s in group) == pytest.approx([-1.0, 1.0])
 
@@ -253,12 +285,21 @@ class TestNemoGymRolloutLoop:
         np.testing.assert_allclose(
             sample.old_log_probs, [0, 0, 0, -0.1, -0.2, 0, 0, -0.3, -0.4]
         )
-        assert sample.metrics["tools/call_frequency"] == 1.0
+        calls, rollouts = np.sum(
+            [
+                pushed["tools/call_frequency"]
+                for pushed in _drain(loop._metrics_queue)
+                if "tools/call_frequency" in pushed
+            ],
+            axis=0,
+        )
+        assert calls == rollouts > 0
         assert sample.completion[-1] == {"role": "assistant", "content": "It is sunny."}
 
         bodies = [body for name in seen for body, _ in seen[name]]
         assert all(
-            body["responses_create_params"]["max_output_tokens"] == loop.max_tokens
+            body["responses_create_params"]["max_output_tokens"]
+            == loop.config.max_completion_length
             for body in bodies
         )
         # Every rollout is its own agent session.
@@ -274,7 +315,7 @@ class TestNemoGymRolloutLoop:
                 loop._agent_servers = {"a": url}
                 loop._agent_session = session
                 loop._group_rows[0] = row("a")
-                return await loop._generate_one(PROMPT, {}, [], group_id=0)
+                return await loop.generate_one(PROMPT, [], group_id=0)
 
         return loop._loop.run_until_complete(go())
 
@@ -283,8 +324,8 @@ class TestNemoGymRolloutLoop:
             return web.Response(status=500, text="agent crashed")
 
         loop = nemo_gym_loop([row("a")])
-        assert self._generate_one(loop, broken) == loop._UNSCORABLE
-        assert loop._counters["nemo_gym/run_failure_total"] == 1
+        assert not self._generate_one(loop, broken).turns
+        assert loop._counters["nemo_gym/run_failure_count"] == 1
 
     @pytest.mark.parametrize(
         "reply",
@@ -299,8 +340,8 @@ class TestNemoGymRolloutLoop:
             return reply
 
         loop = nemo_gym_loop([row("a")])
-        assert self._generate_one(loop, agent) == loop._UNSCORABLE
-        assert loop._counters["nemo_gym/run_failure_total"] == 1
+        assert not self._generate_one(loop, agent).turns
+        assert loop._counters["nemo_gym/run_failure_count"] == 1
 
     def test_non_numeric_reward_is_unscored(self):
         async def agent(request):
@@ -309,7 +350,7 @@ class TestNemoGymRolloutLoop:
             )
 
         loop = nemo_gym_loop([row("a")])
-        assert self._generate_one(loop, agent)[-1] is None
+        assert self._generate_one(loop, agent).reward is None
 
     def test_missing_token_information_stops_the_worker(self):
         async def no_tokens(request):

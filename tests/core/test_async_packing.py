@@ -8,20 +8,21 @@ import numpy as np
 import pytest
 import torch
 from async_test_utils import (
-    StubTransfer,
     StubWorker,
     assert_tree_rows_match_alone,
     branching_samples,
+    constant_reward,
     reference_tree_attention,
+    row_budget,
+    stub_trl,
 )
 from tree_recurrence import Support, uninstall
 from tree_recurrence.integrations.trl import ChainRow, tree_kwargs_from_batch
-from trl.experimental.async_grpo.async_grpo_trainer import (
-    AsyncGRPOTrainer,
+from trl.trainer.async_grpo_trainer import (
     DataCollatorForRollout,
+    RolloutSample,
+    TreeRow,
 )
-from trl.experimental.async_grpo.async_rollout_worker import RolloutSample
-from trl.experimental.async_grpo.packing import TreeRow
 
 from axolotl.core.trainers.async_grpo.config import AxolotlAsyncGRPOConfig
 from axolotl.core.trainers.async_grpo.scoring import (
@@ -89,7 +90,7 @@ def tree_hooks(monkeypatch):
     attention stands in for FA3 (tests/e2e/kernels/test_trl_tree_gdn.py runs TRL's).
     """
     from transformers.models.qwen3_5 import modeling_qwen3_5
-    from trl.experimental.async_grpo import packing
+    from trl.trainer import async_grpo_trainer as packing
 
     from axolotl.monkeypatch.models import tree_packing
 
@@ -112,15 +113,12 @@ def tree_hooks(monkeypatch):
 
 @pytest.mark.parametrize("row_cls", [TreeRow, ChainRow, ScoredRow, ScoredChainRow])
 def test_rows_collate_to_the_inputs_trl_reads(row_cls):
-    """Every row type packs, through TRL's collator, to exactly the columns TRL's
-    trainer keeps, and its padded tree reads back whole."""
-    trainer = types.SimpleNamespace(_signature_columns=None)
-    AsyncGRPOTrainer._set_signature_columns_if_needed(trainer)
+    """Every row type packs through TRL's collator, and its padded tree reads back
+    whole."""
     rows = [row_cls(), row_cls()]
     for i, sample in enumerate(branching_samples()):
         rows[i % 2].add({**sample, "metrics": {}})
     batch = DataCollatorForRollout(pad_token_id=0, num_processes=2)([rows])
-    assert set(batch) == set(trainer._signature_columns)
     for rank, row in enumerate(rows):
         packed = row.pack()
         tree = tree_kwargs_from_batch({k: v[rank : rank + 1] for k, v in batch.items()})
@@ -161,7 +159,7 @@ class TestPackingSupport:
         assert support.owners == {"Qwen3_5GatedDeltaNet": "tree_recurrence"}
 
     def test_gated_delta_nets_run_trls_tree_kernels(self, monkeypatch):
-        """TRL's patch_tree_gdn takes the transformers model, whose class names the
+        """TRL's patch_tree_recurrent takes the transformers model, whose class names the
         modeling module it patches, not the PEFT wrapper axolotl trains."""
         from peft import LoraConfig, get_peft_model
 
@@ -256,7 +254,7 @@ def test_trains_hybrid_model_on_cpu(
     from datasets import Dataset
     from peft import LoraConfig, get_peft_model
     from transformers import AutoTokenizer
-    from trl.experimental.async_grpo import async_grpo_trainer
+    from trl.trainer import async_grpo_trainer
 
     from axolotl.core.trainers.async_grpo import trainer as async_trainer
 
@@ -315,22 +313,21 @@ def test_trains_hybrid_model_on_cpu(
         learning_rate=1e-3,
         bf16=False,
         use_cpu=True,
-        token_budget=0,
+        token_budget=row_budget(samples, 4, share_prefixes=routes_trie),
         report_to=[],
         save_strategy="no",
         gradient_checkpointing=False,
         # The stub rollouts record no sampler top log-probs to center over.
         loss_type="dapo",
     )
-    trainer = AxolotlAsyncGRPOTrainer(
-        model,
-        reward_funcs=[],
-        args=args,
-        train_dataset=Dataset.from_dict({"prompt": [prompt] * 16}),
-        processing_class=tokenizer,
-        rollout_worker=StubWorker(samples),
-        weight_transfer=StubTransfer(),
-    )
+    with stub_trl(StubWorker(samples)):
+        trainer = AxolotlAsyncGRPOTrainer(
+            model,
+            reward_funcs=[constant_reward],
+            args=args,
+            train_dataset=Dataset.from_dict({"prompt": [prompt] * 16}),
+            processing_class=tokenizer,
+        )
     assert trainer._share_prefixes is routes_trie
     text_config = trainer.model.get_base_model().config.get_text_config()
     assert text_config.layer_types == layer_types

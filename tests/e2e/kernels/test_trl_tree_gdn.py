@@ -1,4 +1,4 @@
-"""GPU check: Gated DeltaNet trees run on TRL's Triton kernels (``patch_tree_gdn``),
+"""GPU check: Gated DeltaNet trees run on TRL's Triton kernels (``patch_tree_recurrent``),
 which async GRPO's packing picks, score every sample as it scores alone.
 
 TRL's own TestTreePackingParity checks those kernels' parity on its Qwen3.5 models,
@@ -24,7 +24,7 @@ def tiny_qwen3_5(monkeypatch):
         Qwen3_5TextConfig,
     )
     from transformers.masking_utils import AttentionMaskInterface
-    from trl.experimental.async_grpo import packing
+    from trl.trainer import async_grpo_trainer as packing
 
     from tests.core.async_test_utils import reference_tree_attention
 

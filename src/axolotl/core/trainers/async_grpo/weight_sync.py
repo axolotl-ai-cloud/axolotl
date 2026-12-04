@@ -23,7 +23,7 @@ from torch.distributed.tensor import DTensor
 
 from axolotl.core.trainers.async_grpo.trl_compat import (
     AsyncGRPOTrainer,
-    VLLMClient,
+    AsyncVLLMClient,
     iter_vllm_named_params,
     save_lora_adapter,
 )
@@ -45,8 +45,8 @@ UNPUBLISHED_VERSION = -1
 
 
 class ExternalWeightTransfer:
-    """TRL's ``weight_transfer`` when a plugin publishes the weights: TRL then neither
-    probes the vLLM server nor builds an NCCL group."""
+    """TRL's ``WeightTransferClient`` when a plugin publishes the weights: no NCCL
+    group is built and no vLLM server is reached."""
 
     def init_weight_transfer(self) -> None:
         pass
@@ -64,7 +64,7 @@ class ExternalWeightTransfer:
         pass
 
 
-class AliasingVLLMClient(VLLMClient):
+class AliasingVLLMClient(AsyncVLLMClient):
     """TRL's vLLM client that also loads every synced adapter under ``alias``.
 
     vLLM keys its prefix cache on the adapter name, which the alias keeps across
@@ -76,21 +76,19 @@ class AliasingVLLMClient(VLLMClient):
         super().__init__(*args, **kwargs)
         self.alias = alias
 
-    def pause(self, timeout: int = 1800) -> None:
+    def pause(self) -> None:
         response = requests.post(
-            f"{self.server_url}/pause", params={"mode": "wait"}, timeout=timeout
+            f"{self.server_url}/pause", params={"mode": "wait"}, timeout=self.timeout
         )
         if response.status_code != 200:
             raise RuntimeError(
                 f"Pausing vLLM failed: {response.status_code}, {response.text}"
             )
 
-    def load_lora_adapter(
-        self, lora_name: str, lora_path: str, timeout: int = 1800
-    ) -> None:
-        super().load_lora_adapter(lora_name, lora_path, timeout)
-        self.unload_lora_adapter(self.alias, timeout)
-        super().load_lora_adapter(self.alias, lora_path, timeout)
+    def load_lora_adapter(self, lora_name: str, lora_path: str) -> None:
+        super().load_lora_adapter(lora_name, lora_path)
+        self.unload_lora_adapter(self.alias)
+        super().load_lora_adapter(self.alias, lora_path)
 
 
 def _full(tensor: torch.Tensor) -> torch.Tensor:
@@ -219,7 +217,7 @@ class WeightSyncMixin(LoraMergeCheckMixin, AsyncGRPOTrainer):
             return
         if not self._weights_updated:
             # Only steps that trained nothing since the last sync: same policy.
-            self._metrics["train"]["perf/weight_sync_skipped_total"].append(1.0)
+            self._metrics["train"]["perf/weight_sync_skipped_count"].append(1.0)
             return
         super()._sync_weight()
         self._weights_updated = False

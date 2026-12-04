@@ -14,25 +14,13 @@ from importlib.metadata import version
 
 import numpy as np
 import pytest
-from tree_recurrence.integrations.trl import (
-    ChainFixedCountBatcher,
-    ChainRow,
-    ChainTokenBudgetBatcher,
-)
-from trl.experimental.async_grpo import (
-    async_grpo_config,
-    async_grpo_trainer,
-    async_rollout_worker,
-    packing,
-)
+from tree_recurrence.integrations.trl import ChainRow, ChainTokenBudgetBatcher
+from trl.trainer import async_grpo_config, async_grpo_trainer
 
 from axolotl.core.trainers.async_grpo import trl_compat
 from axolotl.core.trainers.async_grpo.loss import AsyncGRPOLossMixin
 from axolotl.core.trainers.async_grpo.progress import ProgressCollator
-from axolotl.core.trainers.async_grpo.rollout import (
-    AxolotlAsyncRolloutWorker,
-    AxolotlRolloutLoop,
-)
+from axolotl.core.trainers.async_grpo.rollout import AxolotlRolloutLoop
 from axolotl.core.trainers.async_grpo.scoring import ScoredRow, ScoringCollator
 from axolotl.core.trainers.async_grpo.traces import TraceCollator
 from axolotl.core.trainers.async_grpo.trainer import (
@@ -45,6 +33,7 @@ from axolotl.core.trainers.async_grpo.weight_sync import (
 )
 from axolotl.core.trainers.ebft.async_rollout import EBFTRolloutLoop
 from axolotl.core.trainers.ebft.async_trainer import AxolotlAsyncEBFTTrainer
+from axolotl.integrations.coreweave.async_rollouts import CoreWeaveRolloutLoop
 from axolotl.integrations.nemo_gym.rollout import NemoGymRolloutLoop
 
 SUBCLASSES = [
@@ -56,57 +45,59 @@ SUBCLASSES = [
     AxolotlRolloutLoop,
     EBFTRolloutLoop,
     NemoGymRolloutLoop,
-    AxolotlAsyncRolloutWorker,
+    CoreWeaveRolloutLoop,
     AliasingVLLMClient,
     ChainTokenBudgetBatcher,
-    ChainFixedCountBatcher,
     ChainRow,
     ScoredRow,
     ProgressCollator,
     TraceCollator,
     ScoringCollator,
 ]
-MODULES = [async_grpo_trainer, async_rollout_worker, packing, async_grpo_config]
+MODULES = [async_grpo_trainer, async_grpo_config]
 
 # trl_compat.TRL_VERSION
 PINNED = {
-    "AsyncGRPOConfig": "fc3de21d45c452db",
-    "AsyncGRPOTrainer.__init__": "b98bc915b48e7e27",
+    "AsyncGRPOConfig": "50a532c4ceb1804f",
+    "AsyncGRPOTrainer.__init__": "f81b1bc210ededf2",
+    "AsyncGRPOTrainer._init_lora_sync": "4a96cd4535e97ad8",
+    "AsyncGRPOTrainer._log_step_metrics": "bd50e6f1727bd34d",
     "AsyncGRPOTrainer._save": "229a019392be9240",
-    "AsyncGRPOTrainer._save_checkpoint": "f4a6cb4b24d243a5",
-    "AsyncGRPOTrainer._streaming_iter": "56159bc6237badc9",
-    "AsyncGRPOTrainer._sync_weight": "38e9a8cb3b240a06",
+    "AsyncGRPOTrainer._save_checkpoint": "447abc240edbe8e6",
+    "AsyncGRPOTrainer._streaming_iter": "e8c6a546b42506ae",
+    "AsyncGRPOTrainer._sync_weight": "1052443629532d49",
     "AsyncGRPOTrainer._sync_weight_lora": "4a4ad08eb92eaf64",
-    "AsyncGRPOTrainer._sync_weight_merged": "e0a40ea9e210ca13",
-    "AsyncGRPOTrainer.compute_loss": "f348e6e2d8d38464",
-    "AsyncGRPOTrainer.get_train_dataloader": "3c076f697f5cc25f",
-    "AsyncRolloutWorker.__init__": "4421bac6f1128f93",
-    "AsyncRolloutWorker.stop": "e53629230ba4d6eb",
-    "DataCollatorForRollout": "81d58e95ce95c44d",
+    "AsyncGRPOTrainer._sync_weight_merged": "51eee73a3909fc57",
+    "AsyncGRPOTrainer.compute_loss": "b6cd1422b28cdd74",
+    "AsyncGRPOTrainer.get_train_dataloader": "f43aa2b1aa53fed6",
+    "AsyncRolloutLoop.__init__": "2415c4ce10fe88b7",
+    "AsyncRolloutLoop._calculate_rewards": "9a6b5ec67361b983",
+    "AsyncRolloutLoop._post": "c0e78f72e3fdcadf",
+    "AsyncRolloutLoop._repeat_iterator": "03f7da5b65433e9f",
+    "AsyncRolloutLoop._request_model": "92319ae3e3a5fdc6",
+    "AsyncRolloutLoop._run": "f02bdac95dc7ca4b",
+    "AsyncRolloutLoop._run_loops": "87ce4320c151ffe0",
+    "AsyncRolloutLoop._score_group": "15744736c1b587fc",
+    "AsyncRolloutLoop._score_loop": "89c6e164eaf9056f",
+    "AsyncRolloutLoop.close": "62669971de5a6980",
+    "AsyncRolloutLoop.generate_one": "e3f9cf5a0d1f9311",
+    "AsyncRolloutLoop.generate_one_turn": "1f2407a3b7dbb92a",
+    "AsyncRolloutLoop.setup": "9a68143144337503",
+    "AsyncVLLMClient.__init__": "875d9a74f53b0785",
+    "AsyncVLLMClient.load_lora_adapter": "0e51ce7cce71a87f",
+    "AsyncVLLMClient.pause": "66d1e0fd64916c6b",
+    "DataCollatorForRollout": "a6654b9944ee8d9a",
     "DataCollatorForRollout.torch_call": "e0766397b240d9b0",
-    "FixedCountBatcher.__iter__": "121e176022912d3b",
-    "RolloutQueueDataset.__iter__": "e6a367f784f21535",
-    "TokenBudgetBatcher.__iter__": "f2321cfe667f9b41",
-    "TreeRow.__init__": "cb6cc1d22b4a45c8",
-    "TreeRow.add": "59d788cfc6cfe1fd",
-    "TreeRow.fits": "e5f4e79d5fdfcab6",
-    "TreeRow.pack": "7b3ac0234db5fa67",
-    "VLLMClient.__init__": "5e9e16c61d8281cc",
-    "VLLMClient.load_lora_adapter": "1651c8d0459f3653",
-    "VLLMClient.pause": "813e1c184e025b99",
-    "_AsyncRolloutLoop.__init__": "7d5fded881cc9fb8",
-    "_AsyncRolloutLoop._generate_one": "625ec24da81a925b",
-    "_AsyncRolloutLoop._repeat_iterator": "ed97bff71aee925b",
-    "_AsyncRolloutLoop._run_loops": "c449fe01077c1213",
-    "_AsyncRolloutLoop._score_group": "92436e88dd9204cb",
-    "_AsyncRolloutLoop._score_loop": "cd1374e69466bbca",
-    "_AsyncRolloutLoop.run": "5010a1b9cf1080c7",
+    "RolloutQueueDataset.__iter__": "a2fbe17d173c1d9f",
+    "TokenBudgetBatcher.__iter__": "f4943867e92c40a2",
+    "TreeRow.__init__": "aef818412eb462bd",
+    "TreeRow._walk": "07c06e102ed86864",
+    "TreeRow.pack": "87cbc40e1ffe0a22",
     "_EpochStopCallback.on_step_end": "a37516578484ff62",
     "_TrainBeginCallback.on_train_begin": "f48592a42d916d12",
-    "_chain_to_sequences": "8689016fef7adf3a",
-    "_flash_attn": "3476fb91552cfc9a",
-    "_iter_vllm_named_params": "7df575a1c1116a8d",
-    "compute_flops_per_token": "c24cff3a04b72fdb",
+    "_chain_to_sequences": "833043e2c53feb0b",
+    "_flash_attn": "9da541a7cabff51e",
+    "_iter_vllm_named_params": "596ffac8f4c0018e",
     "save_lora_adapter": "d41565a2df3e71d8",
     "unpad_tree": "3b6494c466c51966",
 }
@@ -137,10 +128,7 @@ def _function(obj):
 
 
 # TRL's functions as they were before install_runtime_patches replaced them.
-PATCHED = {
-    "_flash_attn": trl_compat._trl_flash_attn,
-    "compute_flops_per_token": trl_compat._trl_flops_per_token,
-}
+PATCHED = {"_flash_attn": trl_compat._trl_flash_attn}
 
 
 def _resolve(path):
@@ -215,10 +203,8 @@ def test_upstream_sources_ignore_installed_patches():
 def test_runtime_patches_wrap_trls_own_functions():
     trl_compat.install_runtime_patches()
     trl_compat.install_runtime_patches()
-    assert packing._flash_attn is trl_compat.tree_flash_attn
-    assert async_grpo_trainer.compute_flops_per_token is trl_compat.flops_per_token
+    assert async_grpo_trainer._flash_attn is trl_compat.tree_flash_attn
     assert trl_compat._trl_flash_attn is not trl_compat.tree_flash_attn
-    assert trl_compat._trl_flops_per_token is not trl_compat.flops_per_token
 
 
 def test_sampler_fields_pad_the_top_tokens():

@@ -1,12 +1,12 @@
 """Everything axolotl's async GRPO takes from TRL, in one place.
 
-Async GRPO extends ``trl.experimental.async_grpo``, an experimental API with no
-stability promise: it subclasses TRL's trainer, rollout loop, batchers and
-collator, imports private names, swaps module globals while TRL builds its trainer
-and dataloader, and replaces two module functions for good. All of it goes through
-this module, so a TRL upgrade starts here and with ``tests/core/test_trl_compat.py``,
-which pins the source of every TRL function axolotl overrides or copies and fails,
-naming the function, when an upgrade changes one.
+Async GRPO extends TRL's ``AsyncGRPOTrainer`` (``trl.trainer.async_grpo_trainer``):
+it subclasses TRL's trainer, rollout loop, batcher and collator, imports private
+names, swaps module globals while TRL builds its trainer and dataloader, and
+replaces one module function for good. All of it goes through this module, so a TRL
+upgrade starts here and with ``tests/core/test_trl_compat.py``, which pins the
+source of every TRL function axolotl overrides or copies and fails, naming the
+function, when an upgrade changes one.
 """
 
 from __future__ import annotations
@@ -21,40 +21,30 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F
+from trl import AsyncGRPOConfig, AsyncGRPOTrainer
 from trl.chat_template_utils import add_response_schema
-from trl.experimental.async_grpo import (
-    async_grpo_trainer as trainer_module,
-    packing as packing_module,
-)
-from trl.experimental.async_grpo.async_grpo_config import AsyncGRPOConfig
-from trl.experimental.async_grpo.async_grpo_trainer import (
-    AsyncGRPOTrainer,
+from trl.generation.async_vllm_client import AsyncVLLMClient
+from trl.trainer import async_grpo_trainer as trainer_module
+from trl.trainer.async_grpo_trainer import (
+    TREE_ATTENTION,
+    AsyncRolloutLoop,
     DataCollatorForRollout,
-    FixedCountBatcher,
+    Rollout,
+    RolloutGroup,
     RolloutQueueDataset,
+    RolloutSample,
     TokenBudgetBatcher,
+    TrainingSequence,
+    TreeRow,
+    TurnRecord,
+    _chain_to_sequences as chain_to_sequences,
     _EmptyIterableDataset as EmptyIterableDataset,
     _iter_vllm_named_params as iter_vllm_named_params,
-    save_lora_adapter,
-)
-from trl.experimental.async_grpo.async_rollout_worker import (
-    AsyncRolloutWorker,
-    RolloutGroup,
-    RolloutSample,
-    TrainingSequence,
-    TurnRecord,
-    _AsyncRolloutLoop as AsyncRolloutLoop,
-    _chain_to_sequences as chain_to_sequences,
-)
-from trl.experimental.async_grpo.packing import (
-    TREE_ATTENTION,
-    TreeRow,
     register_tree_attention,
+    save_lora_adapter,
     tree_attention,
 )
-from trl.experimental.async_grpo.vllm_client import VLLMClient
 from trl.trainer.utils import (
-    add_fused_lm_head,
     is_async_callable,
     nanmax,
     nanmin,
@@ -67,14 +57,32 @@ from axolotl.utils.logging import get_logger
 LOG = get_logger(__name__)
 
 # The release the overrides and copies below were written against (pyproject's pin).
-TRL_VERSION = "1.17.1"
+TRL_VERSION = "1.19.0"
 
 # TRL code axolotl copies, re-implements or feeds rather than subclasses; the drift
 # test pins these besides every TRL method an axolotl subclass overrides.
 UPSTREAM = {
+    "AsyncGRPOTrainer.__init__": "built with axolotl's model, loop_cls, loop kwargs "
+    "and module-global swaps (AsyncVLLMClient, WeightTransferClient)",
     "AsyncGRPOTrainer.compute_loss": "copied into AsyncGRPOLossMixin, with the "
     "loss behind loss_type",
-    "TreeRow.pack": "packs ChainRow and ScoredRow rows; compute_loss reads its keys",
+    "AsyncGRPOTrainer.get_train_dataloader": "its RolloutQueueDataset and token "
+    "allowance set-up is repeated for the trainer-scored StepPlanner",
+    "AsyncGRPOTrainer._log_step_metrics": "refills the token allowance that "
+    "RolloutQueueDataset spends, which the StepPlanner path shares",
+    "AsyncRolloutLoop.__init__": "AxolotlRolloutLoop sets the parser state TRL reads",
+    "AsyncRolloutLoop._calculate_rewards": "re-implemented by AxolotlRolloutLoop."
+    "_score_group, with the reward process pool and rollout-reward column",
+    "AsyncRolloutLoop._score_group": "re-implemented by AxolotlRolloutLoop with "
+    "reward weights, aggregation, scale_rewards and trainer-side scoring",
+    "AsyncRolloutLoop._score_loop": "re-implemented by AxolotlRolloutLoop with "
+    "concurrent scoring; it keeps TRL's token-allowance accounting",
+    "AsyncRolloutLoop._repeat_iterator": "AxolotlRolloutLoop records each group's row",
+    "AsyncRolloutLoop.generate_one_turn": "EBFT's loop copies its request with a "
+    "per-prompt budget",
+    "TreeRow.pack": "packs ChainRow and ScoredRow rows; compute_loss reads its keys; "
+    "pack_sequences reads its layout",
+    "TreeRow._walk": "ChainRow overrides it so no sample shares a token",
     "unpad_tree": "re-implemented by tree-recurrence's tree_kwargs_from_batch, "
     "which compute_loss reads the packed tree with",
     "AsyncGRPOConfig": "its defaults are mirrored in axolotl's validation "
@@ -96,7 +104,6 @@ UPSTREAM = {
     "save_lora_adapter": "retiring an adapter relinks the adapter_model.safetensors "
     "it writes",
     "_flash_attn": "replaced by tree_flash_attn",
-    "compute_flops_per_token": "wrapped by flops_per_token",  # nosec B105
     "_chain_to_sequences": "used by NeMo Gym's rollout loop",
 }
 
@@ -105,7 +112,7 @@ def check_version() -> None:
     installed = version("trl")
     if installed != TRL_VERSION:
         LOG.warning_once(
-            f"Async GRPO extends trl {TRL_VERSION}'s experimental AsyncGRPOTrainer; "
+            f"Async GRPO extends trl {TRL_VERSION}'s AsyncGRPOTrainer; "
             f"trl {installed} is installed. Re-check "
             "axolotl/core/trainers/async_grpo/trl_compat.py before trusting a run."
         )
@@ -167,49 +174,17 @@ def patched_trainer_module(**replacements):
             setattr(trainer_module, name, value)
 
 
-_trl_flash_attn = packing_module._flash_attn
-_trl_flops_per_token = trainer_module.compute_flops_per_token
+_trl_flash_attn = trainer_module._flash_attn
 
 
 def install_runtime_patches() -> None:
-    """Replace the two TRL functions read at forward and logging time.
+    """Replace TRL's tree attention kernel loader, read at forward time.
 
-    Unlike the swaps in ``patched_trainer_module``, these stay installed: TRL
-    looks them up while training, not while building the trainer. Both fall back
-    to TRL's own, so installing them twice, or for TRL's own trainer, is harmless.
+    Unlike the swaps in ``patched_trainer_module``, this stays installed: TRL looks
+    it up while training, not while building the trainer. It falls back to TRL's
+    own, so installing it twice, or for TRL's own trainer, is harmless.
     """
-    packing_module._flash_attn = tree_flash_attn
-    trainer_module.compute_flops_per_token = flops_per_token
-
-
-def flops_per_token(config, seq_len: int) -> int:
-    """TRL's per-token FLOPs estimate (for its MFU metrics), dense where it cannot
-    read a MoE config.
-
-    TRL treats any config with ``num_experts_per_tok`` as Qwen-MoE-like and reads
-    ``decoder_sparse_step``; hybrids such as Nemotron-H have the one without the
-    other, which crashed the first step's metrics.
-    """
-    try:
-        return _trl_flops_per_token(config, seq_len)
-    except AttributeError as err:
-        LOG.warning_once(
-            f"MFU uses a dense estimate: TRL cannot read {type(config).__name__}'s "
-            f"MoE layout ({err})"
-        )
-        return _trl_flops_per_token(_DenseView(config), seq_len)
-
-
-class _DenseView:
-    """``config`` read as a dense model (configs are strict dataclasses)."""
-
-    num_experts_per_tok = None
-
-    def __init__(self, config):
-        self._config = config
-
-    def __getattr__(self, name):
-        return getattr(self._config, name)
+    trainer_module._flash_attn = tree_flash_attn
 
 
 @functools.cache
@@ -312,10 +287,10 @@ __all__ = [
     "AsyncGRPOConfig",
     "AsyncGRPOTrainer",
     "AsyncRolloutLoop",
-    "AsyncRolloutWorker",
+    "AsyncVLLMClient",
     "DataCollatorForRollout",
     "EmptyIterableDataset",
-    "FixedCountBatcher",
+    "Rollout",
     "RolloutGroup",
     "RolloutQueueDataset",
     "RolloutSample",
@@ -323,18 +298,14 @@ __all__ = [
     "TrainingSequence",
     "TreeRow",
     "TurnRecord",
-    "VLLMClient",
-    "add_fused_lm_head",
     "add_response_schema",
     "chain_to_sequences",
     "check_version",
-    "flops_per_token",
     "install_runtime_patches",
     "is_async_callable",
     "iter_vllm_named_params",
     "nanmax",
     "nanmin",
-    "packing_module",
     "pad",
     "patched_trainer_module",
     "print_prompt_completions_sample",

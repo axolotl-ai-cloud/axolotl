@@ -246,7 +246,7 @@ def _max_loras(cfg) -> int:
     async_grpo = bool(trl and trl.async_prefetch) and cfg.rl in ("grpo", "gdpo", "ebft")
     if not async_grpo:
         return VllmServeArguments.max_loras
-    from trl.experimental.async_grpo.async_grpo_config import AsyncGRPOConfig
+    from trl import AsyncGRPOConfig
 
     max_staleness = trl.max_staleness
     if max_staleness is None:

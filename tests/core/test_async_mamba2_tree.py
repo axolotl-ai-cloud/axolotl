@@ -147,7 +147,7 @@ def mamba2_family(request, monkeypatch):
     """A tiny model of one family following trees through tree-recurrence's hooks
     over reference kernels, as async GRPO loads it (axolotl's packing patches off);
     returns it and the token count of every scan call."""
-    from trl.experimental.async_grpo import packing
+    from trl.trainer import async_grpo_trainer as packing
 
     model_type = request.param
     classes, causal_lm, config_kwargs = FAMILIES[model_type]

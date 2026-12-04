@@ -22,7 +22,12 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from accelerate.state import PartialState
-from async_test_utils import StubTransfer, StubWorker, reference_tree_attention
+from async_test_utils import (
+    StubTransfer,
+    StubWorker,
+    reference_tree_attention,
+    stub_trl,
+)
 from datasets import Dataset
 from peft import LoraConfig, get_peft_model
 from test_async_scoring import (
@@ -35,7 +40,7 @@ from test_async_scoring import (
     tiny_model,
 )
 from transformers import AutoTokenizer
-from trl.experimental.async_grpo import async_grpo_trainer, packing
+from trl.trainer import async_grpo_trainer, async_grpo_trainer as packing
 
 from axolotl.core.trainers.ebft.async_trainer import (
     AxolotlAsyncEBFTConfig,
@@ -120,7 +125,7 @@ def main(output_dir):
         learning_rate=1e-3,
         bf16=False,
         use_cpu=True,
-        token_budget=0,
+        token_budget=64,
         scoring_token_budget=12,
         mask_truncated_completions=True,
         report_to=[],
@@ -132,14 +137,13 @@ def main(output_dir):
         ebft_diversity_coef=0.5,
     )
     transfer = StubTransfer()
-    trainer = AxolotlAsyncEBFTTrainer(
-        model,
-        args=args,
-        train_dataset=Dataset.from_list(rows),
-        processing_class=tokenizer,
-        rollout_worker=StubWorker(rollouts),
-        weight_transfer=transfer,
-    )
+    with stub_trl(StubWorker(rollouts), transfer):
+        trainer = AxolotlAsyncEBFTTrainer(
+            model,
+            args=args,
+            train_dataset=Dataset.from_list(rows),
+            processing_class=tokenizer,
+        )
     assert state.num_processes == 2, state.num_processes
     before = {
         n: p.detach().clone()
