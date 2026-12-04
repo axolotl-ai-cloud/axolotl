@@ -5,12 +5,14 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from axolotl.core.trainers.grpo import GRPOStrategy
 from axolotl.core.trainers.grpo.args import AxolotlGRPOConfig, AxolotlMOPDConfig
 from axolotl.core.trainers.grpo.mopd import (
     AxolotlMOPDTrainer,
     MOPDTeacherClient,
     mopd_advantages,
 )
+from axolotl.utils.dict import DictDefault
 from axolotl.utils.schemas.mopd import MOPDConfig
 from axolotl.utils.schemas.validation import MOPDValidationMixin, RLValidationMixin
 
@@ -126,4 +128,16 @@ def test_config_validation():
     with pytest.raises(ValueError, match="trl.async_prefetch"):
         MOPDValidationMixin.check_mopd(
             {"rl": "grpo", "mopd": MOPD, "trl": {"async_prefetch": True}}
+        )
+    with pytest.raises(ValueError, match="num_generations >= 2"):
+        MOPDValidationMixin.check_mopd(
+            {
+                "rl": "grpo",
+                "mopd": {**MOPD, "reward_weight": 0.5},
+                "trl": {"num_generations": 1},
+            }
+        )
+    with pytest.raises(ValueError, match="requires `trl.reward_funcs`"):
+        GRPOStrategy.set_trainer_args(
+            DictDefault({"mopd": {**MOPD, "reward_weight": 0.5}})
         )

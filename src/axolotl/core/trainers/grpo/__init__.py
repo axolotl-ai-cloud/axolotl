@@ -320,6 +320,10 @@ class GRPOStrategy:
         if reward_funcs:
             trainer_args.append(reward_funcs)
         elif cfg.mopd:
+            if cfg.mopd.reward_weight:
+                raise ValueError(
+                    "`mopd.reward_weight > 0` requires `trl.reward_funcs`."
+                )
             trainer_args.append([zero_reward])
 
         return trainer_args
