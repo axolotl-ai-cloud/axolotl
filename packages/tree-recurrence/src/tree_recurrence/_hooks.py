@@ -129,10 +129,16 @@ def _nonlocals(fn: Any) -> dict[str, Any]:
 def _routed(fn: Any) -> Any:
     """What a call to ``fn`` runs right now: kernels >= 0.18 routes a hub-wrapped
     function to the calling module's own copy, the one ``kernelize`` binds."""
-    layer = sys.modules.get("kernels.layer.layer")
+    layer = sys.modules.get("kernels._internals.layer.layer") or sys.modules.get(
+        "kernels.layer.layer"
+    )
     active = getattr(layer, "_ACTIVE_KERNEL_FUNCS", None)
     routes = active.get() if active is not None else None
-    return routes.get(id(fn), fn) if routes else fn
+    route = routes.get(id(fn)) if routes else None
+    if route is None:
+        return fn
+    # kernels keeps (copy, its forward) per route
+    return route[0] if isinstance(route, tuple) else route
 
 
 def dispatches_to_kernel(fn: Any) -> bool:
@@ -163,14 +169,40 @@ def dispatches_to_kernel(fn: Any) -> bool:
     return True if resolved is None else bool(resolved)
 
 
-def loads_global(function: Any, name: str) -> bool:
-    """Whether ``function``'s own code looks ``name`` up as a module global."""
-    try:
-        code = inspect.unwrap(function).__code__
-    except AttributeError:
-        return False
-    return any(
-        instruction.opname in ("LOAD_GLOBAL", "LOAD_NAME")
-        and instruction.argval == name
+def _code(function: Any) -> Any:
+    function = inspect.unwrap(function)
+    if isinstance(function, torch.nn.Module):
+        # kernels turns a hub-decorated function into a module closing over it
+        function = _nonlocals(type(function).forward).get("func")
+    return getattr(inspect.unwrap(function), "__code__", None) if function else None
+
+
+def _globals(code: Any) -> set[str]:
+    return {
+        instruction.argval
         for instruction in dis.get_instructions(code)
-    )
+        if instruction.opname in ("LOAD_GLOBAL", "LOAD_NAME")
+    }
+
+
+def loads_global(function: Any, name: str, module: Any = None) -> bool:
+    """Whether ``function``'s code looks ``name`` up as a module global, itself or,
+    given its ``module``, through a function of that module it calls (transformers
+    >= 5.25 calls the conv and the scan from ``causal_conv1d_forward`` and
+    ``mamba2_scan_forward``)."""
+    code = _code(function)
+    if code is None:
+        return False
+    loaded = _globals(code)
+    if name in loaded:
+        return True
+    if module is None:
+        return False
+    for callee in loaded:
+        target = getattr(module, callee, None)
+        if not callable(target) or isinstance(target, type):
+            continue
+        callee_code = _code(target)
+        if callee_code is not None and name in _globals(callee_code):
+            return True
+    return False

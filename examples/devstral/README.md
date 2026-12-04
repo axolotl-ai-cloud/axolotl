@@ -21,10 +21,6 @@ uv pip install 'axolotl>=0.16.1'
 
 2. Install [Cut Cross Entropy](https://docs.axolotl.ai/docs/custom_integrations.html#cut-cross-entropy) to reduce training VRAM usage
 
-```bash
-python scripts/cutcrossentropy_install.py | sh
-```
-
 3. Run the finetuning example:
 
 ```bash

@@ -20,7 +20,7 @@ plugins:
   - axolotl.integrations.expert_parallel.ExpertParallelPlugin
 expert_parallel_size: 8
 expert_parallel_backend: torch
-dp_shard_size: 1
+dp_shard_size: 8
 
 datasets:
   - path: tatsu-lab/alpaca
@@ -58,7 +58,7 @@ learning_rate: 1.0e-3
 warmup_steps: 0
 
 bf16: true
-tf32: true
+tf32: auto
 
 fsdp_version: 2
 fsdp_config:

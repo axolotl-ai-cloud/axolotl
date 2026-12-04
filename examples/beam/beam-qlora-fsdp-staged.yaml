@@ -54,11 +54,11 @@ weight_decay: 0.0
 
 train_on_inputs: false
 bf16: auto
-tf32: true
+tf32: auto
 
-gradient_checkpointing: true
-gradient_checkpointing_kwargs:
-  use_reentrant: false
+activation_checkpointing:
+  enabled: true
+  reentrant: false
 
 fsdp_version: 2
 fsdp_config:

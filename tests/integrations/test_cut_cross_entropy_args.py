@@ -148,7 +148,10 @@ class TestCutCrossEntropyPluginPatchKwargs:
             cut_cross_entropy_accum_c_fp32=True,
             cut_cross_entropy_c_grad_chunk_size=256,
         )
-        with pytest.raises(ImportError, match="ml-cross-entropy.git@v0.2.1"):
+        with pytest.raises(
+            ImportError,
+            match="axolotl-cut-cross-entropy==0.3.2",
+        ):
             self._run(cfg, _cce_patch_stub(with_chunk=False))
 
 

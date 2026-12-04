@@ -26,7 +26,6 @@ def _copy_inputs(tmp_path: Path) -> Path:
     root = tmp_path / "repo"
     for rel in (
         "pyproject.toml",
-        "scripts/cutcrossentropy_install.py",
         "cicd/Dockerfile-uv.jinja",
     ):
         (root / rel).parent.mkdir(parents=True, exist_ok=True)

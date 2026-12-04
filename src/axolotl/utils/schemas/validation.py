@@ -4,7 +4,7 @@ import fnmatch
 import json
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,10 @@ from transformers.utils.import_utils import is_torch_npu_available
 
 from axolotl.utils.dict import DictDefault
 from axolotl.utils.logging import get_logger
+from axolotl.utils.precision.fsdp2 import root_param_dtype
+from axolotl.utils.schemas.activation_checkpointing import (
+    migrate_legacy_checkpointing_keys,
+)
 from axolotl.utils.schemas.enums import (
     ChatTemplate,
     RLType,
@@ -91,6 +95,10 @@ _LORA_KERNEL_FLAGS = (
 )
 
 
+def _float32_with_autocast(get: Callable[[str], Any]) -> bool:
+    return bool(get("float32")) and (get("bf16") is True or get("fp16") is True)
+
+
 def lora_kernels_auto_enable(get: Callable[[str], Any]) -> bool:
     """Whether the unset ``lora_*_kernel`` flags would be auto-enabled for this config.
 
@@ -106,6 +114,8 @@ def lora_kernels_auto_enable(get: Callable[[str], Any]) -> bool:
     if any(get(flag) is not None for flag in _LORA_KERNEL_FLAGS):
         return False
     if adapter == "lora" and get("load_in_8bit"):
+        return False
+    if _float32_with_autocast(get):
         return False
     if get("trust_remote_code"):
         return False
@@ -231,6 +241,30 @@ def _get_kernel_from_cache(repo_id: str, version: int | None):
             errors.append(f"{snapshot.name}: {type(err).__name__}: {err}")
     detail = f": {'; '.join(errors)}" if errors else ""
     raise FileNotFoundError(f"no loadable cached snapshot of {repo_id}{detail}")
+
+
+def _raw_checkpointing(data: dict) -> dict:
+    """The `activation_checkpointing` block as written, for `mode="before"` validators."""
+    block = data.get("activation_checkpointing")
+    if block is True:
+        return {"enabled": True}
+    if not isinstance(block, dict):
+        return {"enabled": False}
+    block = {"enabled": True, **block}
+    kwargs = block.get("kwargs") or {}
+    if block.get("reentrant") is None and "use_reentrant" in kwargs:
+        block["reentrant"] = kwargs["use_reentrant"]
+    return block
+
+
+def _hf_checkpointing(checkpointing) -> bool:
+    """Whether transformers' layer checkpointing (not FSDP's wrapper) is on."""
+    get = (
+        checkpointing.get
+        if isinstance(checkpointing, dict)
+        else lambda name, default=None: getattr(checkpointing, name, default)
+    )
+    return bool(get("enabled")) and get("implementation", "hf") == "hf"
 
 
 SUPPORTED_METRICS = {"sacrebleu", "comet", "ter", "chrf", "perplexity"}
@@ -502,6 +536,77 @@ class TrainingValidationMixin:
 
     @model_validator(mode="before")
     @classmethod
+    def check_float32_master_weights(cls, data):
+        if not data.get("float32"):
+            return data
+        if data.get("bfloat16") or data.get("float16") or data.get("bf16") == "full":
+            raise ValueError(
+                "`float32: true` keeps FP32 weights, but `bfloat16`, `float16` or "
+                "`bf16: full` load half-precision weights. Remove one of them."
+            )
+        if _float32_with_autocast(data.get):
+            # the fused kernels mix the FP32 residual stream with autocast matmul outputs
+            kernels = [
+                flag
+                for flag in ("lora_qkv_kernel", "lora_mlp_kernel")
+                if data.get(flag)
+            ]
+            if kernels:
+                raise ValueError(
+                    f"`float32: true` with `bf16: true`/`fp16: true` does not support "
+                    f"{', '.join(f'`{flag}`' for flag in kernels)}: the fused LoRA "
+                    "kernels need the weights and activations in one dtype. Set them "
+                    "to `false`, or drop `float32`."
+                )
+            return data
+        data["bf16"] = False
+        LOG.info(
+            "`float32: true` without `bf16: true`/`fp16: true`: FP32 master weights "
+            "with FP32 compute and no autocast. Set `bf16: true` for FP32 masters "
+            "with BF16 autocast."
+        )
+        attn = str(data.get("attn_implementation") or "")
+        if "flash" in attn:
+            raise ValueError(
+                "Flash attention needs half-precision inputs, but `float32: true` "
+                "without `bf16: true` runs without autocast. Set `bf16: true` for "
+                "FP32 master weights with BF16 autocast."
+            )
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_float32_cut_cross_entropy(cls, data):
+        if not (data.get("float32") and data.get("cut_cross_entropy")):
+            return data
+        fsdp_config = data.get("fsdp_config") or {}
+        # the `fsdp_` prefix is stripped by another validator, which may not have run yet
+        policy = (
+            fsdp_config.get("mixed_precision_policy")
+            or fsdp_config.get("fsdp_mixed_precision_policy")
+            or ""
+        )
+        if isinstance(policy, Mapping):
+            dtype = root_param_dtype(policy)
+            policy = {"bfloat16": "bf16", "float16": "fp16", None: ""}.get(dtype, dtype)
+        policy = str(policy).lower()
+        half_param_dtype = policy in ("bf16", "fp16") or (
+            policy == "" and (data.get("bf16") is True or data.get("fp16") is True)
+        )
+        if fsdp_config and half_param_dtype:
+            return data
+        raise ValueError(
+            "`float32: true` with `cut_cross_entropy: true` needs FSDP2 with a "
+            "half-precision mixed-precision policy: the Cut Cross Entropy kernels need "
+            "the classifier and the hidden states in the same half dtype, and only "
+            "FSDP2 casts the FP32 `lm_head` to BF16/FP16 for compute (single GPU, DDP "
+            "and DeepSpeed pass it in FP32). Enable FSDP2 (`fsdp_config` with "
+            "`bf16: true`), drop `float32`, or use Liger's fused linear cross entropy "
+            "(`liger_fused_linear_cross_entropy: true`) or plain cross entropy."
+        )
+
+    @model_validator(mode="before")
+    @classmethod
     def hint_sample_packing_padding(cls, data):
         if data.get("sample_packing"):
             pad_to_sequence_len = data.get("pad_to_sequence_len")
@@ -751,15 +856,15 @@ class TrainingValidationMixin:
                 "see speed improvements. Please consider setting `torch_compile: "
                 "true` in your config."
             )
-        fsdp_config = data.get("fsdp_config") or {}
-        if data.get("fp8") and (
-            fsdp_config.get("activation_checkpointing", False) is True
-            or fsdp_config.get("fsdp_activation_checkpointing", False) is True
+        checkpointing = _raw_checkpointing(data)
+        if (
+            data.get("fp8")
+            and checkpointing["enabled"]
+            and checkpointing.get("implementation") == "fsdp"
         ):
             LOG.warning(
                 "FP8 + FSDP2 + activation checkpointing may be slower than BF16 "
-                "training. Please considering setting `activation_checkpointing: false` "
-                "in your FSDP config."
+                "training. Please consider setting `activation_checkpointing: false`."
             )
         if data.get("fp8_enable_fsdp_float8_all_gather") and not data.get(
             "fsdp_config"
@@ -775,13 +880,12 @@ class TrainingValidationMixin:
     def check_use_reentrant_mismatch(cls, data):
         if (
             data.get("unfrozen_parameters")
-            and data.get("gradient_checkpointing_kwargs")
-            and data.get("gradient_checkpointing_kwargs", {}).get("use_reentrant")
-            is True
+            and _raw_checkpointing(data).get("reentrant") is True
         ):
             # https://github.com/huggingface/transformers/issues/21381
             raise ValueError(
-                "`use_reentrant` must be false when used with partially frozen model."
+                "`activation_checkpointing.reentrant` must be false when used with "
+                "partially frozen model."
             )
         return data
 
@@ -947,9 +1051,7 @@ class LoRAValidationMixin:
     def warn_qlora_zero3_w_use_reentrant(cls, data):
         if (
             data.get("adapter") == "qlora"
-            and data.get("gradient_checkpointing_kwargs", {})
-            and data.get("gradient_checkpointing_kwargs", {}).get("use_reentrant")
-            is False
+            and _raw_checkpointing(data).get("reentrant") is False
             and data.get("deepspeed", "") is not None
             and "zero3" in data.get("deepspeed", "")
         ):
@@ -958,7 +1060,8 @@ class LoRAValidationMixin:
             # Recomputed values for the following tensors have different metadata
             # than during the forward pass.
             LOG.warning(
-                "qlora + zero3 with use_reentrant: false may result in a CheckpointError about recomputed values"
+                "qlora + zero3 with activation_checkpointing.reentrant: false may "
+                "result in a CheckpointError about recomputed values"
             )
         return data
 
@@ -1109,25 +1212,25 @@ class RLValidationMixin:
 
     @model_validator(mode="before")
     @classmethod
-    def check_rl_config_gradient_checkpointing(cls, data):
+    def check_rl_config_activation_checkpointing(cls, data):
         # TODO: SalmanMohammadi
-        # Distributed RL with QLoRA + gradient checkpointing
+        # Distributed RL with QLoRA + activation checkpointing
         # and use_reentrant = True is broken upstream in TRL
 
+        checkpointing = _raw_checkpointing(data)
         if (
             data.get("rl")
-            and data.get("gradient_checkpointing")
-            and data.get("gradient_checkpointing_kwargs")
-            and data.get("gradient_checkpointing_kwargs").get("use_reentrant")
+            and checkpointing["enabled"]
+            and checkpointing.get("reentrant")
             and data.get("load_in_4bit")
             and data.get("adapter") == "qlora"
             and data.get("capabilities")
             and data.get("capabilities").get("n_gpu", 1) > 1
         ):
             raise ValueError(
-                "The `use_reentrant: True` implementation of gradient checkpointing "
-                "is not supported for distributed RL training with QLoRA. Please set "
-                "`use_reentrant: False` in `gradient_checkpointing_kwargs`."
+                "Reentrant activation checkpointing is not supported for distributed "
+                "RL training with QLoRA. Please set "
+                "`activation_checkpointing.reentrant: false`."
             )
         return data
 
@@ -1374,6 +1477,15 @@ class OptimizationValidationMixin:
                 raise ValueError(
                     "Muon optimizer is currently incompatible with DeepSpeed"
                 )
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_adam_mini(cls, data):
+        # adam-mini routes params by name, so LoRA factors under q_proj/k_proj
+        # get reshaped into attention heads they don't have
+        if data.get("optimizer") == "adam_mini" and data.get("adapter"):
+            raise ValueError("adam_mini only supports full fine-tuning (no adapter).")
         return data
 
     @model_validator(mode="before")
@@ -2110,62 +2222,29 @@ class ModelCompatibilityValidationMixin:
 
     @model_validator(mode="after")
     def check_mpt_checkpointing(self):
-        if (
-            self.base_model and "mpt" in self.base_model.lower()
-        ) and self.gradient_checkpointing:
-            raise ValueError("gradient_checkpointing is not supported for MPT models")
+        if (self.base_model and "mpt" in self.base_model.lower()) and _hf_checkpointing(
+            self.activation_checkpointing
+        ):
+            raise ValueError("activation_checkpointing is not supported for MPT models")
         return self
 
     @model_validator(mode="before")
     @classmethod
-    def check_offload_modes(cls, data):
+    def migrate_legacy_checkpointing(cls, data):
         if not isinstance(data, dict):
             return data
-        if (
-            data.get("activation_offloading") == "disk"
-            or data.get("gradient_checkpointing") == "offload_disk"
-        ):
-            raise ValueError(
-                "activation_offloading: disk is disabled: it never offloaded to disk "
-                "(it ran the same CPU offloader as activation_offloading: true). Use "
-                "activation_offloading: true or hidden_states."
-            )
-        if data.get("activation_offloading") == "legacy":
-            LOG.warning(
-                "activation_offloading: legacy is deprecated and is now an alias of "
-                "activation_offloading: true"
-            )
-            data["activation_offloading"] = True
+        data = dict(data)
+        warning = migrate_legacy_checkpointing_keys(data)
+        if warning:
+            LOG.warning(warning)
         return data
 
     @model_validator(mode="after")
-    def check_gradient_checkpointing_w_offload(self):
-        if self.gradient_checkpointing == "offload":
-            LOG.warning(
-                "`offload` is deprecated for gradient_checkpointing, use `activation_offloading: true`"
-            )
-            self.gradient_checkpointing = True
-            self.activation_offloading = True
-        return self
-
-    @model_validator(mode="after")
-    def check_activation_offloading_wo_gc(self):
-        if (
-            self.activation_offloading == "hidden_states"
-            and not self.gradient_checkpointing
-        ):
-            raise ValueError(
-                "activation_offloading: hidden_states requires gradient_checkpointing"
-            )
-        if self.activation_offloading is not True:
+    def check_offload_all_without_recompute(self):
+        checkpointing = self.activation_checkpointing
+        if checkpointing.enabled or checkpointing.offload.all == "none":
             return self
-        if self.gradient_checkpointing:
-            # ZeRO-3 keeps reentrant: non-reentrant recompute sees partitioned parameters.
-            if not is_deepspeed_zero3_config(self.deepspeed):
-                gc_kwargs = dict(self.gradient_checkpointing_kwargs or {})
-                gc_kwargs.setdefault("use_reentrant", False)
-                self.gradient_checkpointing_kwargs = gc_kwargs
-        elif self.process_reward_model or self.rl in (
+        if self.process_reward_model or self.rl in (
             RLType.ORPO,
             RLType.SIMPO,
             RLType.EBFT,
@@ -2177,37 +2256,35 @@ class ModelCompatibilityValidationMixin:
                 else f"rl: {self.rl.value}"
             )
             raise ValueError(
-                f"activation_offloading: {self.activation_offloading} without "
-                f"gradient_checkpointing is not supported for {trainer}; set "
-                "gradient_checkpointing: true"
+                "activation_checkpointing.offload.all without recompute is not "
+                f"supported for {trainer}; set activation_checkpointing.enabled: true"
             )
-        else:
-            LOG.warning(
-                f"activation_offloading: {self.activation_offloading} without "
-                "gradient_checkpointing offloads every activation with no recompute, "
-                "which is bound by host RAM and PCIe bandwidth; set "
-                "gradient_checkpointing: true to recompute the layers and offload only "
-                "what is saved outside them."
+        LOG.warning(
+            "activation_checkpointing.offload.all with enabled: false offloads every "
+            "activation with no recompute, which is bound by host RAM and PCIe "
+            "bandwidth; set activation_checkpointing.enabled: true to recompute the "
+            "layers and offload only what is saved outside them."
+        )
+        return self
+
+    @model_validator(mode="after")
+    def check_fsdp_activation_checkpointing(self):
+        checkpointing = self.activation_checkpointing
+        if (
+            checkpointing.enabled
+            and checkpointing.implementation == "fsdp"
+            and not self.fsdp_config
+        ):
+            raise ValueError(
+                "`activation_checkpointing.implementation: fsdp` requires `fsdp_config`."
             )
         return self
 
     @model_validator(mode="after")
     def check_selective_checkpointing(self):
-        if not self.selective_checkpointing:
-            self.selective_checkpointing = None
+        sac = self.activation_checkpointing.selective
+        if sac is None:
             return self
-        if self.selective_checkpointing is True:
-            from axolotl.utils.schemas.training import SelectiveCheckpointingConfig
-
-            self.selective_checkpointing = SelectiveCheckpointingConfig()
-        if not self.gradient_checkpointing:
-            raise ValueError("selective_checkpointing requires gradient_checkpointing")
-        if (self.gradient_checkpointing_kwargs or {}).get("use_reentrant"):
-            raise ValueError(
-                "selective_checkpointing requires non-reentrant checkpointing "
-                "(gradient_checkpointing_kwargs.use_reentrant: false)"
-            )
-        sac = self.selective_checkpointing
         fused_lora = any(
             _lora_kernel_enabled(self, flag)
             for flag in ("lora_mlp_kernel", "lora_qkv_kernel", "lora_o_kernel")
@@ -2221,8 +2298,9 @@ class ModelCompatibilityValidationMixin:
             ]
             if bad:
                 raise ValueError(
-                    f"selective_checkpointing.save entries {bad} match matmul ops, "
-                    "which cannot be saved while a fused LoRA kernel is enabled: the "
+                    f"activation_checkpointing.selective.save entries {bad} match "
+                    "matmul ops, which cannot be saved while a fused LoRA kernel is "
+                    "enabled: the "
                     "kernel adds the adapter delta into the base matmul output "
                     "in-place (addmm_), which invalidates the cached tensor. Set "
                     "lora_mlp_kernel: false, lora_qkv_kernel: false and "
@@ -2231,8 +2309,8 @@ class ModelCompatibilityValidationMixin:
                 )
             if sac.save_matmul_min_k:
                 raise ValueError(
-                    "selective_checkpointing.save_matmul_min_k saves the base matmul "
-                    "that a fused LoRA kernel then mutates in-place (addmm_). Set "
+                    "activation_checkpointing.selective.save_matmul_min_k saves the base "
+                    "matmul that a fused LoRA kernel then mutates in-place (addmm_). Set "
                     "lora_mlp_kernel: false, lora_qkv_kernel: false and "
                     "lora_o_kernel: false (they are auto-enabled for LoRA/QLoRA), "
                     "or drop save_matmul_min_k."
@@ -2248,16 +2326,16 @@ class ModelCompatibilityValidationMixin:
             for entry in sac.save_modules or []:
                 if any(_sac_entry_covers(entry, module) for module in modules):
                     raise ValueError(
-                        f"selective_checkpointing.save_modules entry {entry!r} names "
-                        f"a module whose forward is replaced by {flag}: true, so its "
+                        f"activation_checkpointing.selective.save_modules entry {entry!r} "
+                        f"names a module whose forward is replaced by {flag}: true, so its "
                         "hooks never fire and the rule would be a silent no-op. Set "
                         f"{flag}: false (LoRA kernels are auto-enabled for "
                         "LoRA/QLoRA) or remove the entry."
                     )
                 if flag.startswith("lora_") and _sac_entry_is_layer_container(entry):
                     raise ValueError(
-                        f"selective_checkpointing.save_modules entry {entry!r} scopes "
-                        "a decoder layer or model container, which holds the "
+                        f"activation_checkpointing.selective.save_modules entry {entry!r} "
+                        "scopes a decoder layer or model container, which holds the "
                         f"projections {flag}: true runs; the kernel adds the adapter "
                         "delta into their saved base matmul output in-place "
                         f"(addmm_), which invalidates the cached tensor. Set {flag}: "
@@ -2266,8 +2344,8 @@ class ModelCompatibilityValidationMixin:
                     )
         if self.torch_compile:
             LOG.warning(
-                "selective_checkpointing with torch_compile is untested in axolotl; "
-                "the SAC context_fn targets the eager checkpointing path"
+                "activation_checkpointing.selective with torch_compile is untested in "
+                "axolotl; the SAC context_fn targets the eager checkpointing path"
             )
         return self
 
@@ -2280,14 +2358,14 @@ class ModelCompatibilityValidationMixin:
         return backend
 
     @model_validator(mode="after")
-    def check_torch_compile_regional_with_gradient_checkpointing(self):
+    def check_torch_compile_regional_with_activation_checkpointing(self):
         if (
             self.torch_compile
             and self.torch_compile_regional
-            and self.gradient_checkpointing
+            and _hf_checkpointing(self.activation_checkpointing)
         ):
             raise ValueError(
-                "torch_compile_regional cannot be combined with gradient_checkpointing: "
+                "torch_compile_regional cannot be combined with activation_checkpointing: "
                 "the checkpoint recompute can run a different Dynamo cache entry than "
                 "the forward (pytorch/pytorch#166926). Use whole-model compile."
             )
@@ -2297,15 +2375,15 @@ class ModelCompatibilityValidationMixin:
     def check_torch_expert_parallel_checkpointing(self):
         if (getattr(self, "expert_parallel_size", 1) or 1) <= 1:
             return self
-        if self._resolved_expert_parallel_backend() != "torch":
+        backend = self._resolved_expert_parallel_backend()
+        if backend not in ("torch", "optmoe"):
             return self
         # recompute has to replay the forward's routing through a SAC policy
-        if self.gradient_checkpointing and (
-            self.gradient_checkpointing_kwargs or {}
-        ).get("use_reentrant"):
+        checkpointing = self.activation_checkpointing
+        if checkpointing.enabled and checkpointing.reentrant:
             raise ValueError(
-                "expert_parallel_backend: torch requires non-reentrant gradient "
-                "checkpointing (gradient_checkpointing_kwargs.use_reentrant: false): "
+                f"expert_parallel_backend: {backend} requires non-reentrant activation "
+                "checkpointing (activation_checkpointing.reentrant: false): "
                 "recompute must reuse the forward's routing, which reentrant "
                 "checkpointing cannot guarantee"
             )
@@ -2322,23 +2400,68 @@ class ModelCompatibilityValidationMixin:
         return self
 
     @model_validator(mode="after")
-    def check_hidden_states_offloading(self):
-        if self.activation_offloading != "hidden_states":
+    def check_expert_parallel_optmoe(self):
+        if (getattr(self, "expert_parallel_size", 1) or 1) <= 1:
             return self
-        gc_kwargs = dict(self.gradient_checkpointing_kwargs or {})
-        use_reentrant = gc_kwargs.setdefault("use_reentrant", False)
-        self.gradient_checkpointing_kwargs = gc_kwargs
-        if use_reentrant and self.unfrozen_parameters:
-            raise ValueError(
-                "activation_offloading: hidden_states with reentrant checkpointing "
-                "is incompatible with `unfrozen_parameters` (partially frozen model)."
+        if getattr(self, "expert_parallel_backend", None) != "optmoe":
+            if (
+                getattr(self, "expert_parallel_optmoe_precision", None) or "auto"
+            ) != "auto":
+                LOG.warning(
+                    "expert_parallel_optmoe_precision only applies to "
+                    "expert_parallel_backend: optmoe; ignored."
+                )
+            return self
+        mode = getattr(self, "expert_parallel_optmoe_mode", None) or "auto"
+        precision = getattr(self, "expert_parallel_optmoe_precision", None) or "auto"
+        # the fused LoRA precisions need use_sonicmoe for the expert-LoRA forward (and
+        # nvfp4_lora for its loader), so that flag is not an ignored local kernel there
+        lora = getattr(self, "adapter", None) == "lora"
+        nvfp4_lora = precision.endswith("_lora") or (
+            lora
+            and (
+                precision == "auto"
+                or (
+                    precision in ("bf16", "mxfp8", "fp8")
+                    and getattr(self, "expert_parallel_optmoe_fused_lora", True)
+                    is not False
+                )
             )
-        if self.adapter:
+        )
+        ignored = [
+            key
+            for key in ("use_sonicmoe", "use_scattermoe")
+            if getattr(self, key, False) and not (nvfp4_lora and key == "use_sonicmoe")
+        ]
+        if getattr(self, "experts_implementation", None) not in (
+            None,
+            "grouped_mm",
+            "expert_parallel",
+        ) and not (nvfp4_lora and self.experts_implementation == "sonicmoe"):
+            ignored.append(f"experts_implementation: {self.experts_implementation}")
+        if ignored and mode == "fused":
             LOG.warning(
-                "activation_offloading: hidden_states uses gradient checkpointing; "
-                "with LoRA/QLoRA, activation_offloading: true with "
-                "gradient_checkpointing: false can be faster because it avoids "
-                "recompute while offloading smaller adapter activations."
+                f"expert_parallel_optmoe_mode: fused fuses dispatch, experts and combine, "
+                f"so the local experts kernel ({', '.join(ignored)}) is ignored; it is used "
+                "only if optmoe falls back to the torch backend. Set "
+                "expert_parallel_optmoe_mode: dispatch (or auto) to run it on optmoe's "
+                "peer dispatch."
+            )
+        if (
+            mode == "dispatch"
+            and (getattr(self, "expert_parallel_optmoe_precision", None) or "auto")
+            != "auto"
+        ):
+            LOG.warning(
+                "expert_parallel_optmoe_precision only applies to "
+                "expert_parallel_optmoe_mode: fused; the dispatch mode moves BF16 rows "
+                "and the local experts kernel sets the compute precision. Ignored."
+            )
+        if (getattr(self, "expert_parallel_dispatch_chunks", None) or 1) > 1:
+            LOG.warning(
+                "expert_parallel_dispatch_chunks is ignored by expert_parallel_backend: "
+                "optmoe (the fused mode overlaps communication inside its kernels; the "
+                "dispatch mode moves the whole batch per layer)."
             )
         return self
 
@@ -2548,9 +2671,9 @@ class ComplexValidationMixin:
             )
         return self
 
-    def hint_gradient_checkpointing_dpo_lora_ddp(self):
+    def hint_activation_checkpointing_dpo_lora_ddp(self):
         if (
-            (self.gradient_checkpointing is True or self.gradient_checkpointing is None)
+            self.activation_checkpointing.enabled
             and self.capabilities
             and self.capabilities.get("n_gpu", 1) > 1
             and self.adapter in ("lora", "qlora")
@@ -2559,7 +2682,7 @@ class ComplexValidationMixin:
             and not self.deepspeed
         ):
             LOG.warning(
-                "gradient_checkpointing with DPO + DDP + LoRA is not recommended."
+                "activation_checkpointing with DPO + DDP + LoRA is not recommended."
             )
         return self
 
@@ -2661,7 +2784,7 @@ class EBFTValidationMixin:
     @model_validator(mode="before")
     @classmethod
     def check_ebft_torch_compile(cls, data):
-        """torch_compile + flex_attention + gradient_checkpointing causes dynamo recompiles
+        """torch_compile + flex_attention + activation_checkpointing causes dynamo recompiles
         and CheckpointErrors. The flex_attention kernel compiles itself internally —
         whole-model torch.compile is not needed and actively harmful."""
         if (
@@ -2669,9 +2792,9 @@ class EBFTValidationMixin:
             and data.get("torch_compile") is True
             and (data.get("ebft") or {}).get("mode") == "strided"
         ):
-            if data.get("gradient_checkpointing"):
+            if _hf_checkpointing(_raw_checkpointing(data)):
                 raise ValueError(
-                    "EBFT strided mode: `torch_compile: true` with `gradient_checkpointing: true` "
+                    "EBFT strided mode: `torch_compile: true` with `activation_checkpointing` "
                     "causes CheckpointError (BlockMask metadata mismatch during recomputation). "
                     "Remove `torch_compile` — the flex_attention kernel compiles itself internally."
                 )
@@ -2683,45 +2806,43 @@ class EBFTValidationMixin:
         return data
 
     @model_validator(mode="after")
-    def check_ebft_gradient_checkpointing_reentrant(self):
-        """flex_attention + non-reentrant gradient checkpointing causes CheckpointError."""
+    def check_ebft_activation_checkpointing_reentrant(self):
+        """flex_attention + non-reentrant activation checkpointing causes CheckpointError."""
+        checkpointing = self.activation_checkpointing
         if (
             self.rl == "ebft"
             and self.ebft is not None
             and self.ebft.mode == "strided"
             and self.attn_implementation == "flex_attention"
-            and self.gradient_checkpointing
+            and _hf_checkpointing(checkpointing)
+            and checkpointing.reentrant is not True
         ):
-            gc_kwargs = self.gradient_checkpointing_kwargs or {}
-            if not gc_kwargs.get("use_reentrant"):
-                LOG.warning(
-                    "EBFT strided mode with flex_attention: setting `use_reentrant: true` in "
-                    "gradient_checkpointing_kwargs (required for flex_attention compatibility). "
-                    "Non-reentrant checkpointing causes CheckpointError with BlockMask metadata."
-                )
-                if self.gradient_checkpointing_kwargs is None:
-                    self.gradient_checkpointing_kwargs = {}
-                self.gradient_checkpointing_kwargs["use_reentrant"] = True
+            LOG.warning(
+                "EBFT strided mode with flex_attention: setting "
+                "`activation_checkpointing.reentrant: true` (required for "
+                "flex_attention compatibility). Non-reentrant checkpointing causes "
+                "CheckpointError with BlockMask metadata."
+            )
+            checkpointing.reentrant = True
         return self
 
     @model_validator(mode="after")
     def check_ebft_activation_offloading(self):
-        """activation_offloading replaces gradient checkpointing with FSDP-style wrapping,
-        which conflicts with flex_attention's use_reentrant requirement."""
+        """TRL's offloader wraps the layers in a way that conflicts with
+        flex_attention's use_reentrant requirement."""
         if (
             self.rl == "ebft"
             and self.ebft is not None
             and self.ebft.mode == "strided"
-            and self.activation_offloading is True
+            and self.activation_checkpointing.offload.all != "none"
             and self.attn_implementation == "flex_attention"
         ):
             raise ValueError(
-                "EBFT strided mode: `activation_offloading: true` is incompatible with "
-                "`attn_implementation: flex_attention`. Activation offloading replaces "
-                "gradient checkpointing with FSDP-style wrapping that conflicts with "
-                "flex_attention's reentrant checkpoint requirement. Remove "
-                "`activation_offloading` — the strided trainer uses micro-batched forward "
-                "passes for memory efficiency instead."
+                "EBFT strided mode: `activation_checkpointing.offload.all` is "
+                "incompatible with `attn_implementation: flex_attention`. TRL's "
+                "activation offloader conflicts with flex_attention's reentrant "
+                "checkpoint requirement. Remove it — the strided trainer uses "
+                "micro-batched forward passes for memory efficiency instead."
             )
         return self
 
@@ -2763,8 +2884,34 @@ class EBFTValidationMixin:
         return data
 
 
+def _truncates_without_top_k(trl) -> bool:
+    """Whether top-p or min-p sampling is set without top-k, as TRL's configs check."""
+    truncates = (trl.top_p is not None and trl.top_p < 1.0) or (trl.min_p or 0.0) > 0.0
+    return truncates and not trl.top_k
+
+
 class GRPOVllmValidationMixin:
     """Validation mixin for vllm when using GRPO."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def map_vllm_sync_interval(cls, data):
+        trl = data.get("trl") or {}
+        legacy = trl.get("vllm_sync_interval")
+        if legacy is None:
+            return data
+        current = trl.get("weight_sync_steps")
+        if current is not None and current != legacy:
+            raise ValueError(
+                f"`trl.vllm_sync_interval: {legacy}` conflicts with "
+                f"`trl.weight_sync_steps: {current}`; set only `weight_sync_steps`"
+            )
+        LOG.warning(
+            "`trl.vllm_sync_interval` is deprecated, use `trl.weight_sync_steps`"
+        )
+        trl["weight_sync_steps"] = legacy
+        trl["vllm_sync_interval"] = None
+        return data
 
     @model_validator(mode="before")
     @classmethod
@@ -2836,6 +2983,32 @@ class GRPOVllmValidationMixin:
         return self
 
     @model_validator(mode="after")
+    def check_grpo_sampling_needs_top_k(self):
+        """TRL's synchronous GRPOConfig refuses top-p/min-p sampling without top_k
+        under vLLM importance sampling, which it renormalizes over vLLM's candidate
+        sets (async GRPO is checked in `check_async_grpo_compat`)."""
+        trl = self.trl
+        ebft = getattr(self, "ebft", None)
+        structured_ebft = self.rl == "ebft" and getattr(ebft, "mode", None) != "strided"
+        if (
+            (self.rl in ("grpo", "gdpo") or structured_ebft)
+            and trl
+            and not trl.async_prefetch
+            and trl.use_vllm
+            and trl.vllm_importance_sampling_correction is not False
+            and _truncates_without_top_k(trl)
+        ):
+            raise ValueError(
+                "GRPO with vLLM importance sampling needs `trl.top_k > 0` (e.g. "
+                "`top_k: 512`) when `trl.top_p < 1` or `trl.min_p > 0`: the "
+                "importance ratios renormalize the policy's log-probs over the "
+                "candidate set vLLM sampled each token from, which vLLM bounds with "
+                "`top_k`. Alternatively, set "
+                "`trl.vllm_importance_sampling_correction: false`."
+            )
+        return self
+
+    @model_validator(mode="after")
     def check_async_grpo_compat(self):
         """`async_prefetch` with rl: grpo/gdpo, or structured EBFT, runs on TRL's
         AsyncGRPOTrainer."""
@@ -2871,15 +3044,23 @@ class GRPOVllmValidationMixin:
             )
             if getattr(trl, option) is not None
         ]
-        if trl.loss_type in (None, "dapo"):
+        # Score centering needs the sampler's top log-probs, which only TRL's own
+        # rollout loop requests; EBFT and NeMo Gym multi-turn default to dapo.
+        own_loop = structured_ebft or getattr(self, "nemo_gym_multi_turn", None)
+        default_loss = "dapo" if own_loop else "score_centering"
+        loss_type = trl.loss_type or default_loss
+        named = f"`loss_type: {loss_type}`" + (
+            " (the default)" if trl.loss_type is None else ""
+        )
+        if loss_type == "dapo":
             if is_options:
                 problems.append(
-                    "`loss_type: dapo` (the default, TRL's objective) clips the "
-                    "policy/sampler ratio at `epsilon` / `epsilon_high` and ignores "
+                    f"{named}, TRL's clipped objective, clips the policy/sampler "
+                    "ratio at `epsilon` / `epsilon_high` and ignores "
                     f"{', '.join(is_options)}; to weight tokens by the capped ratio "
                     "instead, set `loss_type: cispo`"
                 )
-        elif trl.loss_type == "cispo":
+        elif loss_type == "cispo":
             eps_options = [
                 f"`{option}`"
                 for option in ("epsilon", "epsilon_high")
@@ -2914,11 +3095,7 @@ class GRPOVllmValidationMixin:
                     "`vllm_importance_sampling_cap` must exceed 1, or it would "
                     "down-weight or drop every token the sampler agrees with"
                 )
-        elif trl.loss_type == "score_centering":
-            from axolotl.core.trainers.async_grpo import trl_compat
-
-            if not trl_compat.SCORE_CENTERING:
-                problems.append(trl_compat.score_centering_unavailable())
+        elif loss_type == "score_centering":
             eps_options = [
                 f"`{option}`"
                 for option in ("epsilon", "epsilon_high")
@@ -2926,13 +3103,13 @@ class GRPOVllmValidationMixin:
             ]
             if eps_options or is_options:
                 problems.append(
-                    "`loss_type: score_centering` ignores "
-                    f"{', '.join(eps_options + is_options)}; it drops the tokens whose "
-                    "policy/sampler ratio falls outside "
+                    f"{named} ignores {', '.join(eps_options + is_options)}; it "
+                    "drops the tokens whose policy/sampler ratio falls outside "
                     "`vllm_importance_sampling_clip_min` / "
-                    "`vllm_importance_sampling_clip_max`"
+                    "`vllm_importance_sampling_clip_max`. Set `loss_type: dapo` for "
+                    "the clipped objective, or `cispo` for capped importance weights"
                 )
-            if structured_ebft or getattr(self, "nemo_gym_multi_turn", None):
+            if own_loop:
                 problems.append(
                     "`loss_type: score_centering` centers over the vLLM sampler's top "
                     "log-probs, which only TRL's own rollout loop requests; EBFT and "
@@ -2940,9 +3117,10 @@ class GRPOVllmValidationMixin:
                 )
         else:
             problems.append(
-                "`loss_type` must be `dapo` (TRL's clipped objective, the default), "
-                "`cispo` (policy gradient weighted by the capped policy/sampler "
-                "ratio), or `score_centering` (TRL's score centering, TRL main only)"
+                "`loss_type` must be `score_centering` (TRL's score centering, the "
+                "default), `dapo` (TRL's clipped objective, the default for EBFT and "
+                "NeMo Gym multi-turn), or `cispo` (policy gradient weighted by the "
+                "capped policy/sampler ratio)"
             )
         if trl.importance_sampling_level not in (None, "token"):
             problems.append("only `importance_sampling_level: token` is supported")
@@ -2955,7 +3133,7 @@ class GRPOVllmValidationMixin:
                 "`scale_rewards: batch` is not supported: groups are scored as they "
                 "finish, so use `group` or `none`"
             )
-        if trl.loss_type != "score_centering":
+        if loss_type != "score_centering":
             if (
                 trl.vllm_importance_sampling_clip_min is not None
                 or trl.vllm_importance_sampling_clip_max is not None
@@ -2996,6 +3174,13 @@ class GRPOVllmValidationMixin:
                 problems.append(
                     f"`trl.{option}` applies to synchronous GRPO only; remove it"
                 )
+        if _truncates_without_top_k(trl):
+            problems.append(
+                "`top_p < 1` or `min_p > 0` needs `top_k > 0` (e.g. `top_k: 512`): "
+                "the trainer renormalizes the policy's log-probs over the candidate "
+                "set vLLM sampled each token from, and vLLM bounds that set with "
+                "`top_k`"
+            )
         if problems:
             raise ValueError(
                 f"`trl.async_prefetch` with rl: {getattr(self.rl, 'value', self.rl)} "
@@ -3012,17 +3197,17 @@ class GRPOVllmValidationMixin:
 
         # TRL's AsyncGRPOConfig defaults: max_staleness 4, weight_sync_steps 1
         staleness = 4 if trl.max_staleness is None else trl.max_staleness
-        sync_interval = trl.vllm_sync_interval or 1
+        sync_interval = trl.weight_sync_steps or 1
         if (
             self.adapter in ("lora", "qlora")
-            and trl.loss_type in (None, "dapo")
+            and loss_type == "dapo"
             and staleness * sync_interval > 2
         ):
             LOG.warning(
                 f"Async GRPO with a LoRA adapter trains on rollouts up to "
                 f"{staleness * sync_interval} optimizer steps old (`max_staleness: "
-                f"{staleness}`, `vllm_sync_interval: {sync_interval}`). "
-                "`loss_type: dapo` (the default) drops the gradient of tokens whose "
+                f"{staleness}`, `weight_sync_steps: {sync_interval}`). "
+                f"{named} drops the gradient of tokens whose "
                 "probability moved past `epsilon` since sampling, and in 200-step "
                 "LoRA runs it stopped ending completions; `trl.loss_type: cispo` is "
                 "recommended. See docs/grpo.qmd#async-loss."

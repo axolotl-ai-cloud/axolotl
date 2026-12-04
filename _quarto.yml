@@ -268,6 +268,7 @@ quartodoc:
         - utils.optimizers.adopt
         - utils.optimizers.qgalore
         - utils.data.streaming
+        - utils.data.packing
         - utils.data.sft
         - utils.data.rl
         - utils.data.lock
@@ -561,7 +562,7 @@ website:
             - docs/torchao.qmd
             - docs/custom_integrations.qmd
             - docs/sequence_parallelism.qmd
-            - docs/gradient_checkpointing.qmd
+            - docs/activation_checkpointing.qmd
             - docs/nd_parallelism.qmd
             - docs/expert_quantization.qmd
 

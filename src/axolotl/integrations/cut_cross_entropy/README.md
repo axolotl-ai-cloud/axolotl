@@ -2,24 +2,16 @@
 
 Cut Cross Entropy (CCE) reduces VRAM usage through optimization on the cross-entropy operation during loss calculation.
 
-See https://github.com/apple/ml-cross-entropy
-
-## Requirements
-
-- PyTorch 2.4.0 or higher
+See https://github.com/axolotl-ai-cloud/ml-cross-entropy, Axolotl's fork of https://github.com/apple/ml-cross-entropy.
 
 ## Installation
 
-Run the following command to install `cut_cross_entropy[transformers]` if you don't have it already.
+Axolotl installs it as a dependency: the `axolotl-cut-cross-entropy` package on PyPI, imported as `cut_cross_entropy`.
 
-- If you are in dev environment
-```bash
-python scripts/cutcrossentropy_install.py | sh
-```
+An environment that still has the older git install (`cut-cross-entropy`) should replace it. Both packages write the same files, so reinstall after removing the old one:
 
-- If you are installing from pip
 ```bash
-pip3 uninstall -y cut-cross-entropy && pip3 install "cut-cross-entropy[transformers] @ git+https://github.com/axolotl-ai-cloud/ml-cross-entropy.git@v0.2.1"
+pip uninstall -y cut-cross-entropy && pip install --force-reinstall --no-deps "axolotl-cut-cross-entropy==0.3.2"
 ```
 
 ## Usage
@@ -90,20 +82,30 @@ LoRA and DoRA adapters on `lm_head` (for example `lora_target_modules: [..., lm_
 - glm_moe_dsa
 - gpt_oss
 - granite
+- granite_docling
 - granitemoe
 - granitemoehybrid
 - granitemoeshared
 - hunyuan_v1_dense
 - hunyuan_v1_moe
+- inkling2
+- inkling2_loop
+- inkling2_loop_text
+- inkling2_text
 - internvl
 - kimi_linear
 - lfm2
 - lfm2_moe
 - lfm2_vl
+- lfm3
+- lfm3_vl
 - llama
 - llama4
 - llama4_text
 - llava
+- minicpm_ocr
+- minicpmv4_6
+- minicpmv4_7
 - minimax
 - minimax_m2
 - ministral

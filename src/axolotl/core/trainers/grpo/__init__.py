@@ -4,7 +4,7 @@ import importlib
 import inspect
 import os
 import warnings
-from typing import Any
+from typing import Any, Callable
 
 from huggingface_hub import snapshot_download
 from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
@@ -273,8 +273,15 @@ class GRPOStrategy:
             "epsilon_high": trl.epsilon_high,
             "log_completions": trl.log_completions,
             "num_completions_to_print": trl.num_completions_to_print,
-            "weight_sync_steps": trl.vllm_sync_interval,
+            "weight_sync_steps": trl.weight_sync_steps,
             "max_staleness": trl.max_staleness,
+            "queue_maxsize": trl.queue_maxsize,
+            "request_timeout": trl.request_timeout,
+            "weight_sync_timeout": trl.weight_sync_timeout,
+            "heartbeat_stale_after_s": trl.heartbeat_stale_after_s,
+            "fork_threshold_tokens": trl.fork_threshold_tokens,
+            "max_tool_calling_iterations": trl.max_tool_calling_iterations,
+            "router_aux_loss_coef": trl.router_aux_loss_coef,
             "max_inflight_tasks": trl.max_inflight_tasks,
             "token_budget": trl.token_budget,
             "scoring_token_budget": trl.scoring_token_budget,
@@ -286,7 +293,6 @@ class GRPOStrategy:
             "reward_num_workers": trl.reward_num_workers,
             "vllm_importance_sampling_mode": trl.vllm_importance_sampling_mode,
             "vllm_importance_sampling_cap": trl.vllm_importance_sampling_cap,
-            # TRL main only; validation rejects them on releases.
             "vllm_importance_sampling_clip_min": trl.vllm_importance_sampling_clip_min,
             "vllm_importance_sampling_clip_max": trl.vllm_importance_sampling_clip_max,
             "num_sampler_logprobs": trl.num_sampler_logprobs,
@@ -346,8 +352,8 @@ class GRPOStrategy:
                 or a HF hub path to the reward model.
 
         Returns:
-            RewardFunc: A callable that accepts prompts and completions and returns rewards,
-                or a path to a reward model.
+            A callable that accepts prompts and completions and returns rewards, or a
+                path to a reward model.
 
         Raises:
             ValueError: If the reward function does not accept at least two arguments.
@@ -381,7 +387,7 @@ class GRPOStrategy:
                 ) from exc
 
     @classmethod
-    def get_rollout_func(cls, rollout_func_fqn: str):
+    def get_rollout_func(cls, rollout_func_fqn: str) -> Callable[..., Any]:
         """
         Returns the rollout function from the given fully qualified name.
 
@@ -390,7 +396,7 @@ class GRPOStrategy:
                                     (e.g. my_module.my_rollout_func)
 
         Returns:
-            Callable rollout function
+            The rollout function.
         """
         try:
             rollout_func_module_name = rollout_func_fqn.split(".")[-1]

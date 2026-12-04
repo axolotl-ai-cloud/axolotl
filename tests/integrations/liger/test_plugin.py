@@ -287,6 +287,8 @@ class TestKernelImplEnv:
         assert os.environ["LIGER_KERNEL_IMPL"] == "cutedsl"
 
     def test_already_imported_checks_loaded_backend_not_env(self, monkeypatch):
+        # cached submodule import doesn't re-import a popped parent package
+        import liger_kernel.ops  # noqa: F401
         import liger_kernel.ops.backends.registry as registry
 
         from axolotl.integrations.liger.plugin import LigerPlugin
@@ -345,6 +347,9 @@ class TestKernelImplEnv:
     def test_raises_when_liger_already_imported_with_other_backend(self, monkeypatch):
         import sys
         import types
+
+        # the stub below is no package, so the registry must already be cached
+        import liger_kernel.ops.backends.registry  # noqa: F401
 
         from axolotl.integrations.liger.plugin import LigerPlugin
 

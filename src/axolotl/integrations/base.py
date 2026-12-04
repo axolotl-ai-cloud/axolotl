@@ -110,6 +110,8 @@ class BasePlugin:
     Note:
         Plugin methods include:
         - register(cfg): Registers the plugin with the given configuration.
+        - get_distributed_env(cfg): Returns environment variables that must be set
+            before the distributed process group is created.
         - load_datasets(cfg): Loads and preprocesses the dataset for training.
         - pre_model_load(cfg): Performs actions before the model is loaded.
         - post_model_build(cfg, model): Performs actions after the model is loaded, but
@@ -141,6 +143,23 @@ class BasePlugin:
 
     def on_config_validation_error(self, cfg: dict):
         """Undo any register()-time side effects after the config is rejected."""
+
+    def get_distributed_env(self, cfg: DictDefault) -> dict[str, str]:
+        """Returns environment variables that must be present before the process group
+        and NCCL communicators are created (e.g. ``NCCL_MAX_CTAS``).
+
+        Called from ``prepare_optim_env`` inside ``load_cfg``, so it runs for every CLI
+        command (train, preprocess, inference, merge-lora, ...), after ``register`` and
+        config validation and before ``pre_model_load`` and any ``torch.distributed``
+        initialization. Values are stringified and applied with
+        ``os.environ.setdefault``, so user-set variables win. This hook must be pure
+        (no CUDA or ``torch.distributed`` calls): it also runs on a GPU-less Ray
+        driver to build the workers' runtime environment.
+
+        Args:
+            cfg: The validated configuration.
+        """
+        return {}
 
     def get_input_args(self) -> str | None:
         """Returns a pydantic model for the plugin's input arguments."""
@@ -270,7 +289,7 @@ class BasePlugin:
             trainer: The trainer object for training.
         """
 
-    def get_training_args(self, cfg: DictDefault):
+    def get_training_args(self, cfg: DictDefault) -> dict | None:
         """
         Returns custom training arguments to set on TrainingArgs.
 
@@ -278,10 +297,12 @@ class BasePlugin:
             cfg: The global axolotl configuration.
 
         Returns:
-            object: dict containing the training arguments.
+            Training argument names mapped to values, or None.
         """
 
-    def get_collator_cls_and_kwargs(self, cfg: DictDefault, is_eval: bool = False):
+    def get_collator_cls_and_kwargs(
+        self, cfg: DictDefault, is_eval: bool = False
+    ) -> tuple[type, dict] | None:
         """
         Returns a custom class for the collator.
 
@@ -290,7 +311,7 @@ class BasePlugin:
             is_eval: Whether this is an eval split.
 
         Returns:
-            class: The class for the collator.
+            A `(collator_cls, collator_kwargs)` tuple, or None.
         """
 
     def create_optimizer(self, cfg: DictDefault, trainer: Trainer) -> Optimizer | None:
@@ -369,7 +390,7 @@ class BasePlugin:
     def on_rollouts_scored(
         self,
         cfg: DictDefault,
-        trainer,
+        trainer: Trainer,
         prompts: list[str],
         completions: list[str],
         rewards: dict[str, list[float]],
@@ -472,6 +493,8 @@ class PluginManager:
         - get_instance(): Static method to get the singleton instance of `PluginManager`.
         - register(plugin_name: str): Registers a new plugin by its name.
         - pre_model_load(cfg): Calls the pre_model_load method of all registered plugins.
+        - get_distributed_env(cfg): Merges all plugins' pre-distributed-init env vars;
+            the same value from several plugins is fine, conflicting values raise.
     """
 
     plugins: OrderedDict[str, BasePlugin] = collections.OrderedDict()
@@ -548,6 +571,26 @@ class PluginManager:
             ):
                 plugin.on_config_validation_error(cfg)
 
+    def get_distributed_env(self, cfg: DictDefault) -> dict[str, str]:
+        """Merges the pre-distributed-init environment variables of all registered plugins.
+
+        Raises:
+            ValueError: If two plugins request different values for the same variable.
+        """
+        merged: dict[str, str] = {}
+        owners: dict[str, str] = {}
+        for plugin_name, plugin in self.plugins.items():
+            for key, value in (plugin.get_distributed_env(cfg) or {}).items():
+                value = str(value)
+                if key in merged and merged[key] != value:
+                    raise ValueError(
+                        f"Plugins '{owners[key]}' and '{plugin_name}' set conflicting "
+                        f"values for {key}: {merged[key]!r} vs {value!r}"
+                    )
+                merged.setdefault(key, value)
+                owners.setdefault(key, plugin_name)
+        return merged
+
     def get_input_args(self) -> list[str]:
         """Returns a list of Pydantic classes for all registered plugins' input arguments.'
 
@@ -561,12 +604,12 @@ class PluginManager:
                 input_args.append(input_args_from_plugin)
         return input_args
 
-    def get_training_args_mixin(self):
+    def get_training_args_mixin(self) -> list[str]:
         """
-        Returns a list of dataclasses for all registered plugins' training args mixins'
+        Returns the training args mixin dataclasses for all registered plugins.
 
         Returns:
-        list[str]: A list of dataclsses
+            Import paths of the plugins' training args mixin dataclasses.
         """
         training_args = []
         for plugin in self.plugins.values():
@@ -750,15 +793,15 @@ class PluginManager:
                 return trainer_cls
         return None
 
-    def get_training_args(self, cfg):
+    def get_training_args(self, cfg: DictDefault) -> dict:
         """
         Calls the get_training_args method of all registered plugins and returns the combined training arguments.
 
-        Parameters:
-        cfg (dict): The configuration for the plugins.
+        Args:
+            cfg: The configuration for the plugins.
 
         Returns:
-        object: The training arguments
+            Training argument names mapped to values, merged across plugins.
         """
         training_args_kwargs = {}
         for plugin in self.plugins.values():
@@ -768,16 +811,18 @@ class PluginManager:
 
         return training_args_kwargs
 
-    def get_collator_cls_and_kwargs(self, cfg, is_eval=False):
+    def get_collator_cls_and_kwargs(
+        self, cfg: DictDefault, is_eval: bool = False
+    ) -> tuple[type, dict] | None:
         """
         Calls the get_collator_cls_and_kwargs method of all registered plugins and returns the first non-None collator class.
 
-        Parameters:
-        cfg (dict): The configuration for the plugins.
-        is_eval (bool): Whether this is an eval split.
+        Args:
+            cfg: The configuration for the plugins.
+            is_eval: Whether this is an eval split.
 
         Returns:
-        object: The collator class, or None if none was found.
+            The first `(collator_cls, collator_kwargs)` tuple, or None if none was found.
         """
         for plugin in self.plugins.values():
             collator = plugin.get_collator_cls_and_kwargs(cfg, is_eval=is_eval)
@@ -909,7 +954,7 @@ class PluginManager:
     def on_rollouts_scored(
         self,
         cfg: DictDefault,
-        trainer,
+        trainer: Trainer,
         prompts: list[str],
         completions: list[str],
         rewards: dict[str, list[float]],

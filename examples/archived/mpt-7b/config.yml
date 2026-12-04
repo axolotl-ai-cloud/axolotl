@@ -36,7 +36,7 @@ torchdistx_path:
 lr_scheduler: cosine
 learning_rate: 0.0000002
 bf16: auto
-tf32: true
+tf32: auto
 resume_from_checkpoint:
 logging_steps: 5
 gptq_groupsize:

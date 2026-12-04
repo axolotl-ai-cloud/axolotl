@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 import addict
 import torch
+from accelerate.utils.memory import clear_device_cache
 from transformers import (
     PretrainedConfig,
     PreTrainedModel,
@@ -36,6 +37,11 @@ from axolotl.monkeypatch.models.recurrent_support import (
 from axolotl.monkeypatch.multipack import (
     SUPPORTED_MULTIPACK_MODEL_TYPES,
     patch_for_multipack,
+)
+from axolotl.utils.activation_checkpointing import (
+    checkpointing_config,
+    fsdp_checkpointing_enabled,
+    offload_placement,
 )
 from axolotl.utils.dict import DictDefault
 from axolotl.utils.logging import get_logger
@@ -150,7 +156,6 @@ class PatchManager:
         self._apply_model_specific_patches()
         self._apply_fp8_patches()
         self._apply_flash_attention_peft_patches()
-        self._apply_trl_offload_patches()
         self._patch_attention()
         self._apply_multipack_patches()
         self._apply_sdpa_varlen_patch()
@@ -464,7 +469,7 @@ class PatchManager:
         if (
             self.cfg.fsdp_config
             and self.cfg.adapter
-            and self.cfg.fsdp_config.activation_checkpointing
+            and fsdp_checkpointing_enabled(self.cfg)
         ):
             from axolotl.monkeypatch.peft.state_dict import (
                 patch_peft_checkpoint_wrapper_prefixes,
@@ -481,9 +486,11 @@ class PatchManager:
             patch_accelerate_fsdp2()
             from axolotl.monkeypatch.accelerate.fsdp2_checkpoint import (
                 patch_fsdp2_full_checkpoint,
+                patch_sharded_adapter_state,
             )
 
             patch_fsdp2_full_checkpoint()
+            patch_sharded_adapter_state()
             # FSDP2 sharding for any torchao Float8Tensor weights (no-op without torchao)
             patch_float8_fsdp()
             if self.cfg.fsdp_config.cpu_ram_efficient_loading:
@@ -654,11 +661,9 @@ class PatchManager:
                 "gemma4_unified_text",
             ):
                 # Shared-KV side channel when activation checkpointing (PR #3611).
-                fsdp_cfg = self.cfg.fsdp_config
                 needs_shared_kv_workaround = (not self.inference) and bool(
-                    self.cfg.gradient_checkpointing
-                    or self.cfg.activation_offloading
-                    or (fsdp_cfg is not None and fsdp_cfg.activation_checkpointing)
+                    checkpointing_config(self.cfg).enabled
+                    or offload_placement(self.cfg, "all") != "none"
                 )
                 if self.cfg.model_config_type in (
                     "gemma4_unified",
@@ -879,18 +884,6 @@ class PatchManager:
             )
 
             patch_fa_peft_integration()
-
-    def _apply_trl_offload_patches(self):
-        """Keep saved-tensor layouts intact under TRL's activation offloader."""
-        # TRL's own trainers (DPO, KTO) run their offloader for any truthy mode, hidden_states too
-        if self.cfg.activation_offloading:
-            from axolotl.monkeypatch.trainer.trl_offload import (
-                patch_trl_logprob_entropy_saved_layout,
-                patch_trl_offload_dense_layout,
-            )
-
-            patch_trl_offload_dense_layout()
-            patch_trl_logprob_entropy_saved_layout()
 
     def _apply_mistral_cross_entropy_patch(self):
         """Apply Mistral cross entropy patch if configured."""
@@ -1121,24 +1114,19 @@ class PatchManager:
 
     def _finalize_moe_expert_quantization(self, model: PreTrainedModel):
         """Log quantization results and set model flag for downstream use."""
-        import torch
-
         model._moe_experts_quantized = False
         if self.cfg.quantize_moe_experts:
             from axolotl.monkeypatch.moe_quant import get_moe_quantized_count
 
             count = get_moe_quantized_count()
             if count > 0:
-                import gc
-
                 model._moe_experts_quantized = True
                 LOG.info(
                     "Quantized %d MoE expert parameter(s) to %s during model loading",
                     count,
                     "4-bit" if self.cfg.load_in_4bit else "8-bit",
                 )
-                gc.collect()
-                torch.cuda.empty_cache()
+                clear_device_cache(garbage_collection=True)
 
     def _apply_tiled_mlp(self, model_type: str):
         if self.cfg.tiled_mlp:
@@ -1293,7 +1281,7 @@ class PatchManager:
 
             from axolotl.monkeypatch.deepspeed_utils import apply_deepspeed_patches
 
-            if self.cfg.activation_offloading is True and (
+            if offload_placement(self.cfg, "all") == "cpu" and (
                 is_deepspeed_zero3_enabled()
                 or os.getenv("ACCELERATE_DEEPSPEED_ZERO_STAGE") == "3"
             ):

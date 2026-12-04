@@ -21,9 +21,10 @@ case "${MULTIGPU_TEST_SUITE}" in
     selection=(-k "not test_axolotl_gdn_cp_parity and not test_fla_cp_four_rank_parity")
     ;;
   gpu_slow_four_rank)
+    bash cicd/install_optmoe.sh
     required_gpus=4
-    tests=(tests/e2e/multigpu/test_ringmaster.py)
-    selection=(-k test_fla_cp_four_rank_parity)
+    tests=(tests/e2e/multigpu/test_ringmaster.py tests/e2e/multigpu/test_ep_optmoe.py)
+    selection=(-k "test_fla_cp_four_rank_parity or test_optmoe_fsdp2_parity")
     ;;
   *) echo "Unknown slow GPU suite: $MULTIGPU_TEST_SUITE" >&2; exit 1 ;;
 esac
@@ -31,11 +32,11 @@ esac
 python -c "import torch; assert torch.cuda.device_count() >= $required_gpus, 'Insufficient CUDA devices'"
 export OMP_NUM_THREADS=1
 
-pytest -v --durations=10 -n0 -m "gpu and slow" \
+python cicd/pytest_testmon.py -v --durations=10 -n0 -m "gpu and slow" \
   "${selection[@]}" "${tests[@]}" \
   --cov=axolotl --cov-report="xml:${MULTIGPU_TEST_SUITE}-coverage.xml"
 
-if [ -n "${CODECOV_TOKEN:-}" ]; then
+if [ "${TESTMON_FULL:-}" = "true" ] && [ -n "${CODECOV_TOKEN:-}" ]; then
   codecovcli upload-process -t "$CODECOV_TOKEN" \
     -f "${MULTIGPU_TEST_SUITE}-coverage.xml" \
     -F "gpu-slow,${MULTIGPU_TEST_SUITE},pytorch-${PYTORCH_VERSION}" || true

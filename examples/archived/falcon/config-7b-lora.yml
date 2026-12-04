@@ -39,8 +39,8 @@ torchdistx_path:
 lr_scheduler: cosine
 learning_rate: 0.00003
 bf16: auto
-tf32: true
-gradient_checkpointing: true
+tf32: auto
+activation_checkpointing: true
 resume_from_checkpoint:
 logging_steps: 1
 attn_implementation: xformers

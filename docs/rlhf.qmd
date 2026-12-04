@@ -375,9 +375,9 @@ datasets:
     type: llama3.ultra
     split: train
 
-gradient_checkpointing: true
-gradient_checkpointing_kwargs:
-  use_reentrant: true
+activation_checkpointing:
+  enabled: true
+  reentrant: true
 ```
 
 KTO supports the following types with the following dataset format:
@@ -524,7 +524,7 @@ Check out our [GRPO cookbook](https://github.com/axolotl-ai-cloud/grpo_code). Fo
 In the latest GRPO implementation, `vLLM` is used to significantly speedup trajectory generation during training. In this example, we're using 4 GPUs - 2 for training, and 2 for vLLM:
 
 ::: {.callout-important}
-Make sure you've installed the correct version of vLLM by including it as an extra when installing axolotl, e.g. `pip install axolotl[vllm]`. This requires `vllm>=0.30.0`.
+Make sure you've installed the correct version of vLLM by including it as an extra when installing axolotl, e.g. `pip install axolotl[vllm]`. This requires `vllm>=0.34.0`.
 :::
 
 ```yaml
@@ -734,11 +734,11 @@ Async GRPO runs on TRL's `AsyncGRPOTrainer`: a rollout process generates and sco
 trl:
   use_vllm: true
   async_prefetch: true         # TRL's AsyncGRPOTrainer
-  vllm_sync_interval: 1        # Sync weights to vLLM every N steps
+  weight_sync_steps: 1        # Sync weights to vLLM every N steps
   max_staleness: 4             # Drop rollouts more than N syncs old
 ```
 
-Axolotl adds zero-advantage filtering (`skip_zero_advantage_batches`), parallel reward processes (`reward_num_workers`), `reward_weights` / `multi_objective_aggregation` / `scale_rewards` / `mask_truncated_completions`, and a choice of loss: TRL's clipped objective (`loss_type: dapo`, the default) or per-token importance weights from the policy/sampler ratio, capped at `vllm_importance_sampling_cap` (`loss_type: cispo`), which learns faster and stays stable with LoRA or higher learning rates. With TRL installed from main, TRL's score centering (`loss_type: score_centering`) is available experimentally. Async GRPO needs a vLLM server, FSDP2 or DDP, conversational prompts, and no reference model (`beta: 0`). See [Async Training Features](grpo.qmd#sec-async) for details, and [Migrating from the data producer trainer](grpo.qmd#sec-data-producer-migration) for the options of axolotl's removed GRPO trainer.
+Axolotl adds zero-advantage filtering (`skip_zero_advantage_batches`), parallel reward processes (`reward_num_workers`), `reward_weights` / `multi_objective_aggregation` / `scale_rewards` / `mask_truncated_completions`, and a choice of loss: TRL's score centering (`loss_type: score_centering`, the default, as in TRL), TRL's clipped objective (`loss_type: dapo`), or per-token importance weights from the policy/sampler ratio, capped at `vllm_importance_sampling_cap` (`loss_type: cispo`), which learns faster than `dapo` and stays stable with LoRA or higher learning rates. Async GRPO needs a vLLM server, FSDP2 or DDP, conversational prompts, and no reference model (`beta: 0`). See [Async Training Features](grpo.qmd#sec-async) for details, and [Migrating from the data producer trainer](grpo.qmd#sec-data-producer-migration) for the options of axolotl's removed GRPO trainer.
 
 ##### vLLM LoRA Sync
 
@@ -790,7 +790,7 @@ rl: grpo
 trl:
   use_vllm: true
   async_prefetch: true
-  vllm_sync_interval: 1
+  weight_sync_steps: 1
   vllm_lora_sync: true
   max_staleness: 4
   num_generations: 8
@@ -810,7 +810,7 @@ micro_batch_size: 2
 max_steps: 500
 learning_rate: 1e-5
 bf16: true
-gradient_checkpointing: true
+activation_checkpointing: true
 ```
 
 ```bash
@@ -831,8 +831,8 @@ fsdp_config:
   auto_wrap_policy: TRANSFORMER_BASED_WRAP
   transformer_layer_cls_to_wrap: Qwen2DecoderLayer
   reshard_after_forward: true
-gradient_checkpointing_kwargs:
-  use_reentrant: false
+activation_checkpointing:
+  reentrant: false
 ```
 
 ```bash
@@ -996,7 +996,7 @@ trl:
   vllm_server_host: 0.0.0.0
   vllm_server_port: 8000
   vllm_lora_sync: true                   # LoRA adapter sync (recommended)
-  vllm_sync_interval: 3
+  weight_sync_steps: 3
   async_prefetch: true                   # Set false for sync mode
   scale_rewards: true
   epsilon: 0.2
@@ -1055,9 +1055,9 @@ datasets:
     split: train[:1%]
 
 attn_implementation: flex_attention   # Strided mode uses flex_attention
-gradient_checkpointing: true
-gradient_checkpointing_kwargs:
-  use_reentrant: true    # Required for flex_attention
+activation_checkpointing:
+  enabled: true
+  reentrant: true    # Required for flex_attention
 ```
 
 ```bash
@@ -1159,7 +1159,7 @@ trl:
   vllm_server_host: localhost
   vllm_server_port: 8000
   vllm_lora_sync: true
-  vllm_sync_interval: 5
+  weight_sync_steps: 5
   async_prefetch: true                     # required for multi-turn
   num_generations: 4
   max_completion_length: 512
@@ -1326,7 +1326,7 @@ gradient_accumulation_steps: 4
 learning_rate: 5.0e-6
 num_epochs: 1
 bf16: true
-gradient_checkpointing: true
+activation_checkpointing: true
 output_dir: ./outputs/qwen2.5-vl-dpo
 ```
 
@@ -1401,7 +1401,7 @@ gradient_accumulation_steps: 1
 learning_rate: 5.0e-6
 num_epochs: 1
 bf16: true
-gradient_checkpointing: true
+activation_checkpointing: true
 output_dir: ./outputs/qwen2.5-vl-grpo
 ```
 

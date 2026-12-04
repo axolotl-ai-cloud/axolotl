@@ -48,11 +48,11 @@ learning_rate: 0.0002
 
 train_on_inputs: false
 bf16: auto
-tf32: true
+tf32: auto
 
-gradient_checkpointing: true
-gradient_checkpointing_kwargs:
-  use_reentrant: false
+activation_checkpointing:
+  enabled: true
+  reentrant: false
 
 logging_steps: 1
 attn_implementation: flash_attention_2

@@ -15,11 +15,15 @@ from transformers import PreTrainedModel, TrainerCallback
 from transformers.trainer_utils import SaveStrategy
 from tree_recurrence.integrations.trl import (
     ChainFixedCountBatcher,
-    ChainTokenBudgetBatcher,
     hidden_layer_types,
 )
 
 from axolotl.core.trainers.async_grpo.config import AxolotlAsyncGRPOConfig
+from axolotl.core.trainers.async_grpo.dispatch import (
+    FreshChainTokenBudgetBatcher,
+    FreshTokenBudgetBatcher,
+    on_demand_dispatch,
+)
 from axolotl.core.trainers.async_grpo.loss import AsyncGRPOLossMixin
 from axolotl.core.trainers.async_grpo.progress import (
     STOP_KEY,
@@ -52,15 +56,16 @@ from axolotl.core.trainers.async_grpo.trl_compat import (
     EmptyIterableDataset,
     FixedCountBatcher,
     RolloutQueueDataset,
-    TokenBudgetBatcher,
     add_fused_lm_head,
     check_version,
-    get_config_model_id,
     install_runtime_patches,
     patched_trainer_module,
+    register_tree_attention,
 )
 from axolotl.core.trainers.async_grpo.weight_sync import (
+    UNPUBLISHED_VERSION,
     AliasingVLLMClient,
+    ExternalWeightTransfer,
     WeightSyncMixin,
 )
 from axolotl.core.trainers.mixins import (
@@ -75,18 +80,9 @@ from axolotl.integrations.base import PluginManager
 from axolotl.monkeypatch.models.recurrent_support import recurrent_layer_types
 from axolotl.monkeypatch.models.tree_packing import packing_support
 from axolotl.utils.logging import get_logger
+from axolotl.utils.lora_precision import is_lora_tensor_name
 
 LOG = get_logger(__name__)
-
-
-def _use_loaded_model(model: PreTrainedModel):
-    """Stand-in for TRL's ``create_model_from_path`` that returns ``model``."""
-
-    def load(_model_id, *_args, **_kwargs):
-        _set_tree_attention(model.get_base_model() if is_peft_model(model) else model)
-        return model
-
-    return load
 
 
 def _set_tree_attention(base: PreTrainedModel) -> None:
@@ -163,6 +159,31 @@ def _is_quantized(model: PreTrainedModel) -> bool:
     )
 
 
+class AdapterPrecisionMixin(AsyncGRPOTrainer):
+    """Saves a PEFT adapter's LoRA tensors in fp32.
+
+    Under FSDP mixed precision, TRL's ``_save`` casts every floating tensor it writes
+    to the bf16/fp16 compute dtype, and FSDP2 trains LoRA factors in that dtype unless
+    ``lora_fp32_gradients`` is set. The adapter is written in fp32 either way; a full
+    model is still written as TRL writes it.
+    """
+
+    def _save(self, output_dir=None, state_dict=None):
+        model = self.accelerator.unwrap_model(self.model)
+        if not is_peft_model(model):
+            return super()._save(output_dir, state_dict)
+        if state_dict is None:
+            state_dict = model.state_dict()
+        state_dict = {
+            name: value.float()
+            if is_lora_tensor_name(name) and value.is_floating_point()
+            else value
+            for name, value in state_dict.items()
+        }
+        # transformers' Trainer._save, without TRL's cast
+        return super(AsyncGRPOTrainer, self)._save(output_dir, state_dict)
+
+
 class AxolotlAsyncGRPOTrainer(
     CheckpointWriteRetryMixin,
     RngLoaderMixin,
@@ -172,6 +193,7 @@ class AxolotlAsyncGRPOTrainer(
     DistributedParallelMixin,
     ActivationOffloadingMixin,
     WeightSyncMixin,
+    AdapterPrecisionMixin,
     AsyncGRPOLossMixin,
     AsyncGRPOTrainer,
 ):
@@ -224,6 +246,12 @@ class AxolotlAsyncGRPOTrainer(
             if args.rollout_loop
             else AxolotlRolloutLoop
         )
+        if args.score_centering and not loop_cls._samples_through_trl:
+            raise ValueError(
+                "`loss_type: score_centering` centers over the sampler's top log-probs, "
+                f"which {loop_cls.__name__} does not request; use `loss_type: dapo` or "
+                "`cispo`."
+            )
         if not reward_funcs and not (
             kwargs.get("rollout_worker")
             or kwargs.get("environment_factory")
@@ -268,14 +296,26 @@ class AxolotlAsyncGRPOTrainer(
                 scale_rewards=args.scale_rewards,
                 reward_num_workers=args.reward_num_workers,
                 trainer_scored=bool(self._trainer_scorers),
+                skip_zero_advantage=args.skip_zero_advantage_batches,
                 **(args.rollout_loop_kwargs or {}),
             )
         }
+        if args.external_weight_sync:
+            if kwargs.get("weight_transfer") is not None:
+                raise ValueError(
+                    "external_weight_sync publishes weights through a plugin and "
+                    "does not take a weight_transfer."
+                )
+            if args.token_budget is None:
+                # TRL would ask the vLLM server for its max_model_len.
+                raise ValueError(
+                    "external_weight_sync needs token_budget (`trl.token_budget`)."
+                )
+            kwargs["weight_transfer"] = ExternalWeightTransfer()
         if args.vllm_lora_alias:
             replacements["VLLMClient"] = functools.partial(
                 AliasingVLLMClient, alias=args.vllm_lora_alias
             )
-        model_id = model
         self._share_prefixes = True
         hide_layer_types: contextlib.AbstractContextManager = contextlib.nullcontext()
         loaded: PreTrainedModel | None = None
@@ -286,9 +326,11 @@ class AxolotlAsyncGRPOTrainer(
             # axolotl hands it the model already wrapped, trainable as it should be.
             loaded = model
             trainable = {n: p.requires_grad for n, p in model.named_parameters()}
-            replacements["create_model_from_path"] = _use_loaded_model(model)
+            register_tree_attention()
+            _set_tree_attention(
+                model.get_base_model() if is_peft_model(model) else model
+            )
             replacements["add_fused_lm_head"] = _add_fused_lm_head_to_base
-            model_id = get_config_model_id(model.config)
             self._share_prefixes = packing_support(model).shares_prefixes
             if recurrent_layer_types(model.config):
                 hide_layer_types = hidden_layer_types(model)
@@ -299,7 +341,7 @@ class AxolotlAsyncGRPOTrainer(
         install_runtime_patches()
         with patched_trainer_module(**replacements), hide_layer_types:
             super().__init__(
-                model=model_id,
+                model=model,
                 reward_funcs=reward_funcs,
                 args=args,
                 train_dataset=train_dataset,
@@ -326,10 +368,11 @@ class AxolotlAsyncGRPOTrainer(
                 "`axolotl vllm-serve`)."
             )
 
-        # TRL's set of trained groups is what it counts epochs and resumes from, so
-        # it holds every consumed group; a pass over the prompts must train one.
+        # TRL counts epochs and resumes from its trained and dropped groups; a pass
+        # over the prompts must train one.
         self._progress = RolloutProgress(
             self._trained_groups,
+            self._dropped_groups,
             epochs_done=self._epochs_consumed,
             stall_groups=len(train_dataset)
             if isinstance(train_dataset, Sized)
@@ -340,6 +383,12 @@ class AxolotlAsyncGRPOTrainer(
         self._step_trains_nothing = False
         self._weights_updated = True
         self.add_callback(_EmptyStepCallback(self))
+        if (
+            args.external_weight_sync
+            and self.accelerator.is_main_process
+            and self.rollout_worker
+        ):
+            self.rollout_worker.update_model_version(UNPUBLISHED_VERSION)
         if self.accelerator.is_main_process:
             queue_view = self.rollout_queue  # type: ignore[has-type]
             scored_here = bool(self._trainer_scorers)
@@ -366,9 +415,14 @@ class AxolotlAsyncGRPOTrainer(
 
     def _epochs_consumed(self) -> bool:
         """Whether ``num_train_epochs`` passes over the prompts were consumed."""
-        target = self._epoch_stop_groups
-        consumed = self._groups_before_resume + len(self._trained_groups)
-        return target is not None and consumed >= target
+        if self._epoch_stop_groups is None:
+            return False
+        target = self._epoch_stop_groups - self._groups_before_resume
+        trained, dropped = self._trained_groups, self._dropped_groups
+        # Checked at every dropped group: build the union only once it can reach it.
+        return (
+            len(trained) + len(dropped) >= target and len(trained | dropped) >= target
+        )
 
     def _stop_token_ids(self) -> frozenset[int]:
         return frozenset([*self.eos_token_ids, self.processing_class.pad_token_id])
@@ -381,9 +435,9 @@ class AxolotlAsyncGRPOTrainer(
         )
         if not self._trainer_scorers:
             token_batcher, count_batcher = (
-                (TokenBudgetBatcher, FixedCountBatcher)
+                (FreshTokenBudgetBatcher, FixedCountBatcher)
                 if self._share_prefixes
-                else (ChainTokenBudgetBatcher, ChainFixedCountBatcher)
+                else (FreshChainTokenBudgetBatcher, ChainFixedCountBatcher)
             )
             replacements: dict[str, Any] = {
                 "TokenBudgetBatcher": _stop_aware(token_batcher),
@@ -394,7 +448,7 @@ class AxolotlAsyncGRPOTrainer(
                     progress=self._progress,
                 ),
             }
-            with patched_trainer_module(**replacements):
+            with patched_trainer_module(**replacements), on_demand_dispatch():
                 return super().get_train_dataloader()
         # TRL's dataloader with the step planner in place of its batchers.
         num_processes = self.accelerator.num_processes
@@ -406,6 +460,7 @@ class AxolotlAsyncGRPOTrainer(
                 check_health_fn=self.rollout_worker.check_health,
                 stale_after_s=self.args.heartbeat_stale_after_s,
                 metrics=self._metrics["train"],
+                dropped_groups=self._dropped_groups,
                 max_staleness=self.args.max_staleness,
                 report_to=self.args.report_to,
             )
@@ -449,23 +504,24 @@ class AxolotlAsyncGRPOTrainer(
                 )
         else:
             dataset = EmptyIterableDataset()
-        return self.accelerator.prepare(
-            DataLoader(
-                dataset,
-                batch_size=1,
-                collate_fn=ScoringCollator(
-                    self.processing_class.pad_token_id,
-                    num_processes,
-                    groups_trained=self._trained_groups,
-                    metrics=self._metrics["train"],
-                    token_budget=max(self.args.token_budget or 0, 0),
-                    recorder=self._trace_recorder,
-                    # `score_step` reports which groups trained.
-                    scorers=self._trainer_scorers,
-                ),
-                num_workers=0,
+        with on_demand_dispatch():
+            return self.accelerator.prepare(
+                DataLoader(
+                    dataset,
+                    batch_size=1,
+                    collate_fn=ScoringCollator(
+                        self.processing_class.pad_token_id,
+                        num_processes,
+                        groups_trained=self._trained_groups,
+                        metrics=self._metrics["train"],
+                        token_budget=max(self.args.token_budget or 0, 0),
+                        recorder=self._trace_recorder,
+                        # `score_step` reports which groups trained.
+                        scorers=self._trainer_scorers,
+                    ),
+                    num_workers=0,
+                )
             )
-        )
 
     def get_batch_samples(self, epoch_iterator, num_batches, device):
         if self._rollouts_stopped:
