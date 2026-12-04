@@ -15,7 +15,9 @@ from accelerate.test_utils import execute_subprocess_async, get_torch_dist_uniqu
 
 from axolotl.utils.dict import DictDefault
 
-from tests.e2e.utils import check_tensorboard
+from tests.e2e.utils import check_tensorboard, requires_flash_attn
+
+pytestmark = [pytest.mark.gpu, requires_flash_attn]
 
 
 @pytest.fixture(name="gkd_min_cfg")
