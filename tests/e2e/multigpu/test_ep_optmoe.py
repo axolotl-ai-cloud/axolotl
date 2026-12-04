@@ -92,7 +92,7 @@ def training_checks():
         if not ExpertParallelPlugin._optmoe_fused_plain_checkpointing(cfg):
             ExpertParallelPlugin._register_checkpoint_saves(cfg, model)
         if backend == "optmoe":
-            plugin._build_optmoe_runtime(cfg)
+            plugin._build_optmoe_runtime(cfg, model)
             # plain checkpointing registers nothing; selective saves topk and the fused op
             assert sac.has_registered_saves() is (checkpointing == "selective")
         if checkpointing is not None:
