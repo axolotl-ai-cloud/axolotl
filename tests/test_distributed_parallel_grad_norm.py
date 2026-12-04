@@ -143,6 +143,22 @@ def test_clip_goes_through_accelerate(monkeypatch):
     assert events == [("accelerate", [param], 1.0)]
 
 
+def test_sagemaker_fp16_clips_master_grads(monkeypatch):
+    from axolotl.core.trainers.mixins import distributed_parallel
+
+    monkeypatch.delenv("PARALLELISM_CONFIG_EP_SIZE", raising=False)
+    monkeypatch.setattr(distributed_parallel, "is_sagemaker_mp_enabled", lambda: True)
+    events = []
+    trainer = _plain_trainer(events)
+    trainer.args.fp16 = True
+    trainer.optimizer = SimpleNamespace(
+        clip_master_grads=lambda max_norm: events.append(("master", max_norm)) or 4.0
+    )
+
+    assert trainer._clip_grad_norm(SimpleNamespace(parameters=lambda: [])) == 4.0
+    assert events == [("master", 1.0)]
+
+
 def test_unclipped_norm_goes_through_accelerate(monkeypatch):
     monkeypatch.delenv("PARALLELISM_CONFIG_EP_SIZE", raising=False)
     events = []
