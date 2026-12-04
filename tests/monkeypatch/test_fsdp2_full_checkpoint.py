@@ -172,8 +172,11 @@ def test_transfer_stages_on_cuda_whenever_a_cuda_backend_is_registered(
     monkeypatch.setattr(dist, "get_backend", lambda group=None: backend)
     monkeypatch.setattr(dist, "get_backend_config", get_backend_config)
     monkeypatch.setattr(dist.distributed_c10d, "_get_default_group", lambda: group)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.accelerator, "current_accelerator", lambda: torch.device("cuda")
+    )
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     assert fsdp2_checkpoint.collective_device(group).type == device
     assert fsdp2_checkpoint._transfer_device().type == device
 

@@ -1388,8 +1388,8 @@ class ModelLoader:
                 del self.model_kwargs["device_map"]  # not compatible with `tp_plan`
             # the TP load places shards by mesh coordinate while later index-less "cuda"
             # allocations follow the current device, which nothing else sets before training
-            if torch.cuda.is_available():
-                torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
+            if torch.accelerator.is_available():
+                torch.accelerator.set_device_index(int(os.environ.get("LOCAL_RANK", 0)))
 
         if self.is_fsdp_enabled:
             if self.cfg.fsdp_config.cpu_ram_efficient_loading:

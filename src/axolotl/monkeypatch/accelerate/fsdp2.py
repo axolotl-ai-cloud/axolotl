@@ -413,12 +413,12 @@ def fsdp2_load_full_state_dict(
         else:
             # Non-sharded parameters
             if _accelerator.is_main_process:
-                sharded_param = full_tensor.to(torch.device("cuda"))
+                sharded_param = full_tensor.to(_accelerator.device)
             else:
                 # broadcast manually
                 sharded_param = torch.empty_like(
                     sharded_meta_param,
-                    device=torch.device("cuda"),
+                    device=_accelerator.device,
                     dtype=sharded_meta_param.dtype,
                 )
             dist.broadcast(sharded_param, src=0)
