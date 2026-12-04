@@ -79,6 +79,18 @@ def test_mtp_survives_resave(tmp_path, max_shard_size):
     assert copy_mtp_weights(str(tmp_path / "base"), out) == 0
 
 
+def test_second_copy_keeps_existing_shard_keys(tmp_path):
+    config = {"num_hidden_layers": 1, "num_nextn_predict_layers": 1}
+    trunk = {"model.layers.0.w": torch.ones(2)}
+    _write_model(tmp_path / "base_a", {**trunk, "mtp.a": torch.ones(2)}, config)
+    _write_model(tmp_path / "base_b", {**trunk, "mtp.b": torch.ones(2)}, config)
+    _write_model(tmp_path / "out", trunk, config)
+
+    assert copy_mtp_weights(str(tmp_path / "base_a"), tmp_path / "out") == 1
+    assert copy_mtp_weights(str(tmp_path / "base_b"), tmp_path / "out") == 1
+    assert _shard_keys(tmp_path / "out") == {"mtp.a", "mtp.b"}
+
+
 def test_quantized_base_into_unquantized_output_is_skipped(tmp_path):
     config = {"num_hidden_layers": 1, "num_nextn_predict_layers": 1}
     trunk = {"model.layers.0.w": torch.ones(2)}

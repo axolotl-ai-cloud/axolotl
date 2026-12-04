@@ -122,9 +122,13 @@ def _copy_mtp_weights(base_model: str, output_dir: Path, revision: str | None) -
             tensors.update(
                 {k: handle.get_tensor(k) for k, f in missing.items() if f == name}
             )
+    existing = {}
+    if (output_dir / MTP_SHARD).exists():
+        with safe_open(output_dir / MTP_SHARD, framework="pt") as handle:
+            existing = {k: handle.get_tensor(k) for k in handle.keys()}
     # write-then-rename: without an index, loaders pick up every *.safetensors, even a partial one
     tmp = output_dir / f"{MTP_SHARD}.tmp"
-    save_file(tensors, tmp, metadata={"format": "pt"})
+    save_file({**existing, **tensors}, tmp, metadata={"format": "pt"})
     tmp.replace(output_dir / MTP_SHARD)
 
     # Single-file outputs get no index, so a later save_pretrained can't leave one dangling
