@@ -45,7 +45,7 @@ lr_scheduler: constant_with_warmup
 learning_rate: 2e-5
 
 bf16: true
-tf32: true
+tf32: auto
 
 attn_implementation: kernels-community/vllm-flash-attn3  # this is not needed if using flash_attn >= 2.8.3
 

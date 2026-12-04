@@ -51,7 +51,7 @@ from axolotl.utils.schemas.enums import (
 )
 from axolotl.utils.schemas.export import ExportConfig
 from axolotl.utils.schemas.fp8 import FP8Config
-from axolotl.utils.schemas.fsdp import FSDPConfig
+from axolotl.utils.schemas.fsdp import FSDP2MixedPrecisionPolicy, FSDPConfig
 from axolotl.utils.schemas.integrations import (
     CometConfig,
     GradioConfig,
@@ -934,7 +934,8 @@ class AxolotlInputConfig(
         json_schema_extra={
             "description": "Use hybrid attention for Gemma 4: flash_attention_2 for sliding window layers "
             "and sdpa for global (full_attention) layers. Global layers have head_dim=512 which "
-            "exceeds flash attention's supported size."
+            "exceeds flash attention's supported size. Text-only: flash attention ignores the "
+            "bidirectional image-token mask, so leave it off for vision training."
         },
     )
 
@@ -1921,6 +1922,23 @@ class AxolotlInputConfig(
                 "fp32_norm_classes is set but fp32_norms is not enabled; "
                 "it will be ignored."
             )
+        return self
+
+    @model_validator(mode="after")
+    def check_fsdp2_mixed_precision_policy(self):
+        policy = self.fsdp_config.mixed_precision_policy if self.fsdp_config else None
+        if isinstance(policy, FSDP2MixedPrecisionPolicy) and self.lora_fp32_gradients:
+            conflicting = [
+                key
+                for key in ("param_dtype", "reduce_dtype")
+                if getattr(policy, key) is not None
+            ]
+            if conflicting:
+                raise ValueError(
+                    f"fsdp_config.mixed_precision_policy.{conflicting[0]} conflicts with "
+                    "lora_fp32_gradients, which sets the FSDP2 param_dtype to native and "
+                    "reduce_dtype to float32. Drop one of them."
+                )
         return self
 
     @model_validator(mode="after")

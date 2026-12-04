@@ -21,6 +21,9 @@ class TestE2eQwen:
     Test cases for qwen models
     """
 
+    @pytest.mark.skip_xpu(
+        reason="the test sets tf32: true, which transformers rejects without CUDA"
+    )
     @pytest.mark.parametrize("base_model", ["axolotl-ai-co/tiny-qwen2-129m"])
     def test_dpo(self, base_model, temp_dir):
         cfg = DictDefault(
@@ -61,7 +64,7 @@ class TestE2eQwen:
                 "lr_scheduler": "cosine",
                 "flash_attention": True,
                 "bf16": "auto",
-                "tf32": True,
+                "tf32": "auto",
                 "activation_checkpointing": True,
                 "save_first_step": False,
             }

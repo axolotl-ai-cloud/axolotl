@@ -692,6 +692,40 @@ def _adapter_export_names(model, values, adapter):
     return mapping
 
 
+def select_adapter_state(model, state, adapter):
+    """PEFT's adapter selection of ``state``, keeping its values (sharded DTensors stay sharded)."""
+    # PEFT >= 0.22 gathers DTensor values into full tensors, a collective that fails on
+    # CPU-offloaded shards; select by name instead
+    return {
+        key: state[names[0]]
+        for key, names in _adapter_export_names(model, state, adapter).items()
+    }
+
+
+def patch_sharded_adapter_state():
+    """Keep Accelerate's sharded adapter checkpoints sharded under PEFT >= 0.22."""
+    from accelerate.utils import fsdp_utils
+
+    original = fsdp_utils._get_model_state_dict
+    if getattr(original, "_axolotl_sharded_adapter", False):
+        return
+
+    @wraps(original)
+    def get_state(model, adapter_only=False, sd_options=None):
+        # sd_options is set only for FSDP2; FSDP1 state holds no DTensors
+        if (
+            adapter_only
+            and sd_options is not None
+            and not sd_options.full_state_dict
+            and getattr(model, "peft_config", None) is not None
+        ):
+            return select_adapter_state(model, model.state_dict(), model.active_adapter)
+        return original(model, adapter_only=adapter_only, sd_options=sd_options)
+
+    get_state._axolotl_sharded_adapter = True
+    fsdp_utils._get_model_state_dict = get_state
+
+
 def _adapter_model_state(model, exports=None):
     """Canonical name -> parameter/buffer of every tensor the PEFT export holds; ``exports``
     (when given) receives each adapter's export-key mapping."""

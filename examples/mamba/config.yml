@@ -34,7 +34,7 @@ train_on_inputs: false
 group_by_length: true
 
 bf16: auto
-tf32: true
+tf32: auto
 
 activation_checkpointing: false
 resume_from_checkpoint:

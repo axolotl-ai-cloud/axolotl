@@ -57,7 +57,7 @@ lr_scheduler: cosine
 learning_rate: 1e-4
 
 bf16: true
-tf32: true
+tf32: auto
 
 logging_steps: 1
 attn_implementation: flash_attention_2

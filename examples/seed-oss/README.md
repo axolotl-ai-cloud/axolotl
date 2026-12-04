@@ -12,9 +12,6 @@ This guide shows how to fine-tune it with Axolotl with multi-turn conversations 
     ```bash
     # Ensure you have a compatible version of Pytorch installed
     uv pip install 'axolotl>=0.16.1'
-
-    # Install Cut Cross Entropy
-    python scripts/cutcrossentropy_install.py | sh
     ```
 
 2. Run the finetuning example:

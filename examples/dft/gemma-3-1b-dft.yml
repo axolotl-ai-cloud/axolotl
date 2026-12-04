@@ -29,7 +29,7 @@ warmup_ratio: 0.1
 weight_decay: 0.0
 
 bf16: auto
-tf32: true
+tf32: auto
 
 activation_checkpointing:
   enabled: true

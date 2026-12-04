@@ -4,7 +4,6 @@ Model loader class implementation for loading, configuring, and patching various
 
 from __future__ import annotations
 
-import gc
 import math
 import os
 from collections.abc import Iterator
@@ -20,6 +19,7 @@ import transformers
 import transformers.modeling_utils
 from accelerate import init_empty_weights
 from accelerate.parallelism_config import ParallelismConfig
+from accelerate.utils.memory import clear_device_cache
 from peft import (
     PeftConfig,
     PeftMixedModel,
@@ -80,6 +80,7 @@ from axolotl.utils.fp32_norms import (
 )
 from axolotl.utils.logging import get_logger
 from axolotl.utils.model_shard_quant import load_sharded_model_quant
+from axolotl.utils.precision.fsdp2 import policy_mapping
 from axolotl.utils.schemas.enums import RLType
 from axolotl.utils.schemas.peft import VALUE_INDEPENDENT_LORA_INIT
 
@@ -393,6 +394,8 @@ class ModelLoader:
                 upcast_lora_parameters(self.model)
         if self.cfg.fp32_norms:
             tag_model_fp32_norms(self.model, self.cfg)
+        if (mapping := policy_mapping(self.cfg.fsdp_config)) is not None:
+            self.model._axolotl_fsdp2_mp_policy = mapping
 
         return self.model, lora_config
 
@@ -957,8 +960,7 @@ class ModelLoader:
             log_gpu_memory_usage(LOG, "after adapters", self.model.device)
 
         for _ in range(3):
-            gc.collect()
-            torch.cuda.empty_cache()
+            clear_device_cache(garbage_collection=True)
 
     def _set_parallel_config(self):
         """Set parallelism configuration (DP, FSDP, TP, CP) in PartialState/Accelerator"""
@@ -1205,11 +1207,21 @@ class ModelLoader:
                 self.cfg.attn_implementation, self.cfg.attn_implementation
             )
             hf_impl = self._resolve_flash_attention_4(hf_impl)
+            hf_impl = self._gemma4_hybrid_attention(hf_impl)
             self.model_kwargs["attn_implementation"] = hf_impl
             self.model_config._attn_implementation = hf_impl
 
         if self.cfg.low_cpu_mem_usage:
             self.model_kwargs["low_cpu_mem_usage"] = True
+
+    def _gemma4_hybrid_attention(self, hf_impl):
+        """Gemma 4 multimodal classes refuse flash attention; scope it to the text config."""
+        if not self.cfg.gemma4_hybrid_attn_impl or self.model_config.model_type not in (
+            "gemma4",
+            "gemma4_unified",
+        ):
+            return hf_impl
+        return {"": "sdpa", "text_config": hf_impl}
 
     def _resolve_flash_attention_4(self, hf_impl):
         """Prefer native FA4 over the FA2 path when FA4 is installed and usable.

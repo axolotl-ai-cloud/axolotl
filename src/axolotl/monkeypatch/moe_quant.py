@@ -6,6 +6,7 @@ from typing import TypedDict
 import bitsandbytes as bnb
 import torch
 import torch.nn.utils.parametrize as P
+from accelerate.utils.memory import clear_device_cache
 
 from axolotl.utils.logging import get_logger
 
@@ -178,7 +179,7 @@ def patch_moe_quantization_on_load(cfg):
 
                 # Release the bf16 tensor so CUDA memory is freed immediately.
                 param_value.data = torch.empty(0, device="cpu")
-                torch.cuda.empty_cache()
+                clear_device_cache()
 
     transformers.core_model_loading.set_param_for_module = _patched_set_param_for_module
     _moe_load_state["patched"] = True

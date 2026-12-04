@@ -80,7 +80,7 @@ weight_decay: 0.0
 max_grad_norm: 1.0
 
 bf16: true
-tf32: true
+tf32: auto
 
 activation_checkpointing:
   enabled: true

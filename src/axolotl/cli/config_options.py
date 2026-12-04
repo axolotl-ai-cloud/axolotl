@@ -2842,7 +2842,7 @@ AXOLOTL_CONFIG_CLI_OPTIONS = (
         ("--gemma4-hybrid-attn-impl/--no-gemma4-hybrid-attn-impl",),
         None,
         None,
-        "Use hybrid attention for Gemma 4: flash_attention_2 for sliding window layers and sdpa for global (full_attention) layers. Global layers have head_dim=512 which exceeds flash attention's supported size.",
+        "Use hybrid attention for Gemma 4: flash_attention_2 for sliding window layers and sdpa for global (full_attention) layers. Global layers have head_dim=512 which exceeds flash attention's supported size. Text-only: flash attention ignores the bidirectional image-token mask, so leave it off for vision training.",
     ),
     (
         ("--large-head-attention",),
@@ -3076,7 +3076,7 @@ AXOLOTL_CONFIG_CLI_OPTIONS = (
         ("--fsdp-config.mixed-precision-policy",),
         "fsdp_config__mixed_precision_policy",
         "str",
-        "Mixed precision policy for FSDP (e.g., 'fp16', 'bf16')",
+        "FSDP2 mixed-precision policy as a mapping of param_dtype, reduce_dtype, output_dtype, cast_forward_inputs and overrides; unset fields keep the policy derived from bf16/fp16. output_dtype applies to the model output (root unit) only. A string value is accepted but has no effect.",
     ),
     (
         ("--fsdp-version",),

@@ -36,9 +36,11 @@ from .args import CutCrossEntropyArgs as CutCrossEntropyArgs
 
 LOG = get_logger(__name__)
 
+# --force-reinstall: removing an old cut-cross-entropy deletes files the new package shares
 _CCE_INSTALL_MESSAGE = (
-    "Please install Axolotl's fork of cut_cross_entropy with transformers support using "
-    '`pip uninstall -y cut-cross-entropy && pip install "cut-cross-entropy[transformers] @ git+https://github.com/axolotl-ai-cloud/ml-cross-entropy.git@v0.2.1"`'
+    "Axolotl's fork of cut_cross_entropy is the `axolotl-cut-cross-entropy` package. "
+    "Replace any older install with "
+    '`pip uninstall -y cut-cross-entropy && pip install --force-reinstall --no-deps "axolotl-cut-cross-entropy==0.3.2"`'
 )
 
 # logit transforms the generic (Llama) CCE forward drops, mapped to their no-op value

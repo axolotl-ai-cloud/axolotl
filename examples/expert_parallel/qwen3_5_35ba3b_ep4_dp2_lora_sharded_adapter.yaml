@@ -66,7 +66,7 @@ learning_rate: 1.0e-4
 warmup_steps: 0
 
 bf16: true
-tf32: true
+tf32: auto
 attn_implementation: flash_attention_2
 
 fsdp_version: 2

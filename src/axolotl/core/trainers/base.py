@@ -17,7 +17,8 @@ from typing import Any, Callable, Literal, Optional
 import datasets
 import safetensors
 import torch
-from accelerate.state import AcceleratorState
+from accelerate.state import AcceleratorState, PartialState
+from accelerate.utils.memory import clear_device_cache
 from datasets import Dataset
 from peft import PeftModel
 from torch.utils.data import (
@@ -1076,6 +1077,9 @@ class AxolotlTrainer(
         use_configured_state = accelerator_config.get("use_configured_state", False)
         if not use_configured_state:
             AcceleratorState._reset_state(reset_partial_state=True)
+            # the reset drops the CPU choice TrainingArguments made for use_cpu
+            if self.args.use_cpu:
+                PartialState(cpu=True)
 
         super().create_accelerator_and_postprocess()
         self._skip_placement_of_host_resident_models()
@@ -1412,16 +1416,18 @@ class AxolotlTrainer(
                     engine.save_checkpoint = previous
 
         # Reclaim VRAM held by the FSDP full-state-dict gather.
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        clear_device_cache(garbage_collection=True)
 
         return result
 
     # TODO(wing): remove once https://github.com/huggingface/transformers/pull/39866/files is merged
     def _save(self, output_dir: Optional[str] = None, state_dict=None):
-        # If we are executing this function, we are the process zero, so we don't check for that.
         output_dir = output_dir if output_dir is not None else self.args.output_dir
+        # save_model calls _save on every rank; non-writers only stay to join the load-time TP gathers
+        if not self.args.should_save and not getattr(
+            self, "is_distributed_loading_by_transformers", False
+        ):
+            return
         os.makedirs(output_dir, exist_ok=True)
         LOG.info(f"Saving model checkpoint to {output_dir}")
         self._save_fsdp2_model_only_checkpoint(output_dir, state_dict)
@@ -1477,7 +1483,7 @@ class AxolotlTrainer(
                     is_main_process=self.accelerator.is_main_process,
                     **save_kwargs,
                 )
-            else:
+            elif self.args.should_save:
                 LOG.info(
                     "Trainer.model is not a `PreTrainedModel`, only saving its state dict."
                 )
@@ -1493,6 +1499,9 @@ class AxolotlTrainer(
                 is_main_process=self.accelerator.is_main_process,
                 **save_kwargs,
             )
+
+        if not self.args.should_save:
+            return
 
         if self.processing_class is not None:
             self.processing_class.save_pretrained(output_dir)

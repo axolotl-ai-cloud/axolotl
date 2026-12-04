@@ -39,7 +39,7 @@ lr_scheduler: constant_with_warmup
 learning_rate: 2e-6
 
 bf16: true
-tf32: true
+tf32: auto
 
 logging_steps: 1
 saves_per_epoch: 1

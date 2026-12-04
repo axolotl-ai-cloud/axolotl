@@ -4,7 +4,7 @@ import fnmatch
 import json
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,7 @@ from transformers.utils.import_utils import is_torch_npu_available
 
 from axolotl.utils.dict import DictDefault
 from axolotl.utils.logging import get_logger
+from axolotl.utils.precision.fsdp2 import root_param_dtype
 from axolotl.utils.schemas.activation_checkpointing import (
     migrate_legacy_checkpointing_keys,
 )
@@ -580,11 +581,15 @@ class TrainingValidationMixin:
             return data
         fsdp_config = data.get("fsdp_config") or {}
         # the `fsdp_` prefix is stripped by another validator, which may not have run yet
-        policy = str(
+        policy = (
             fsdp_config.get("mixed_precision_policy")
             or fsdp_config.get("fsdp_mixed_precision_policy")
             or ""
-        ).lower()
+        )
+        if isinstance(policy, Mapping):
+            dtype = root_param_dtype(policy)
+            policy = {"bfloat16": "bf16", "float16": "fp16", None: ""}.get(dtype, dtype)
+        policy = str(policy).lower()
         half_param_dtype = policy in ("bf16", "fp16") or (
             policy == "" and (data.get("bf16") is True or data.get("fp16") is True)
         )
@@ -1472,6 +1477,15 @@ class OptimizationValidationMixin:
                 raise ValueError(
                     "Muon optimizer is currently incompatible with DeepSpeed"
                 )
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_adam_mini(cls, data):
+        # adam-mini routes params by name, so LoRA factors under q_proj/k_proj
+        # get reshaped into attention heads they don't have
+        if data.get("optimizer") == "adam_mini" and data.get("adapter"):
+            raise ValueError("adam_mini only supports full fine-tuning (no adapter).")
         return data
 
     @model_validator(mode="before")
@@ -2364,13 +2378,14 @@ class ModelCompatibilityValidationMixin:
     def check_torch_expert_parallel_checkpointing(self):
         if (getattr(self, "expert_parallel_size", 1) or 1) <= 1:
             return self
-        if self._resolved_expert_parallel_backend() != "torch":
+        backend = self._resolved_expert_parallel_backend()
+        if backend not in ("torch", "optmoe"):
             return self
         # recompute has to replay the forward's routing through a SAC policy
         checkpointing = self.activation_checkpointing
         if checkpointing.enabled and checkpointing.reentrant:
             raise ValueError(
-                "expert_parallel_backend: torch requires non-reentrant activation "
+                f"expert_parallel_backend: {backend} requires non-reentrant activation "
                 "checkpointing (activation_checkpointing.reentrant: false): "
                 "recompute must reuse the forward's routing, which reentrant "
                 "checkpointing cannot guarantee"
@@ -2384,6 +2399,72 @@ class ModelCompatibilityValidationMixin:
             raise ValueError(
                 "expert_parallel_dispatch_chunks > 1 requires expert_parallel_backend: "
                 "torch (DeepEP dispatches the whole batch in one fused kernel)"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def check_expert_parallel_optmoe(self):
+        if (getattr(self, "expert_parallel_size", 1) or 1) <= 1:
+            return self
+        if getattr(self, "expert_parallel_backend", None) != "optmoe":
+            if (
+                getattr(self, "expert_parallel_optmoe_precision", None) or "auto"
+            ) != "auto":
+                LOG.warning(
+                    "expert_parallel_optmoe_precision only applies to "
+                    "expert_parallel_backend: optmoe; ignored."
+                )
+            return self
+        mode = getattr(self, "expert_parallel_optmoe_mode", None) or "auto"
+        precision = getattr(self, "expert_parallel_optmoe_precision", None) or "auto"
+        # the fused LoRA precisions need use_sonicmoe for the expert-LoRA forward (and
+        # nvfp4_lora for its loader), so that flag is not an ignored local kernel there
+        lora = getattr(self, "adapter", None) == "lora"
+        nvfp4_lora = precision.endswith("_lora") or (
+            lora
+            and (
+                precision == "auto"
+                or (
+                    precision in ("bf16", "mxfp8", "fp8")
+                    and getattr(self, "expert_parallel_optmoe_fused_lora", True)
+                    is not False
+                )
+            )
+        )
+        ignored = [
+            key
+            for key in ("use_sonicmoe", "use_scattermoe")
+            if getattr(self, key, False) and not (nvfp4_lora and key == "use_sonicmoe")
+        ]
+        if getattr(self, "experts_implementation", None) not in (
+            None,
+            "grouped_mm",
+            "expert_parallel",
+        ) and not (nvfp4_lora and self.experts_implementation == "sonicmoe"):
+            ignored.append(f"experts_implementation: {self.experts_implementation}")
+        if ignored and mode == "fused":
+            LOG.warning(
+                f"expert_parallel_optmoe_mode: fused fuses dispatch, experts and combine, "
+                f"so the local experts kernel ({', '.join(ignored)}) is ignored; it is used "
+                "only if optmoe falls back to the torch backend. Set "
+                "expert_parallel_optmoe_mode: dispatch (or auto) to run it on optmoe's "
+                "peer dispatch."
+            )
+        if (
+            mode == "dispatch"
+            and (getattr(self, "expert_parallel_optmoe_precision", None) or "auto")
+            != "auto"
+        ):
+            LOG.warning(
+                "expert_parallel_optmoe_precision only applies to "
+                "expert_parallel_optmoe_mode: fused; the dispatch mode moves BF16 rows "
+                "and the local experts kernel sets the compute precision. Ignored."
+            )
+        if (getattr(self, "expert_parallel_dispatch_chunks", None) or 1) > 1:
+            LOG.warning(
+                "expert_parallel_dispatch_chunks is ignored by expert_parallel_backend: "
+                "optmoe (the fused mode overlaps communication inside its kernels; the "
+                "dispatch mode moves the whole batch per layer)."
             )
         return self
 

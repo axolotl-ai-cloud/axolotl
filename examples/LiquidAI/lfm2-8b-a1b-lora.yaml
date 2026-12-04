@@ -43,7 +43,7 @@ lr_scheduler: cosine
 learning_rate: 5e-5
 
 bf16: true
-tf32: true
+tf32: auto
 
 activation_checkpointing: true
 resume_from_checkpoint:

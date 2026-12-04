@@ -18,6 +18,10 @@ from axolotl.monkeypatch.accelerate.fsdp2_grouping import (
 from axolotl.utils.bench import log_gpu_memory_usage
 from axolotl.utils.fp32_norms import get_fp32_norm_patterns, shard_norms_fp32
 from axolotl.utils.logging import get_logger
+from axolotl.utils.precision.fsdp2 import (
+    plan_override_units,
+    resolve_policies,
+)
 
 LOG = get_logger(__name__)
 
@@ -220,10 +224,22 @@ def fsdp2_load_full_state_dict(
 
     # keep_vars: tell params from buffers by type, since named_parameters() keys keep
     # the `_checkpoint_wrapped_module.` segment that state_dict() strips.
+    from axolotl.integrations.expert_parallel.nvfp4_lora import is_nvfp4_tensor
+
     meta_sharded_sd = model.state_dict(keep_vars=True)
     sharded_sd = {}
 
     for param_name, sharded_meta_param in meta_sharded_sd.items():
+        if (
+            not sharded_meta_param.is_meta
+            and not hasattr(sharded_meta_param, "device_mesh")
+            and not sharded_meta_param.requires_grad
+            and is_nvfp4_tensor(sharded_meta_param)
+        ):
+            # kept real through the meta move (nvfp4_lora's rank-local frozen experts)
+            sharded_sd[param_name] = sharded_meta_param
+            full_sd.pop(param_name, None)
+            continue
         nvfp4_cls = _nvfp4_local_tensor_cls(sharded_meta_param)
 
         # EP-sharded experts as DTensors (pure EP per-rank mesh, or an EP×dp_shard subgroup): every
@@ -516,7 +532,7 @@ def _install_requested_native_nvfp4_merge_aware_lora_linears(model) -> int:
     return installed
 
 
-_CACHE_KWARGS = ("past_key_values", "past_key_value", "layer_past")
+_CACHE_KWARGS = ("cache", "past_key_values", "past_key_value", "layer_past")
 
 
 def _drop_cache_kwargs(module, args, kwargs):
@@ -733,7 +749,16 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
             else None
         ),
     }
-    if getattr(model, "_axolotl_lora_fp32_gradients", False):
+    precision = resolve_policies(
+        getattr(model, "_axolotl_fsdp2_mp_policy", None),
+        fsdp2_kwargs["mp_policy"],
+        lora_fp32_gradients=getattr(model, "_axolotl_lora_fp32_gradients", False),
+    )
+    if precision is not None:
+        fsdp2_kwargs["mp_policy"], precision_overrides, root_policy = precision
+        # on the model, not the shared plugin: models prepared later keep their own policy
+        model._axolotl_fsdp2_default_mp_policy = fsdp2_kwargs["mp_policy"]
+    elif getattr(model, "_axolotl_lora_fp32_gradients", False):
         from axolotl.utils.lora_precision import lora_fsdp2_precision_policy
 
         fsdp2_kwargs["mp_policy"] = lora_fsdp2_precision_policy(
@@ -775,8 +800,17 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
             )
 
             ep_local_state = expert_parallel_local_state(model)
+        # The frozen NVFP4 experts of nvfp4_lora are this rank's EP slice outside FSDP: no
+        # broadcast refills them, so they skip the meta round trip.
+        from axolotl.integrations.expert_parallel.nvfp4_lora import (
+            detach_frozen_experts,
+            reattach_frozen_experts,
+        )
+
+        kept_experts = detach_frozen_experts(model)
         # We move the model to meta device, as then sharding happens on meta device
         model = model.to(torch.device("meta"))
+        reattach_frozen_experts(kept_experts)
         # We need to re-tie the weights, not exactly sure why, but if we don't do this, reference to `lm_head/embed_tokens` stay hanging -> more VRAM usage
         # We assume `transformers` models have a `tie_weights` method if they support it
         if hasattr(model, "tie_weights"):
@@ -950,7 +984,18 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
             shard_fp32_modules(model, fsdp2_kwargs)
             cast_residual_fp32(model)
 
-        if auto_wrap_policy is not None:
+        override_units: dict = {}
+        root_kwargs = fsdp2_kwargs
+        if precision is not None:
+            override_units = plan_override_units(
+                model,
+                precision_overrides,
+                head=head_no_wrap,
+                direct_read=set(nf4_unwrapped_children) | set(tied_no_wrap),
+            )
+            root_kwargs = {**fsdp2_kwargs, "mp_policy": root_policy}
+
+        if auto_wrap_policy is not None or override_units:
             for module in get_module_children_bottom_up(model)[:-1]:
                 if (
                     module in nf4_unwrapped_children
@@ -965,12 +1010,21 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
                     continue
                 if is_peft_model and isinstance(module, LoraLayer):
                     log_bias_dtype_mismatch |= _process_lora_module_for_fsdp(module)
-                if auto_wrap_policy(module) and not isinstance(module, FSDPModule):
+                unit_policy = override_units.get(module)
+                if (
+                    unit_policy is not None
+                    or (auto_wrap_policy is not None and auto_wrap_policy(module))
+                ) and not isinstance(module, FSDPModule):
                     carve_trainable_dtype(module, fsdp2_kwargs, pinned=no_carve)
-                    fully_shard(module, **fsdp2_kwargs)
+                    if unit_policy is None:
+                        fully_shard(module, **fsdp2_kwargs)
+                    else:
+                        fully_shard(
+                            module, **{**fsdp2_kwargs, "mp_policy": unit_policy}
+                        )
 
         carve_trainable_dtype(model, fsdp2_kwargs, pinned=no_carve)
-        fully_shard(model, **fsdp2_kwargs)
+        fully_shard(model, **root_kwargs)
 
     if log_bias_dtype_mismatch:
         LOG.warning(
