@@ -18,7 +18,7 @@ sequences (DeepSpeed >= 0.18.2).
 ## Configuration
 
 Install `pip install 'axolotl[ringmaster]'` and use torch >= 2.13. The integration
-targets Transformers 5.25.1, Accelerate 1.15.0, and axolotl-ringmaster ≥0.2.9.
+targets Transformers 5.26.0, Accelerate 1.15.0, and axolotl-ringmaster ≥0.2.9.
 
 ```yaml
 context_parallel_size: 4
