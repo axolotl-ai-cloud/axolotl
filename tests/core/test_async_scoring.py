@@ -739,7 +739,11 @@ def test_steps_with_no_trainable_samples_take_a_zero_loss(
     step_logs = [log for log in trainer.state.log_history if "loss" in log]
     assert [log["loss"] for log in step_logs] == [0.0, 0.0]
     assert all(log["sample/excluded_frac"] == 1.0 for log in step_logs)
-    assert not any("ratio" in log or "kl" in log for log in step_logs)
+    assert not any(
+        key.startswith(("sampling/importance_sampling_ratio", "sampling/sampling_logp"))
+        for log in step_logs
+        for key in log
+    )
     # The cold sync only: neither step changed the weights.
     assert trainer.weight_transfer.syncs == 1
 

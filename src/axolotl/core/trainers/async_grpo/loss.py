@@ -136,28 +136,40 @@ class AsyncGRPOLossMixin(AsyncGRPOTrainer):
             stats = torch.stack(
                 [
                     ratio.sum(),
-                    ((ratio - 1) - log_ratio).sum(),
+                    log_ratio.abs().sum(),
                     entropy.sum(),
                     count,
                     *(value.float().sum() for value in token_means.values()),
                 ]
             )
             stats = self.accelerator.reduce(stats, reduction="sum").tolist()
-            ratio_sum, kl_sum, entropy_sum, global_count = stats[:4]
+            ratio_sum, logp_diff_sum, entropy_sum, global_count = stats[:4]
             token_sums = stats[4:]
-            local_min = ratio.min() if ratio.numel() else ratio.new_tensor(float("inf"))
-            ratio_min = self.accelerator.gather(local_min.float().reshape(1)).min()
+            if ratio.numel():
+                extremes = torch.stack(
+                    [-ratio.min(), ratio.max(), log_ratio.abs().max()]
+                ).float()
+            else:
+                extremes = ratio.new_full((3,), float("-inf"), dtype=torch.float32)
+            neg_ratio_min, ratio_max, logp_diff_max = (
+                self.accelerator.gather(extremes).view(-1, 3).max(0).values.tolist()
+            )
             metrics = self._metrics["train"]
             # Trainer-side scoring can leave a micro-batch no trained token on any
             # rank. The count is reduced, so every rank skips these together.
             if global_count:
-                metrics["ratio"].append(ratio_sum / global_count)
-                metrics["kl"].append(kl_sum / global_count)
+                metrics["sampling/importance_sampling_ratio/mean"].append(
+                    ratio_sum / global_count
+                )
+                metrics["sampling/sampling_logp_difference/mean"].append(
+                    logp_diff_sum / global_count
+                )
                 metrics["entropy"].append(entropy_sum / global_count)
                 for name, total in zip(token_means, token_sums, strict=True):
                     metrics[name].append(total / global_count)
-            if torch.isfinite(ratio_min):
-                metrics["sampling/ratio_min"].append(ratio_min.item())
+                metrics["sampling/importance_sampling_ratio/min"].append(-neg_ratio_min)
+                metrics["sampling/importance_sampling_ratio/max"].append(ratio_max)
+                metrics["sampling/sampling_logp_difference/max"].append(logp_diff_max)
             if loss_type == "dapo":
                 num_seq = int(segment_id.max()) + 1 if segment_id.numel() else 0
 

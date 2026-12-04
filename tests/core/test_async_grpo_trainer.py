@@ -1238,7 +1238,9 @@ def test_trains_axolotl_loaded_lora_model_on_cpu(
     # The positive-advantage half was sampled with probability 1, so its ratio is the
     # policy's own probability; the negative half was sampled far less likely.
     ratio_mins = [
-        log["sampling/ratio_min"] for log in logs if "sampling/ratio_min" in log
+        log["sampling/importance_sampling_ratio/min"]
+        for log in logs
+        if "sampling/importance_sampling_ratio/min" in log
     ]
     assert ratio_mins and max(ratio_mins) < 1.0
 
@@ -1273,7 +1275,12 @@ TRL_LOSSES = {
         # Ratios on both sides of the trust region, for both advantage signs.
         {"old_log_probs": lambda g: (-12.0, -8.0, -12.0, -8.0)[g], "loss_type": "dapo"},
         ("clip_ratio/low_mean", "clip_ratio/high_mean"),
-        ("clip_ratio/", "ratio", "kl", "entropy"),
+        (
+            "clip_ratio/",
+            "sampling/importance_sampling_ratio/",
+            "sampling/sampling_logp_difference/",
+            "entropy",
+        ),
     ),
     "score_centering": (
         # Around the policy's log-prob over 12 candidates, on both sides of the mask.
@@ -1284,7 +1291,12 @@ TRL_LOSSES = {
             "loss_type": "score_centering",
         },
         ("sampling/masked_mean",),
-        ("sampling/masked_mean", "sampling/sampler_mass", "ratio", "kl"),
+        (
+            "sampling/masked_mean",
+            "sampling/sampler_mass",
+            "sampling/importance_sampling_ratio/",
+            "sampling/sampling_logp_difference/",
+        ),
     ),
 }
 
