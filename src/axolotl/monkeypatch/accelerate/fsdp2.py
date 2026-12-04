@@ -652,6 +652,26 @@ def fsdp2_apply_ac(accelerator, model: torch.nn.Module) -> torch.nn.Module:
     return model
 
 
+def _checkpointed_layers_to_skip(
+    model: torch.nn.Module, policy
+) -> dict[torch.nn.Module, torch.nn.Module]:
+    """Layers whose activation-checkpoint wrapper gets the FSDP unit instead, so FSDP's
+    hooks stay outside the checkpointed (and compiled) region, mapped to that wrapper.
+    A layer also registered elsewhere keeps its own unit."""
+    references: dict[torch.nn.Module, int] = {}
+    for parent in model.modules():
+        for child in parent._modules.values():
+            if child is not None:
+                references[child] = references.get(child, 0) + 1
+    return {
+        module._checkpoint_wrapped_module: module
+        for module in model.modules()
+        if hasattr(module, "_checkpoint_wrapped_module")
+        and policy(module)
+        and references.get(module._checkpoint_wrapped_module) == 1
+    }
+
+
 def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
     """Prepares the model for FSDP2 in-place. Also returns the model to avoid misuse of the original model.
 
@@ -996,11 +1016,22 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
                 direct_read=set(nf4_unwrapped_children) | set(tied_no_wrap),
             )
             root_kwargs = {**fsdp2_kwargs, "mp_policy": root_policy}
+        checkpointed_layers = (
+            _checkpointed_layers_to_skip(model, auto_wrap_policy)
+            if auto_wrap_policy is not None
+            else {}
+        )
+        # the wrapper takes the layer's unit, so it takes the layer's override too
+        override_units = {
+            checkpointed_layers.get(module, module): policy
+            for module, policy in override_units.items()
+        }
 
         if auto_wrap_policy is not None or override_units:
             for module in get_module_children_bottom_up(model)[:-1]:
                 if (
-                    module in nf4_unwrapped_children
+                    module in checkpointed_layers
+                    or module in nf4_unwrapped_children
                     or module in tied_no_wrap
                     or module in head_no_wrap
                 ):
