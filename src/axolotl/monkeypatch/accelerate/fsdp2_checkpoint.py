@@ -362,8 +362,8 @@ def _transfer_chunks(flat, out, count, chunk_size, dtype, source, receiver, rank
             began = time.perf_counter() if _TIMING is not None else 0.0
             dist.broadcast(piece, src=source)
             if _TIMING is not None:
-                if piece.device.type == "cuda":
-                    torch.cuda.current_stream(piece.device).synchronize()
+                if piece.device.type != "cpu":
+                    torch.accelerator.current_stream(piece.device).synchronize()
                 _timed("broadcast", began, piece.numel() * piece.element_size())
         if rank != receiver:
             continue
@@ -371,7 +371,7 @@ def _transfer_chunks(flat, out, count, chunk_size, dtype, source, receiver, rank
         if piece.device.type != "cpu":
             staged = _staging(dtype, length)
             staged.copy_(piece, non_blocking=True)
-            torch.cuda.current_stream(piece.device).synchronize()
+            torch.accelerator.current_stream(piece.device).synchronize()
             piece = staged
             began = _timed("stage", began, piece.numel() * piece.element_size())
         _write(out, start, piece)
