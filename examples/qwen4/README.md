@@ -1,0 +1,71 @@
+# Finetune Qwen4 with Axolotl
+
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) is a multimodal MoE model (35B total, 3B active: 256 routed experts, 8 active, plus a shared expert) built on a hybrid attention stack of 30 Gated DeltaNet layers and 10 Qwen Sparse Attention layers, with a 20.5B-parameter n-gram PLE embedding. It loads as `model_type: qwen4_moe`. The dense Qwen4 architecture (`model_type: qwen4`) is supported as well.
+
+This guide shows how to fine-tune it with Axolotl with multi-turn conversations and proper masking.
+
+## Getting started
+
+1. Install Axolotl following the [installation guide](https://docs.axolotl.ai/docs/installation.html).
+
+2. Install `torchvision`. The model loads a video processor even when your dataset is text-only.
+
+    ```bash
+    uv pip install torchvision
+    ```
+
+3. Run the finetuning example:
+
+    ```bash
+    # QLoRA
+    axolotl train examples/qwen4/35b-a3b-moe-qlora.yaml
+
+    # Vision + text QLoRA
+    axolotl train examples/qwen4/35b-a3b-moe-vision-qlora.yaml
+    ```
+
+Let us know how it goes. Happy finetuning! 🚀
+
+### Gated DeltaNet Linear Attention
+
+30 of the 40 layers are Gated DeltaNet. Its projections are split rather than fused as in Qwen3-Next, so target them via:
+
+```yaml
+lora_target_modules:
+  - linear_attn.in_proj_qkv
+  - linear_attn.in_proj_z
+  - linear_attn.in_proj_b
+  - linear_attn.in_proj_a
+  - linear_attn.out_proj
+```
+
+## Limitations
+
+| Feature | Status |
+|---|---|
+| `attn_implementation` | `sdpa` only. |
+| `lora_target_linear` | Incompatible. It expands to the QSA indexer projection incorrectly. |
+| LoRA kernels | Unsupported |
+| Liger | Unsupported due to incompatible kernels |
+| `sdpa_varlen` | Unsupported |
+| Cut Cross Entropy | Not yet supported |
+| MTP | Not loaded by transformers, so it is not trained and merged checkpoints omit it. |
+| Full finetuning | Untested. |
+
+### TIPS
+
+- `ple_cpu_offload: true` saves 38.1 GiB of VRAM by keeping the n-gram table in host RAM for some minor throughput tradeoff.
+- Read more on how to load your own dataset at [docs](https://docs.axolotl.ai/docs/dataset_loading.html).
+- The dataset format follows the OpenAI Messages format as seen [here](https://docs.axolotl.ai/docs/dataset-formats/conversation.html#chat_template).
+
+## Optimization Guides
+
+- [Optimizations Guide](https://docs.axolotl.ai/docs/optimizations.html)
+
+## Related Resources
+
+- [Qwen4-35B-A3B on HuggingFace](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+- [Axolotl Docs](https://docs.axolotl.ai)
+- [Axolotl Website](https://axolotl.ai)
+- [Axolotl GitHub](https://github.com/axolotl-ai-cloud/axolotl)
+- [Axolotl Discord](https://discord.gg/7m9sfhzaf3)
