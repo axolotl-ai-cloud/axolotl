@@ -90,7 +90,9 @@ class NorMuon(torch.optim.Optimizer):
                 state = self.state[p]
                 if "momentum_buffer" not in state:
                     state["momentum_buffer"] = torch.zeros_like(g)
-                    state["neuron_moment2"] = g.new_zeros(g.size(0), 1)  # per-row 2nd moment
+                    state["neuron_moment2"] = g.new_zeros(
+                        g.size(0), 1
+                    )  # per-row 2nd moment
                 buf = state["momentum_buffer"]
                 buf.mul_(momentum).add_(g)
                 g = g.add(buf, alpha=momentum) if group["nesterov"] else buf
@@ -98,11 +100,15 @@ class NorMuon(torch.optim.Optimizer):
                 o = zeropower_via_newtonschulz5(g, steps=group["ns_steps"]).to(g.dtype)
 
                 v = state["neuron_moment2"]
-                v.mul_(beta2).add_(o.square().mean(dim=1, keepdim=True), alpha=1 - beta2)
+                v.mul_(beta2).add_(
+                    o.square().mean(dim=1, keepdim=True), alpha=1 - beta2
+                )
                 o = o / (v.sqrt() + eps)
 
                 rows, cols = o.shape
-                adjusted_lr = 0.2 * lr * math.sqrt(rows * cols) / (o.norm() + 1e-7)  # fixed-RMS scale
+                adjusted_lr = (
+                    0.2 * lr * math.sqrt(rows * cols) / (o.norm() + 1e-7)
+                )  # fixed-RMS scale
                 p.data.mul_(1 - lr * wd)
                 p.data.add_(o, alpha=-adjusted_lr)
 
