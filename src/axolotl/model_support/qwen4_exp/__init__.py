@@ -21,11 +21,7 @@ def _get_processing_strategy_cls() -> type:
 def _before_model_build(context: ModelHookContext) -> None:
     from axolotl.monkeypatch.models.qwen4_exp.modeling import (
         patch_qwen4_exp_modeling_packing,
-        patch_qwen4_exp_qsa_indexer,
     )
-
-    # the upstream QSA indexer loops in Python over every (batch, query) pair
-    patch_qwen4_exp_qsa_indexer()
 
     if context.cfg.sample_packing:
         patch_qwen4_exp_modeling_packing()
