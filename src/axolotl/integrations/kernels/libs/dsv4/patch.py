@@ -86,7 +86,10 @@ def patch_deepseek_v4_kernels():
     from transformers.models.deepseek_v4 import modeling_deepseek_v4 as mod
 
     def _rope(x, cos, sin, unsqueeze_dim=1):
-        return apply_rotary_pos_emb_triton(x, cos, sin, unsqueeze_dim)
+        # transformers repeat-interleaves the tables; the kernel takes one entry per pair
+        return apply_rotary_pos_emb_triton(
+            x, cos[..., ::2], sin[..., ::2], unsqueeze_dim
+        )
 
     mod.eager_attention_forward = _dsv4_attention
     mod.apply_rotary_pos_emb = _rope
