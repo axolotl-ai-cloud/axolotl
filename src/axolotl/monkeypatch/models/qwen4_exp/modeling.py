@@ -1,6 +1,6 @@
 """Sample packing monkeypatches for Qwen4-Exp (Qwen3.8-Flash-Next).
 
-Three independent packing defects are addressed, all gated on `position_ids` being
+Four independent packing defects are addressed, all gated on `position_ids` being
 available (i.e. never active for unpacked runs or cached decoding):
 
 - the gated DeltaNet reads `cu_seq_lens_q` out of kwargs, which nothing populates
@@ -9,7 +9,9 @@ available (i.e. never active for unpacked runs or cached decoding):
 - the PLE n-gram embedding segments context by matching `config.eos_token_id`
   literally and never looks at positions, so packed boundaries are invisible to it;
 - the PLE dilated depthwise conv mixes the previous document's last 9 tokens into
-  the next document's first 9.
+  the next document's first 9;
+- the QSA indexer only separates documents given `cu_seq_lens_q`, which nothing
+  populates for sdpa or eager and which assumes a batch of one.
 """
 
 import importlib
@@ -20,6 +22,7 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 from transformers.integrations.accelerate import force_accelerate_hooks
+from transformers.masking_utils import create_compression_mask
 
 from axolotl.monkeypatch.models.mamba_utils import kernelized_copy
 from axolotl.monkeypatch.models.recurrent_support import reject_past_recording
@@ -149,6 +152,8 @@ def _patched_decoder_forward(
             **kwargs,
         )
     else:
+        if cu_seqlens is not None:
+            kwargs[CU_SEQLENS_KEY] = cu_seqlens
         hidden_states, _ = self.self_attn(
             hidden_states,
             position_embeddings,
@@ -331,6 +336,53 @@ def _make_gated_delta_forward(module, fla_causal_conv1d, fla_chunk_gated_delta_r
         core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
 
         return self.out_proj(core_attn_out)
+
+    return patched_forward
+
+
+def _make_indexer_forward(original):
+    """Index the flattened batch against varlen counts so no document selects another's keys."""
+
+    @wraps(original)
+    def patched_forward(
+        self,
+        hidden_states,
+        position_embeddings,
+        attention_mask=None,
+        cache=None,
+        **kwargs,
+    ):
+        cu_seqlens = kwargs.pop(CU_SEQLENS_KEY, None)
+        if cu_seqlens is None:
+            return original(
+                self,
+                hidden_states,
+                position_embeddings,
+                attention_mask,
+                cache,
+                **kwargs,
+            )
+
+        batch_size, seq_len, _ = hidden_states.shape
+        flat_len = batch_size * seq_len
+        hidden_states = hidden_states.reshape(1, flat_len, -1)
+        position_embeddings = tuple(
+            x.expand(batch_size, -1, -1).reshape(1, flat_len, -1)
+            for x in position_embeddings
+        )
+        counts = create_compression_mask(
+            None,
+            hidden_states,
+            None,
+            group_size=self.compress_ratio,
+            cu_seq_lens_q=cu_seqlens,
+        )
+        indices = original(
+            self, hidden_states, position_embeddings, counts, cache, **kwargs
+        ).view(batch_size, seq_len, -1)
+        # every row starts a document, so selections never leave their own row
+        row_starts = torch.arange(0, flat_len, seq_len, device=indices.device)
+        return torch.where(indices >= 0, indices - row_starts.view(-1, 1, 1), indices)
 
     return patched_forward
 
@@ -523,6 +575,7 @@ def patch_qwen4_exp_modeling_packing():
         text_model=modeling.Qwen4ExpTextModel.forward,
         decoder_layer=modeling.Qwen4ExpTextDecoderLayer.forward,
         gated_delta=modeling.Qwen4ExpTextGatedDeltaNet.forward,
+        indexer=modeling.Qwen4ExpTextQSAIndexer.forward,
         ngram=modeling.Qwen4ExpTextNGramEmbedding.forward,
         shift_right=modeling.Qwen4ExpTextNGramEmbedding._shift_right_ignore_eos,
         ple=modeling.Qwen4ExpTextPLELayer.forward,
@@ -536,6 +589,9 @@ def patch_qwen4_exp_modeling_packing():
     fla_causal_conv1d, fla_chunk_gated_delta_rule = _load_fla()
     modeling.Qwen4ExpTextGatedDeltaNet.forward = _make_gated_delta_forward(
         modeling, fla_causal_conv1d, fla_chunk_gated_delta_rule
+    )
+    modeling.Qwen4ExpTextQSAIndexer.forward = _make_indexer_forward(
+        _ORIGINALS["indexer"]
     )
     modeling.Qwen4ExpTextNGramEmbedding.forward = _patched_ngram_forward
     modeling.Qwen4ExpTextNGramEmbedding._shift_right_ignore_eos = (
@@ -555,6 +611,7 @@ def patch_qwen4_exp_modeling_packing():
         modeling.Qwen4ExpTextModel.forward = _ORIGINALS["text_model"]
         modeling.Qwen4ExpTextDecoderLayer.forward = _ORIGINALS["decoder_layer"]
         modeling.Qwen4ExpTextGatedDeltaNet.forward = _ORIGINALS["gated_delta"]
+        modeling.Qwen4ExpTextQSAIndexer.forward = _ORIGINALS["indexer"]
         modeling.Qwen4ExpTextNGramEmbedding.forward = _ORIGINALS["ngram"]
         modeling.Qwen4ExpTextNGramEmbedding._shift_right_ignore_eos = _ORIGINALS[
             "shift_right"
