@@ -77,10 +77,14 @@ def test_plain_cached_decode_still_matches_stock(patched_gdn):
     config, model = _tiny_qwen3_next()
     prompt = torch.tensor([[1, 5, 7, 9, 11]])
     with torch.no_grad():
-        reference = model(torch.cat([prompt, torch.tensor([[20]])], 1)).logits[0, -1]
+        full = torch.cat([prompt, torch.tensor([[20, 21]])], 1)
+        reference = model(full).logits[0, -1]
         cache = DynamicCache(config=config)
         model(prompt, cache=cache)
-        decoded = model(torch.tensor([[20]]), cache=cache).logits[0, -1]
+        model(torch.tensor([[20]]), cache=cache)
+        # the second step's RoPE position depends on the first step's token count
+        decoded = model(torch.tensor([[21]]), cache=cache).logits[0, -1]
+    assert cache.get_seq_length() == 7
     torch.testing.assert_close(decoded, reference, atol=1e-4, rtol=1e-4)
 
 
