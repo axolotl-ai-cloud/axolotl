@@ -93,3 +93,24 @@ def test_decision_examples_read_each_question_through_the_letter_head():
     assert act["num_options"] == 3
     assert ok["decision_targets"] == [0.0, 1.0, 0.0, 0.0]
     assert ok["num_options"] == 2
+
+
+def test_trainer_keeps_columns_and_restores_head_on_resume(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from axolotl.core.trainers.base import AxolotlTrainer
+    from axolotl.integrations.causal_decision.head import HEAD_FILENAME
+    from axolotl.integrations.causal_decision.trainer import CausalDecisionTrainer
+
+    assert CausalDecisionTrainer.requires_all_columns(None)
+
+    monkeypatch.setattr(AxolotlTrainer, "_load_from_checkpoint", lambda *_: None)
+    trained = DecisionHead(torch.randn(4, 8), rank=2)
+    torch.nn.init.normal_(trained.up)
+    torch.save(trained.state_dict(), tmp_path / HEAD_FILENAME)
+
+    trainer = object.__new__(CausalDecisionTrainer)
+    trainer.model = SimpleNamespace(decision_head=DecisionHead(torch.zeros(4, 8), 2))
+    trainer._load_from_checkpoint(str(tmp_path))
+    for key, value in trained.state_dict().items():
+        torch.testing.assert_close(trainer.model.decision_head.state_dict()[key], value)

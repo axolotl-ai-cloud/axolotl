@@ -15,6 +15,10 @@ from .head import HEAD_FILENAME, DecisionHead, decision_logits, soft_cross_entro
 class CausalDecisionTrainer(AxolotlTrainer):
     """Soft-target CE over the answer-letter logits of a decision head."""
 
+    @classmethod
+    def requires_all_columns(cls, cfg) -> bool:
+        return True
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # The loss is a per-batch mean, so Trainer must scale it by accumulation steps.
@@ -47,6 +51,21 @@ class CausalDecisionTrainer(AxolotlTrainer):
         with torch.no_grad():
             loss = self.compute_loss(model, inputs)
         return loss.detach(), None, None
+
+    def _load_decision_head(self, checkpoint_dir):
+        path = os.path.join(checkpoint_dir, HEAD_FILENAME)
+        if os.path.isfile(path):
+            state = torch.load(path, map_location="cpu", weights_only=True)
+            self.model.decision_head.load_state_dict(state)
+
+    def _load_from_checkpoint(self, resume_from_checkpoint, model=None):
+        super()._load_from_checkpoint(resume_from_checkpoint, model)
+        self._load_decision_head(resume_from_checkpoint)
+
+    def _load_best_model(self):
+        super()._load_best_model()
+        if self.state.best_model_checkpoint:
+            self._load_decision_head(self.state.best_model_checkpoint)
 
     def _save(self, output_dir=None, state_dict=None):
         super()._save(output_dir, state_dict)
