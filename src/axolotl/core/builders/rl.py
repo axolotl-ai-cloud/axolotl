@@ -238,7 +238,12 @@ class HFRLTrainerBuilder(TrainerBuilderBase):
             if blocklist_key in training_args_kwargs:
                 del training_args_kwargs[blocklist_key]
 
-        if self.cfg.rl in {RLType.GRPO, RLType.GDPO, RLType.KTO} and any(
+        if self.cfg.rl in {
+            RLType.GRPO,
+            RLType.GDPO,
+            RLType.KTO,
+            RLType.EBFT,
+        } and any(
             field.name == "model_init_kwargs"
             for field in dataclasses.fields(training_args_cls)
         ):
