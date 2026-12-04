@@ -453,6 +453,33 @@ def load_autotune_cache(path: str) -> int:
     return applied
 
 
+def _rebuild_quack_key(signature: Any) -> tuple | None:
+    """The quack cache key a record's ``signature`` was written from, or None.
+
+    quack 0.6.4 keys hold the declared key values, then shape and stride tuples and the
+    ``torch.dtype`` per tensor; the file has them as lists and strings. An all-string signature
+    (a stringified key) is used as is.
+    """
+    if not isinstance(signature, list):
+        return None
+    if all(isinstance(value, str) for value in signature):
+        return tuple(signature)
+    key: list[Any] = []
+    for value in signature:
+        if isinstance(value, list):
+            if not all(isinstance(d, int) and not isinstance(d, bool) for d in value):
+                return None
+            key.append(tuple(value))
+        elif isinstance(value, str) and value.startswith("torch."):
+            dtype = getattr(torch, value.removeprefix("torch."), None)
+            key.append(dtype if isinstance(dtype, torch.dtype) else value)
+        elif value is None or isinstance(value, (bool, int, float, str)):
+            key.append(value)
+        else:
+            return None
+    return tuple(key)
+
+
 def seed_quack_caches(records: list[dict[str, Any]]) -> tuple[int, Counter]:
     """Insert measured quack winners whose exact key can be rebuilt; returns (applied, skipped).
 
@@ -482,13 +509,10 @@ def seed_quack_caches(records: list[dict[str, Any]]) -> tuple[int, Counter]:
         if not found:
             skipped["kernel not loaded"] += 1
             continue
-        signature = (record.get("key") or {}).get("signature")
-        if not isinstance(signature, list) or not all(
-            isinstance(v, str) for v in signature
-        ):
+        key = _rebuild_quack_key((record.get("key") or {}).get("signature"))
+        if key is None:
             skipped["key not rebuildable"] += 1
             continue
-        key = tuple(signature)
         for module, tuner in found:
             try:
                 metadata = autotuner_metadata(tuner, module, _quack_config)

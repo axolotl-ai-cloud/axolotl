@@ -130,8 +130,9 @@ class _CopyAutotuner:
             self.nargs = dict(zip(self.arg_names, args, strict=False))
             pruned = self.prune_configs(kwargs)
             timings = {c: self._bench(*args, config=c, **kwargs) for c in pruned}
-            self.configs_timings = timings
+            self.bench_time = 12.5
             self.cache[key] = min(timings, key=timings.get)
+            self.configs_timings = timings
         config = self.cache[key]
         self.best_config = config
         return self.fn(*args, **kwargs, **config.all_kwargs())
@@ -485,3 +486,23 @@ def test_builtin_rank_r_profile_sweeps_its_measured_configs(v4):
         p for p in B200_SONICMOE_PROFILES if p["match"].get("out.dim-2") == {"le": 128}
     ]
     assert [_profile_fields(c) for c in tuner.benched] == profile["configs"]
+
+
+@pytest.mark.parametrize("sonic_wrapper", [False, True])
+def test_cache_file_seeds_the_next_run(v4, tmp_path, sonic_wrapper):
+    """quack 0.6.4 keys hold shape tuples and dtypes, which the file stores as lists and str."""
+    tuner = v4.make(sonic_wrapper=sonic_wrapper, grid=_v4_grid)
+    autotune_cache.install_timing_capture()
+    quack_autotune_policy.install_quack_key_policy("pow2", tune=True)
+    winner = down(tuner, 600_000)
+    assert tuner.benched
+    path = str(tmp_path / "b200.json")
+    quack_path = autotune_cache.quack_cache_path(path)
+    autotune_cache.AutotuneCacheCallback(path, sonicmoe=True).on_save(None, None, None)
+
+    fresh = v4.make(sonic_wrapper=sonic_wrapper, grid=_v4_grid)
+    autotune_cache.install_timing_capture()
+    assert autotune_cache.load_quack_cache(quack_path) == 1
+    quack_autotune_policy.install_quack_key_policy("pow2", tune=True)
+    assert down(fresh, 700_000) == winner
+    assert fresh.benched == []
