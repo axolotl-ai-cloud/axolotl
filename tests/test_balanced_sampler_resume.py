@@ -12,9 +12,10 @@ import torch
 from accelerate.data_loader import (
     BatchSamplerShard,
     DataLoaderShard,
+    prepare_data_loader,
     skip_first_batches,
 )
-from torch.utils.data import BatchSampler, RandomSampler
+from torch.utils.data import BatchSampler, DataLoader, RandomSampler
 from transformers import Trainer, TrainerCallback, TrainingArguments
 
 from axolotl.core.trainers.base import AxolotlTrainer
@@ -195,6 +196,87 @@ def test_actual_checkpoint_resume(
     assert restored.model.trace == original.model.trace[saved.count :]
     assert len(restored.model.trace) == 8
     assert restored.state.global_step == original.state.global_step == max_steps
+    torch.testing.assert_close(
+        restored.model.weight, original.model.weight, rtol=0, atol=0
+    )
+
+
+def make_prepared_packed_loader(rank, replicas=2):
+    dataset = IndexDataset()
+    sampler = MultipackBatchSampler(
+        RandomSampler(dataset),
+        batch_size=1,
+        batch_max_len=16,
+        lengths=np.full(len(dataset), 4),
+        bin_size=4,
+        num_processes=1,
+        seed=42,
+    )
+    # As in production: len() caches a plan from the global RNG before Accelerate
+    # swaps in its seedable sampler, which then decides each epoch's plan.
+    len(sampler)
+    loader = DataLoader(dataset, batch_sampler=sampler, collate_fn=tensor_collator)
+    return prepare_data_loader(
+        loader,
+        num_processes=replicas,
+        process_index=rank,
+        even_batches=False,
+        use_seedable_sampler=True,
+        data_seed=42,
+    )
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("checkpoint_epoch", [0, 1])
+def test_unbalanced_packed_resume_behind_shard_wrappers(
+    tmp_path, rank, checkpoint_epoch, monkeypatch
+):
+    monkeypatch.setenv("ACCELERATE_USE_CPU", "true")
+    # 259 samples of 4 tokens pack into 65 bins of 16: 32 per rank, 16 steps per epoch.
+    save_step = checkpoint_epoch * 16 + 3
+    max_steps = save_step + 3
+
+    class ResumeTrainer(AxolotlTrainer):
+        def get_train_dataloader(self):
+            return make_prepared_packed_loader(rank)
+
+    def make_trainer(output_dir):
+        return ResumeTrainer(
+            model=TraceModel(),
+            args=ResumeTrainingArguments(
+                output_dir=str(output_dir),
+                use_cpu=True,
+                max_steps=max_steps,
+                gradient_accumulation_steps=2,
+                per_device_train_batch_size=1,
+                save_steps=save_step,
+                logging_strategy="no",
+                report_to="none",
+                disable_tqdm=True,
+                dataloader_pin_memory=False,
+            ),
+            train_dataset=IndexDataset(),
+        )
+
+    original = make_trainer(tmp_path / "original")
+
+    class SaveTrace(TrainerCallback):
+        count = None
+
+        def on_save(self, args, state, control, **kwargs):
+            if state.global_step == save_step:
+                self.count = len(original.model.trace)
+
+    saved = SaveTrace()
+    original.add_callback(saved)
+    original.train()
+    restored = make_trainer(tmp_path / "restored")
+    restored.train(
+        resume_from_checkpoint=str(tmp_path / "original" / f"checkpoint-{save_step}")
+    )
+    assert saved.count == 2 * save_step
+    assert restored.model.trace == original.model.trace[saved.count :]
+    assert len(restored.model.trace) == 6
     torch.testing.assert_close(
         restored.model.weight, original.model.weight, rtol=0, atol=0
     )
