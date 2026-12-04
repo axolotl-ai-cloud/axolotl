@@ -377,6 +377,9 @@ def _capture_call_kwargs(tuner: Any) -> None:
     if sub is None:
 
         def __call__(self, *args, **kwargs):
+            # quack 0.6.4 (and sonic-moe's M-bucket wrapper) test the cache, which this policy
+            # answers by pruning for the call, before assigning nargs
+            self.nargs = dict(zip(self.arg_names, args, strict=False))
             self._axolotl_call_kwargs = kwargs
             self._axolotl_in_call = True
             try:
