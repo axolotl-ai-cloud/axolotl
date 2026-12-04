@@ -49,8 +49,8 @@ learning_rate: 0.000017
 bf16: false
 fp16: false
 float16: true
-tf32: true
-gradient_checkpointing: true
+tf32: auto
+activation_checkpointing: true
 resume_from_checkpoint:
 logging_steps: 1
 flash_optimum:

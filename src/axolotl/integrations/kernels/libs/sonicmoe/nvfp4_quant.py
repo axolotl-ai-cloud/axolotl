@@ -22,6 +22,8 @@ import os
 
 import torch
 
+from axolotl.utils.fp32_precision import ieee_fp32_matmul  # noqa: F401
+
 SF_VEC_SIZE = 16
 E4M3_MAX = 448.0
 
@@ -179,8 +181,11 @@ def quantize_nvfp4_merge(
         return packed, scale.view(*x.shape[:-1], x.shape[-1] // SF_VEC_SIZE)
     if scale_mode == "reuse":
         assert base_block_scale is not None, "reuse mode needs base_block_scale"
+        pts = _normalize_pts(per_tensor_scale, x)
+        if pts is not None and pts.dim():
+            pts = pts.reshape(-1, 1, 1)
         return _quantize_nvfp4_reuse_grid(
-            x, base_block_scale, 1.0 if per_tensor_scale is None else per_tensor_scale
+            x, base_block_scale, 1.0 if pts is None else pts
         )
     raise ValueError(f"unknown scale_mode {scale_mode!r}")
 
@@ -204,7 +209,13 @@ def _quantize_nvfp4_reuse_grid(
         (sc_out.float() * pts).repeat_interleave(SF_VEC_SIZE, dim=-1).clamp_min(1e-30)
     )
     lut = torch.tensor(FP4_CODE_VALUES, dtype=torch.float32, device=x.device)
-    idx = ((xf / denom).unsqueeze(-1) - lut).abs().argmin(-1).to(torch.uint8)
+    q = (xf / denom).reshape(-1, xf.shape[-1])
+    idx = torch.empty(q.shape, dtype=torch.uint8, device=q.device)
+    # the code search holds len(lut) floats per element; bound it to ~1 GiB per pass
+    rows = max(1, (1 << 24) // q.shape[-1])
+    for r in range(0, q.shape[0], rows):
+        idx[r : r + rows] = (q[r : r + rows].unsqueeze(-1) - lut).abs().argmin(-1)
+    idx = idx.reshape(xf.shape)
     packed = idx[..., 0::2] | (idx[..., 1::2] << 4)
     return packed, sc_out
 
@@ -241,12 +252,8 @@ def fake_quant_nvfp4(
     packed, scale = quantize_nvfp4_merge(x, per_tensor_scale, scale_mode="fresh")
     pts = _normalize_pts(per_tensor_scale, x)
     if pts is not None:
-        # dimensioned (never 0-dim), like the loader's fused [E,1,1] pts: a 0-dim pts
-        # loses the promotion to fp32 in get_hp_scales (bf16 * 0-dim f32 stays bf16),
-        # rounding the scale product differently than the fused-load dequant
-        pts = (
-            pts.reshape([-1] + [1] * (x.dim() - 1)) if pts.dim() else pts.reshape(1, 1)
-        )
+        # Rank 3 satisfies torchao's shape contract and preserves fp32 promotion on older versions.
+        pts = pts.reshape(-1, 1, 1)
     # orig_dtype bf16 = the loader's construction, so scale math matches it bitwise
     nv = NVFP4Tensor(packed, scale, SF_VEC_SIZE, torch.bfloat16, per_tensor_scale=pts)
     return nv.dequantize(x.dtype)

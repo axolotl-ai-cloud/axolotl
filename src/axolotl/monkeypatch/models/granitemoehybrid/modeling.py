@@ -1,4 +1,4 @@
-"""Sample-packing and context-parallelism patch for Granite MoE Hybrid (Mamba2/Attention/MoE).
+"""Sample-packing patch for Granite MoE Hybrid (Mamba2/Attention/MoE).
 
 Upstream GraniteMoeHybridMambaLayer already accepts seq_idx on
 forward/cuda_kernels_forward, and GraniteMoeHybridDecoderLayer passes **kwargs
@@ -9,24 +9,24 @@ This patch:
 1. Injects seq_idx computation into GraniteMoeHybridModel.forward so it flows
    through kwargs -> decoder_layer -> mamba mixer automatically.
 2. Forces the slow path when CP is active (the fused path doesn't return SSM
-   state).  CP correction is handled by ``wrap_mamba_scan_for_cp``.
+   state).
 """
 
 import importlib
 
 from axolotl.monkeypatch.models.mamba_utils import (
     ensure_mamba_kernels_loaded,
-    get_seq_idx,
     is_cp_active,
-    wrap_mamba_scan_for_cp,
+    patch_model_forward_seq_idx,
 )
+from axolotl.monkeypatch.models.nemotron_h.modeling import guard_nemotron_h_fused_scan
 from axolotl.utils.logging import get_logger
 
 LOG = get_logger(__name__)
 
 
 def patch_granitemoehybrid_modeling_packing():
-    """Patch Granite MoE Hybrid for sample packing: seq_idx + CP correction."""
+    """Patch Granite MoE Hybrid for sample packing (seq_idx) and context parallelism."""
     try:
         mod = importlib.import_module(
             "transformers.models.granitemoehybrid.modeling_granitemoehybrid"
@@ -37,39 +37,24 @@ def patch_granitemoehybrid_modeling_packing():
         )
         return
 
-    ensure_mamba_kernels_loaded(mod)
-
     GraniteMoeHybridModel = mod.GraniteMoeHybridModel
     GraniteMoeHybridMambaLayer = mod.GraniteMoeHybridMambaLayer
 
-    # Patch 1: Model-level seq_idx injection
-    original_model_forward = GraniteMoeHybridModel.forward
+    if not hasattr(GraniteMoeHybridMambaLayer, "cuda_kernels_forward"):
+        # transformers >= 5.20: one forward over module-level kernels, which take
+        # seq_idx through kwargs (and raise on it without mamba-ssm); the same
+        # Mamba2 layout as Nemotron-H's, so it shares its fused-kernel guard
+        patch_model_forward_seq_idx(GraniteMoeHybridModel)
+        guard_nemotron_h_fused_scan(mod)
+        LOG.info("Applied Granite MoE Hybrid sample packing patch (seq_idx)")
+        return
 
-    def patched_model_forward(self, *args, **kwargs):
-        position_ids = kwargs.get("position_ids")
-        if position_ids is None and len(args) > 2:
-            position_ids = args[2]
+    ensure_mamba_kernels_loaded(mod)
+    patch_model_forward_seq_idx(GraniteMoeHybridModel)
 
-        past_key_values = kwargs.get("past_key_values")
-        if past_key_values is None and len(args) > 3:
-            past_key_values = args[3]
-
-        is_decoding = (
-            past_key_values is not None
-            and hasattr(past_key_values, "has_previous_state")
-            and past_key_values.has_previous_state
-        )
-
-        if position_ids is not None and not is_decoding and "seq_idx" not in kwargs:
-            kwargs["seq_idx"] = get_seq_idx(position_ids)
-
-        return original_model_forward(self, *args, **kwargs)
-
-    GraniteMoeHybridModel.forward = patched_model_forward
-
-    # Patch 2: Minimal wrapper to force slow path when CP is active.
-    # The fused mamba_split_conv1d_scan_combined doesn't return SSM state, so
-    # CP correction (handled by the scan wrapper) needs the slow path.
+    # Minimal wrapper to force slow path when CP is active.
+    # The fused mamba_split_conv1d_scan_combined doesn't return SSM state, which
+    # context parallelism needs, so it takes the slow path.
     original_cuda_kernels_forward = GraniteMoeHybridMambaLayer.cuda_kernels_forward
 
     def patched_cuda_kernels_forward(
@@ -100,8 +85,4 @@ def patch_granitemoehybrid_modeling_packing():
 
     GraniteMoeHybridMambaLayer.cuda_kernels_forward = patched_cuda_kernels_forward
 
-    wrap_mamba_scan_for_cp(mod)
-
-    LOG.info(
-        "Applied Granite MoE Hybrid sample packing patch (seq_idx + CP correction)"
-    )
+    LOG.info("Applied Granite MoE Hybrid sample packing patch (seq_idx)")

@@ -7,22 +7,45 @@ import random
 from contextlib import contextmanager
 from functools import partial
 from tempfile import NamedTemporaryFile
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
-import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import torch
 import torch.cuda
-from datasets import IterableDataset, disable_caching, enable_caching
+from datasets import Dataset, IterableDataset, disable_caching, enable_caching
 from torch.utils.data import DataLoader, RandomSampler, SequentialSampler
 from transformers.utils import is_torch_bf16_gpu_available
 
+from axolotl.utils.activation_checkpointing import fsdp_checkpointing_enabled
+from axolotl.utils.data.packing import (  # noqa: F401  (re-exported)
+    add_position_ids,
+    filter_sequences_by_length,
+    process_pretraining_datasets_for_packing,
+)
 from axolotl.utils.dict import DictDefault
-from axolotl.utils.distributed import init_distributed_state, reduce_and_broadcast
+from axolotl.utils.distributed import (
+    get_world_size,
+    init_distributed_state,
+    mesh_to_accelerate_env,
+    reduce_and_broadcast,
+    resolve_cfg_mesh,
+)
 from axolotl.utils.environment import check_cuda_p2p_ib_support
 from axolotl.utils.logging import get_logger
 from axolotl.utils.samplers import MultipackBatchSampler, get_dataset_lengths
+
+if TYPE_CHECKING:
+    from peft import PeftConfig
+    from transformers import (
+        PreTrainedModel,
+        PreTrainedTokenizer,
+        ProcessorMixin,
+        Trainer,
+    )
+
+    from axolotl.core.builders.base import TrainerBuilderBase
+    from axolotl.utils.data.evaluation import EvalDataset
 
 LOG = get_logger(__name__)
 
@@ -87,45 +110,6 @@ def disable_datasets_caching():
         yield
     finally:
         enable_caching()
-
-
-def add_position_ids(sample):
-    """
-    Handle both single-example and batched data.
-    - single example: sample['input_ids'] is a list[int]
-    - batched data: sample['input_ids'] is a list[list[int]]
-    """
-    # Return sample unchanged if "input_ids" is not present, or is empty
-    if "input_ids" not in sample or not sample["input_ids"]:
-        return sample
-
-    input_ids = sample["input_ids"]
-
-    # If first element is an int, it’s a single example
-    # If first element is a list, it’s a batch
-    if isinstance(input_ids[0], int):
-        # ---- SINGLE EXAMPLE ----
-        seq_len = len(input_ids)
-        # Position IDs for a single example
-        # As a list
-        sample["position_ids"] = list(range(seq_len))
-        sample["length"] = seq_len
-
-    else:
-        # ---- BATCHED EXAMPLES ----
-        # input_ids is a list of lists
-        position_ids_batch = []
-        lengths_batch = []
-        for seq in input_ids:
-            seq_len = len(seq)
-            position_ids_batch.append(list(range(seq_len)))
-            lengths_batch.append(seq_len)
-
-        # Now store them back
-        sample["position_ids"] = position_ids_batch
-        sample["length"] = lengths_batch
-
-    return sample
 
 
 def add_pose_position_ids(
@@ -198,52 +182,8 @@ def add_length(sample):
     return sample
 
 
-def filter_sequences_by_length(
-    sample, sequence_len=2048, min_sequence_len=2, raise_on_drop=False
-):
-    """
-    Filter sequences outside valid length range [min_sequence_len, sequence_len].
-
-    Drops samples that are either too short (< min_sequence_len) or too long (> sequence_len).
-
-    Works for both single-example (list[int]) or batched (list[list[int]]).
-
-    If raise_on_drop is set, the code raises a ValueError if a sample is
-    encountered that is too long and would have been dropped.
-    """
-    min_sequence_len = min_sequence_len or 2
-
-    input_ids = sample["input_ids"]
-
-    # Edge case: if input_ids is empty
-    if not input_ids:
-        # Decide if you want to drop or keep empty. Let's drop.
-        return False
-
-    # Check if single example or batched by looking at the first element
-    if isinstance(input_ids[0], int):
-        # Single example (input_ids is a list of int)
-        length = len(input_ids)
-        if raise_on_drop and length > sequence_len:
-            raise ValueError(
-                f"Sequence encountered with {length} tokens, which exceeds the maximum {sequence_len}."
-            )
-        return min_sequence_len <= length <= sequence_len
-
-    # Batched (input_ids is a list of lists)
-    results = []
-    for seq in input_ids:
-        length = len(seq)
-        if raise_on_drop and length > sequence_len:
-            raise ValueError(
-                f"Sequence encountered with {length} tokens, which exceeds the maximum {sequence_len}."
-            )
-        results.append(min_sequence_len <= length <= sequence_len)
-    return results
-
-
 def process_datasets_for_packing(cfg, train_dataset, eval_dataset):
-    drop_attn_mask = cfg.model_config_type in ["mamba", "gemma3"]
+    drop_attn_mask = cfg.model_config_type in ["gemma3"]
     if drop_attn_mask:
         LOG.info("dropping attention_mask column")
         train_dataset = train_dataset.remove_columns("attention_mask")
@@ -271,12 +211,19 @@ def process_datasets_for_packing(cfg, train_dataset, eval_dataset):
         # If it's a list, we assume we're dealing with a batch
         if isinstance(labels[0], int):
             # Single example: return a single bool
-            return np.any(labels != -100)
+            return any(v != -100 for v in labels)
 
-        # Batched: 'labels' is a list of lists
-        # Return a list of booleans, one per sub-list
-        results = [np.any(row_labels != -100) for row_labels in labels]
+        results = [any(v != -100 for v in row_labels) for row_labels in labels]
         return results
+
+    def raise_if_empty(dataset):
+        if len(dataset) == 0:
+            raise ValueError(
+                "The dataset has no samples left after dropping samples with no "
+                "trainable tokens. Every sample had all of its labels masked to "
+                "-100, so there is nothing to train on. Check `train_on_inputs`, "
+                "`roles_to_train`, and your prompt strategy / chat template."
+            )
 
     try:
         prior_len = len(train_dataset)
@@ -300,9 +247,8 @@ def process_datasets_for_packing(cfg, train_dataset, eval_dataset):
     if prior_len:
         dropped = prior_len - len(train_dataset)
         if dropped:
-            LOG.warning(
-                f"Dropped {dropped} samples with no trainable tokens from train dataset"
-            )
+            LOG.warning(f"Dropped {dropped} samples with no trainable tokens")
+        raise_if_empty(train_dataset)
 
     if eval_dataset:
         try:
@@ -321,6 +267,7 @@ def process_datasets_for_packing(cfg, train_dataset, eval_dataset):
                 LOG.warning(
                     f"Dropped {dropped} samples with no trainable tokens from eval dataset"
                 )
+            raise_if_empty(eval_dataset)
 
     if cfg.group_by_length:
         train_dataset = train_dataset.map(
@@ -355,7 +302,8 @@ def process_datasets_for_packing(cfg, train_dataset, eval_dataset):
                     load_from_cache_file=not cfg.is_preprocess,
                     desc="Add position_id column (PoSE)",
                 )
-    elif cfg.sample_packing:
+    elif cfg.sample_packing or deepspeed_context_parallel(cfg):
+        # DeepSpeed Ulysses shards the sequence, so every batch must carry global positions
         drop_long_kwargs = {}
         if filter_map_kwargs:
             drop_long_kwargs["desc"] = "Add position_id column (Sample Packing)"
@@ -365,7 +313,7 @@ def process_datasets_for_packing(cfg, train_dataset, eval_dataset):
             **filter_map_kwargs,
             **drop_long_kwargs,
         )
-        if cfg.eval_sample_packing:
+        if cfg.eval_sample_packing or deepspeed_context_parallel(cfg):
             if eval_dataset:
                 eval_dataset = eval_dataset.map(
                     add_position_ids,
@@ -376,29 +324,25 @@ def process_datasets_for_packing(cfg, train_dataset, eval_dataset):
     return train_dataset, eval_dataset
 
 
-def process_pretraining_datasets_for_packing(
-    train_dataset, sequence_len, skip_position_ids=True, drop_attention_mask=False
-):
-    drop_outside_range = partial(filter_sequences_by_length, sequence_len=sequence_len)
-
-    train_dataset = train_dataset.filter(
-        drop_outside_range,
-        desc="Dropping Long Sequences",
-        load_from_cache_file=False,
-    )
-    if not skip_position_ids:
-        train_dataset = train_dataset.map(
-            add_position_ids,
-            batched=True,
-            desc="Add position_id column (Pretraining Sample Packing)",
-        )
-    if drop_attention_mask:
-        train_dataset = train_dataset.remove_columns("attention_mask")
-
-    return train_dataset
+def deepspeed_context_parallel(cfg) -> bool:
+    return bool(cfg.deepspeed) and (cfg.context_parallel_size or 1) > 1
 
 
 def calculate_total_num_steps(cfg, train_dataset, update=True):
+    from axolotl.core.trainers.diffusion_lm.sampling import (
+        native_packing_lengths,
+        resolve_native_packing_budget,
+    )
+
+    native_budget = resolve_native_packing_budget(cfg)
+    native_lengths = (
+        None
+        if native_budget is None
+        else native_packing_lengths(train_dataset, **native_budget.options)
+    )
+    packing_budget = (
+        cfg.sequence_len if native_budget is None else native_budget.payload_capacity
+    )
     if (
         not cfg.total_num_tokens
         and not cfg.skip_prepare_dataset
@@ -419,11 +363,8 @@ def calculate_total_num_steps(cfg, train_dataset, update=True):
         if update:
             cfg.total_num_tokens = total_num_tokens
 
-    skip_estimates = cfg.model_config_type == "mamba"
-
     if (
-        not skip_estimates
-        and not cfg.total_supervised_tokens
+        not cfg.total_supervised_tokens
         and not cfg.skip_prepare_dataset
         and not cfg.reward_model
     ):
@@ -441,11 +382,11 @@ def calculate_total_num_steps(cfg, train_dataset, update=True):
         if update:
             cfg.total_supervised_tokens = total_supervised_tokens
 
-    if not skip_estimates and cfg.sample_packing:
+    if cfg.sample_packing:
         # we have to drop anything longer then sequence len otherwise
         # flash attention with position ids fails
 
-        if cfg.sample_packing_eff_est:
+        if cfg.sample_packing_eff_est and native_lengths is None:
             total_num_steps = (
                 # match count to len est in dataloader
                 int(
@@ -464,9 +405,15 @@ def calculate_total_num_steps(cfg, train_dataset, update=True):
                 f"total_num_tokens: {cfg.total_num_tokens:_}, total_num_steps: {total_num_steps:_}"
             )
         else:
-            if cfg.attn_supports_packing and not cfg.multipack_real_batches:
+            if native_lengths is not None or (
+                cfg.attn_supports_packing and not cfg.multipack_real_batches
+            ):
                 sampler_batch_size = 1
-                batch_max_len = cfg.micro_batch_size * cfg.sequence_len
+                batch_max_len = (
+                    packing_budget
+                    if native_lengths is not None
+                    else cfg.micro_batch_size * cfg.sequence_len
+                )
             else:
                 sampler_batch_size = cfg.micro_batch_size
                 batch_max_len = cfg.sequence_len
@@ -476,7 +423,11 @@ def calculate_total_num_steps(cfg, train_dataset, update=True):
                 sampler = RandomSampler(train_dataset)
             sampler = MultipackBatchSampler(
                 sampler=sampler,
-                lengths=get_dataset_lengths(train_dataset),
+                lengths=(
+                    native_lengths
+                    if native_lengths is not None
+                    else get_dataset_lengths(train_dataset)
+                ),
                 batch_size=sampler_batch_size,
                 batch_max_len=batch_max_len,
                 group_size=cfg.sample_packing_group_size,
@@ -484,7 +435,7 @@ def calculate_total_num_steps(cfg, train_dataset, update=True):
                 sequential=cfg.sample_packing_sequentially,
                 drop_last=True,
                 num_processes=cfg.dataset_num_proc,
-                mp_start_method=cfg.sample_packing_mp_start_method or "fork",
+                mp_start_method=cfg.sample_packing_mp_start_method,
             )
 
             data_loader = DataLoader(
@@ -530,6 +481,9 @@ def setup_torch_compile_env(cfg):
             os.environ["ACCELERATE_DYNAMO_BACKEND"] = "INDUCTOR"
         else:
             os.environ["ACCELERATE_DYNAMO_BACKEND"] = cfg.torch_compile_backend.upper()
+        # HF Trainer builds TorchDynamoPlugin without this field, so accelerate reads it from the env.
+        if cfg.torch_compile_regional:
+            os.environ["ACCELERATE_DYNAMO_USE_REGIONAL_COMPILATION"] = "1"
 
 
 def setup_deepspeed_env(cfg, stage=None):
@@ -541,6 +495,20 @@ def setup_deepspeed_env(cfg, stage=None):
         raise RuntimeError(
             "Distributed State already initialized before Deepspeed setup"
         )
+
+    if cfg.lora_fp32_gradients:
+        from axolotl.monkeypatch.deepspeed_utils import (
+            patch_zero_gradient_accumulation_dtype,
+        )
+        from axolotl.utils.lora_precision import configure_deepspeed_lora_precision
+
+        if isinstance(cfg.deepspeed, dict):
+            ds_config = dict(cfg.deepspeed)
+        else:
+            with open(cfg.deepspeed, encoding="utf-8") as stream:
+                ds_config = json.load(stream)
+        cfg.deepspeed = DictDefault(configure_deepspeed_lora_precision(ds_config))
+        patch_zero_gradient_accumulation_dtype()
 
     os.environ["ACCELERATE_USE_DEEPSPEED"] = "true"
     if isinstance(cfg.deepspeed, DictDefault):
@@ -591,19 +559,13 @@ def setup_deepspeed_env(cfg, stage=None):
 def setup_fsdp_envs(cfg):
     os.environ["ACCELERATE_USE_FSDP"] = "true"
 
-    # TODO @SalmanMohammadi remove FSDP1 args in 0.12
-    if str(cfg.fsdp_version) == "2":
-        os.environ["FSDP_VERSION"] = "2"
-    if cfg.fsdp_config.activation_checkpointing:
+    os.environ["FSDP_VERSION"] = "2"
+    if fsdp_checkpointing_enabled(cfg):
         os.environ["FSDP_ACTIVATION_CHECKPOINTING"] = "true"
     if cfg.fsdp_config.offload_params:
         os.environ["FSDP_OFFLOAD_PARAMS"] = "true"
-    if cfg.fsdp_config.sync_module_states:
-        os.environ["FSDP_SYNC_MODULE_STATES"] = "true"
     if cfg.fsdp_config.cpu_ram_efficient_loading:
         os.environ["FSDP_CPU_RAM_EFFICIENT_LOADING"] = "true"
-    if cfg.fsdp_config.use_orig_params:
-        os.environ["FSDP_USE_ORIG_PARAMS"] = "true"
     if cfg.fsdp_config.state_dict_type:
         os.environ["FSDP_STATE_DICT_TYPE"] = cfg.fsdp_config.state_dict_type
     if cfg.fsdp_config.cpu_offload_pin_memory is not None:
@@ -623,39 +585,65 @@ def setup_fsdp_envs(cfg):
 
 
 def setup_parallelism_envs(cfg):
-    set_accelerate_parallelism_config = False
-    if cfg.tensor_parallel_size and cfg.tensor_parallel_size > 1:
-        set_accelerate_parallelism_config = True
-        os.environ["PARALLELISM_CONFIG_TP_SIZE"] = str(cfg.tensor_parallel_size)
-    if cfg.dp_shard_size and cfg.dp_shard_size > 1:
-        set_accelerate_parallelism_config = True
-        os.environ["PARALLELISM_CONFIG_DP_SHARD_SIZE"] = str(cfg.dp_shard_size)
-    if cfg.dp_replicate_size and cfg.dp_replicate_size > 1:
-        set_accelerate_parallelism_config = True
-        os.environ["PARALLELISM_CONFIG_DP_REPLICATE_SIZE"] = str(cfg.dp_replicate_size)
-    if cfg.context_parallel_size and cfg.context_parallel_size > 1:
-        set_accelerate_parallelism_config = True
-        os.environ["PARALLELISM_CONFIG_CP_SIZE"] = str(cfg.context_parallel_size)
-        os.environ["ACCELERATE_ALLOW_CP_STANDALONE"] = "true"
-        from axolotl.monkeypatch.accelerate.parallelism_config import patch_prepare_cp
+    mesh = resolve_cfg_mesh(cfg, get_world_size())
+    os.environ.update(
+        mesh_to_accelerate_env(
+            mesh,
+            dp_shard_written=(cfg.dp_shard_size or 1) > 1,
+            dp_replicate_written=(cfg.dp_replicate_size or 1) > 1,
+            sp_attn_implementation=cfg.attn_implementation,
+        )
+    )
+    if mesh.cp_impl == "ulysses":
+        os.environ.pop("PARALLELISM_CONFIG_CP_SIZE", None)
+    if mesh.tp > 1:
+        from axolotl.monkeypatch.accelerate.tp import patch_accelerate_prepare_tp
 
-        patch_prepare_cp()
+        patch_accelerate_prepare_tp()
     # Expert Parallel patch must apply before the first `Accelerator()`
     # call so `ep_size` lands in the mesh.
-    if cfg.expert_parallel_size and cfg.expert_parallel_size > 1:
-        os.environ["PARALLELISM_CONFIG_EP_SIZE"] = str(cfg.expert_parallel_size)
-        if cfg.dp_shard_size and cfg.dp_shard_size > 1:
-            set_accelerate_parallelism_config = True
+    if mesh.ep > 1:
         from axolotl.monkeypatch.accelerate.parallelism_config import (
             patch_parallelism_config,
         )
 
         patch_parallelism_config()
-    if set_accelerate_parallelism_config:
-        os.environ["ACCELERATE_USE_PARALLELISM_CONFIG"] = "true"
+
+
+def apply_plugin_distributed_env(cfg) -> dict[str, str]:
+    """Merges every plugin's ``get_distributed_env`` and applies it with
+    ``os.environ.setdefault``, warning if a process group already exists.
+    Returns the merged dict."""
+    from axolotl.integrations.base import PluginManager, get_builtin_plugins
+
+    if not (cfg.get("plugins") or get_builtin_plugins()):
+        return {}
+    env = PluginManager.get_instance().get_distributed_env(cfg)
+    # already-present keys were either user-set or forwarded to Ray workers up front
+    newly_set = sorted(key for key in env if key not in os.environ)
+    for key, value in env.items():
+        os.environ.setdefault(key, value)
+    if (
+        newly_set
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+    ):
+        LOG.warning(
+            "Plugin distributed environment variables %s were set after the process "
+            "group was initialized and may not take effect for it. Set them before "
+            "torch.distributed.init_process_group, or let Axolotl create the process "
+            "group.",
+            newly_set,
+        )
+    return env
 
 
 def prepare_optim_env(cfg):
+    apply_plugin_distributed_env(cfg)
+
+    if cfg.ddp_timeout:
+        os.environ.setdefault("AXOLOTL_NCCL_TIMEOUT", str(cfg.ddp_timeout))
+
     if not check_cuda_p2p_ib_support():
         if os.getenv("NCCL_P2P_DISABLE") is None:
             LOG.warning("P2P support not detected, setting `NCCL_P2P_DISABLE=1`")
@@ -692,16 +680,16 @@ def prepare_optim_env(cfg):
 
 
 def setup_trainer(
-    cfg,
-    train_dataset,
-    eval_dataset,
-    model,
-    tokenizer,
-    processor,
-    total_num_steps,
-    model_ref=None,
-    peft_config=None,
-):
+    cfg: DictDefault,
+    train_dataset: Dataset,
+    eval_dataset: "EvalDataset",
+    model: "PreTrainedModel",
+    tokenizer: "PreTrainedTokenizer",
+    processor: "ProcessorMixin | None",
+    total_num_steps: int | None,
+    model_ref: "PreTrainedModel | None" = None,
+    peft_config: "PeftConfig | None" = None,
+) -> "Trainer":
     """
     Helper method for instantiating and building a (causal or RLHF) trainer.
 
@@ -717,11 +705,12 @@ def setup_trainer(
         peft_config: Optional PEFT (Parameter-Efficient Fine-Tuning) configuration. Default is None.
 
     Returns:
-        A trainer instance (either `HFRLTrainer` or `HFCausalTrainer`) configured based
-            on the provided parameters.
+        A trainer built by `HFRLTrainerBuilder` or `HFCausalTrainerBuilder` from the
+            provided parameters.
     """
     from axolotl.core.builders import HFCausalTrainerBuilder, HFRLTrainerBuilder
 
+    trainer_builder: TrainerBuilderBase
     if cfg.rl:
         trainer_builder = HFRLTrainerBuilder(cfg, model, tokenizer, processor)
         trainer_builder.model_ref = model_ref

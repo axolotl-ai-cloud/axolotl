@@ -11,10 +11,7 @@ This guide shows how to fine-tune it with Axolotl with multi-turn conversations 
     Here is an example of how to install from pip:
     ```bash
     # Ensure you have a compatible version of Pytorch installed
-    uv pip install --no-build-isolation 'axolotl>=0.16.1'
-
-    # Install Cut Cross Entropy
-    python scripts/cutcrossentropy_install.py | sh
+    uv pip install 'axolotl>=0.16.1'
     ```
 
 2. Run the finetuning example:

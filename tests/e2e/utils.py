@@ -10,11 +10,14 @@ import unittest
 from functools import wraps
 from pathlib import Path
 
+import pytest
 import torch
-from packaging import version
+from safetensors.torch import load_file
 from tbparse import SummaryReader
 
 from axolotl.utils.dict import DictDefault
+
+from tests.cuda_gates import AtSetup, cuda_capability_below
 
 
 def with_temp_dir(test_func):
@@ -42,76 +45,40 @@ def most_recent_subdir(path):
     return subdir
 
 
-def require_torch_2_4_1(test_case):
-    """
-    Decorator marking a test that requires torch >= 2.5.1
-    """
+def flash_attn_available() -> bool:
+    """True when flash_attention_2/3 can load: the flash-attn package, or a
+    kernels-hub prebuilt binary matching this torch build."""
+    try:
+        from transformers.utils import is_flash_attn_2_available
 
-    def is_min_2_4_1():
-        torch_version = version.parse(torch.__version__)
-        return torch_version >= version.parse("2.4.1")
+        if is_flash_attn_2_available(kernels_fallback_ok=True):
+            return True
+    except Exception:  # pylint: disable=broad-except
+        pass
+    # transformers' probe lists hub refs over the network and caches a False on
+    # any error; the validator's check also accepts a cached snapshot
+    try:
+        from transformers.integrations.hub_kernels import allow_all_hub_kernels
 
-    return unittest.skipUnless(is_min_2_4_1(), "test requires torch>=2.4.1")(test_case)
+        from axolotl.utils.schemas.validation import _flash_attn_kernel_failure
 
-
-def require_torch_2_5_1(test_case):
-    """
-    Decorator marking a test that requires torch >= 2.5.1
-    """
-
-    def is_min_2_5_1():
-        torch_version = version.parse(torch.__version__)
-        return torch_version >= version.parse("2.5.1")
-
-    return unittest.skipUnless(is_min_2_5_1(), "test requires torch>=2.5.1")(test_case)
-
-
-def require_torch_2_6_0(test_case):
-    """
-    Decorator marking a test that requires torch >= 2.6.0
-    """
-
-    def is_min_2_6_0():
-        torch_version = version.parse(torch.__version__)
-        return torch_version >= version.parse("2.6.0")
-
-    return unittest.skipUnless(is_min_2_6_0(), "test requires torch>=2.6.0")(test_case)
+        with allow_all_hub_kernels():
+            available = _flash_attn_kernel_failure("flash_attention_2") is None
+    except Exception:  # pylint: disable=broad-except
+        return False
+    if available:
+        cache_clear = getattr(is_flash_attn_2_available, "cache_clear", None)
+        if cache_clear is not None:
+            cache_clear()
+    return available
 
 
-def require_torch_2_7_0(test_case):
-    """
-    Decorator marking a test that requires torch >= 2.7.0
-    """
-
-    def is_min_2_7_0():
-        torch_version = version.parse(torch.__version__)
-        return torch_version >= version.parse("2.7.0")
-
-    return unittest.skipUnless(is_min_2_7_0(), "test requires torch>=2.7.0")(test_case)
-
-
-def require_torch_2_8_0(test_case):
-    """
-    Decorator marking a test that requires torch >= 2.7.0
-    """
-
-    def is_min_2_8_0():
-        torch_version = version.parse(torch.__version__)
-        return torch_version >= version.parse("2.8.0")
-
-    return unittest.skipUnless(is_min_2_8_0(), "test requires torch>=2.8.0")(test_case)
-
-
-def require_torch_lt_2_6_0(test_case):
-    """
-    Decorator marking a test that requires torch < 2.6.0
-    """
-
-    def is_max_2_6_0():
-        torch_version = version.parse(torch.__version__)
-        return torch_version < version.parse("2.6.0")
-
-    return unittest.skipUnless(is_max_2_6_0(), "test requires torch<2.6.0")(test_case)
+# pytest.mark works on plain (non-TestCase) classes; unittest.skipUnless does not. The hub
+# probe reads the device capability, so it runs once, at the first gated test's setup.
+requires_flash_attn = pytest.mark.skipif(
+    AtSetup(lambda: not flash_attn_available()),
+    reason="flash-attn unavailable: no package and no kernels-hub build for this torch",
+)
 
 
 def require_vllm(test_case):
@@ -141,36 +108,24 @@ def require_llmcompressor(test_case):
 
 
 def requires_sm_ge_100(test_case):
-    is_sm_ge_100 = (
-        torch.cuda.is_available()
-        and torch.version.cuda
-        and torch.cuda.get_device_capability() >= (10, 0)
+    return pytest.mark.gpu_blackwell(
+        pytest.mark.skipif(
+            not torch.version.cuda or cuda_capability_below(10),
+            reason="test requires sm>=100",
+        )(test_case)
     )
-    return unittest.skipUnless(is_sm_ge_100, "test requires sm>=100")(test_case)
 
 
 def requires_cuda_ge_8_9(test_case):
-    is_cuda_ge_8_9 = (
-        torch.cuda.is_available()
-        and torch.version.cuda
-        and torch.cuda.get_device_capability() >= (8, 9)
-    )
-    return unittest.skipUnless(is_cuda_ge_8_9, "test requires cuda>=8.9")(test_case)
-
-
-def is_hopper():
-    compute_capability = torch.cuda.get_device_capability()
-    return compute_capability == (9, 0)
-
-
-def require_hopper(test_case):
-    return unittest.skipUnless(is_hopper(), "test requires h100/hopper GPU")(test_case)
+    return pytest.mark.skipif(
+        not torch.version.cuda or cuda_capability_below(8, 9),
+        reason="test requires cuda>=8.9",
+    )(test_case)
 
 
 def supports_fp8(test_case):
-    compute_capability = torch.cuda.get_device_capability()
-    return unittest.skipUnless(
-        compute_capability >= (9, 0), "test requires h100 or newer GPU"
+    return pytest.mark.skipif(
+        cuda_capability_below(9), reason="test requires h100 or newer GPU"
     )(test_case)
 
 
@@ -312,3 +267,28 @@ def check_model_output_exists(temp_dir: str, cfg: DictDefault) -> None:
         assert (Path(temp_dir) / "model.safetensors").exists()
     else:
         assert (Path(temp_dir) / "adapter_model.safetensors").exists()
+
+
+def check_lora_b_fully_trained(temp_dir: str) -> None:
+    """Assert every row of every saved ``lora_B`` was trained.
+
+    ``lora_B`` starts at exactly zero, so a row that is still all-zero was never stepped.
+    Under FSDP each rank owns a contiguous row slice, so a partially trained adapter shows
+    up as an occupancy fraction of exactly ``1/world_size``.
+    """
+    adapter_path = Path(temp_dir) / "adapter_model.safetensors"
+    adapter = load_file(str(adapter_path))
+
+    lora_b_keys = [key for key in adapter if "lora_B" in key]
+    assert lora_b_keys, (
+        f"No lora_B tensors found in {adapter_path} - the occupancy check below would "
+        f"pass vacuously. Keys present: {sorted(adapter)[:10]}"
+    )
+
+    for key in lora_b_keys:
+        tensor = adapter[key]
+        occupancy = (tensor != 0).any(dim=1).float().mean().item()
+        assert occupancy == 1.0, (
+            f"{key}: only {occupancy} of rows are nonzero, expected 1.0 - "
+            f"a 1/world_size occupancy means only rank 0's FSDP shard was trained"
+        )

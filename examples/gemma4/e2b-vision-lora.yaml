@@ -41,13 +41,13 @@ lr_scheduler: cosine
 learning_rate: 0.0002
 
 bf16: auto
-tf32: true
+tf32: auto
 
-gradient_checkpointing: true
-gradient_checkpointing_kwargs:
-  use_reentrant: false
+activation_checkpointing:
+  enabled: true
+  reentrant: false
 logging_steps: 1
-attn_implementation: sdpa
+# leave attn_implementation unset: the audio tower is eager-only, text/vision auto-pick sdpa
 
 warmup_ratio: 0.1
 weight_decay: 0.0

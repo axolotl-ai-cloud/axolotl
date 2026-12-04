@@ -4,6 +4,8 @@ E2E tests for mixtral
 
 import unittest
 
+import pytest
+
 from axolotl.common.datasets import load_datasets
 from axolotl.train import train
 from axolotl.utils.config import normalize_config, validate_config
@@ -12,8 +14,16 @@ from axolotl.utils.dict import DictDefault
 from ..utils import (
     check_model_output_exists,
     check_tensorboard_loss_decreased,
+    requires_flash_attn,
     with_temp_dir,
 )
+
+pytestmark = [
+    requires_flash_attn,
+    pytest.mark.skip_xpu(
+        reason="flash-attn2 varlen backward hits a GPU memory fault (DEVICE_LOST) on XPU"
+    ),
+]
 
 
 class TestMixtral(unittest.TestCase):

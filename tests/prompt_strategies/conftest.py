@@ -154,24 +154,43 @@ def fixture_gemma2_tokenizer():
     return tokenizer
 
 
-@pytest.fixture(name="magistral_tokenizer")
-def fixture_magistral_tokenizer():
+@pytest.fixture(name="muse_glimmer_tokenizer", scope="session")
+@enable_hf_offline
+def fixture_muse_glimmer_tokenizer(
+    download_muse_glimmer_tokenizer_fixture,
+):
+    tokenizer = AutoTokenizer.from_pretrained("meta-models/Muse-Glimmer-30B")
+
+    return tokenizer
+
+
+@pytest.fixture(name="magistral_tokenizer", scope="session")
+@enable_hf_offline
+def fixture_magistral_tokenizer(
+    download_magistral_tokenizer_fixture,
+):
     from axolotl.utils.mistral import HFMistralTokenizer
 
     tokenizer = HFMistralTokenizer.from_pretrained("mistralai/Magistral-Small-2506")
     return tokenizer
 
 
-@pytest.fixture(name="devstral_tokenizer")
-def fixture_devstral_tokenizer():
+@pytest.fixture(name="devstral_tokenizer", scope="session")
+@enable_hf_offline
+def fixture_devstral_tokenizer(
+    download_devstral_tokenizer_fixture,
+):
     from axolotl.utils.mistral import HFMistralTokenizer
 
     tokenizer = HFMistralTokenizer.from_pretrained("mistralai/Devstral-Small-2505")
     return tokenizer
 
 
-@pytest.fixture(name="devstral_1_1_tokenizer")
-def fixture_devstral_1_1_tokenizer():
+@pytest.fixture(name="devstral_1_1_tokenizer", scope="session")
+@enable_hf_offline
+def fixture_devstral_1_1_tokenizer(
+    download_devstral_1_1_tokenizer_fixture,
+):
     from axolotl.utils.mistral import HFMistralTokenizer
 
     tokenizer = HFMistralTokenizer.from_pretrained("mistralai/Devstral-Small-2507")
@@ -217,16 +236,6 @@ def fixture_llama3_2_vision_with_hardcoded_date() -> str:
     modified_template = template.replace(old_date_logic, new_date_logic)
 
     return modified_template
-
-
-@pytest.fixture(name="chat_template_jinja_with_optional_fields")
-def fixture_chat_template_jinja_with_optional_fields() -> str:
-    return """{% for message in messages %}
-{{'<|im_start|>'}}{{ message['role'] }}
-{% if message['thoughts'] is defined %}[Thoughts: {{ message['thoughts'] }}]{% endif %}
-{% if message['tool_calls'] is defined %}[Tool: {{ message['tool_calls'][0]['type'] }}]{% endif %}
-{{ message['content'] }}{{'<|im_end|>'}}
-{% endfor %}"""
 
 
 @pytest.fixture(name="basic_jinja_template_analyzer")

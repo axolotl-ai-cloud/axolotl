@@ -36,7 +36,19 @@ class UserDefinedPrompterType(BaseModel):
     )
 
 
-class SFTDataset(BaseModel):
+class EvaluationDatasetConfig(BaseModel):
+    """Optional grouping for evaluation metrics."""
+
+    eval_name: str | None = Field(
+        default=None,
+        pattern=r"^[A-Za-z][A-Za-z0-9_]*$",
+        json_schema_extra={
+            "description": "Optional test dataset group. Datasets with the same eval_name are evaluated together, alongside aggregate metrics."
+        },
+    )
+
+
+class SFTDataset(EvaluationDatasetConfig):
     """SFT configuration subset"""
 
     path: str | None = Field(
@@ -178,6 +190,12 @@ class SFTDataset(BaseModel):
             "description": "Which EOT (end-of-turn) tokens to train on. Same values as train_on_eos. Defaults to the train_on_eos setting when unset."
         },
     )
+    generation_tags: bool | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": "Label assistant turns from the chat template's {% generation %} blocks, including the template structure inside them, instead of locating each turn's fields. Needs one block per assistant turn; rows that don't match use the turn locator. Not supported with a processor, mistral-common or slow tokenizers."
+        },
+    )
     roles: dict[str, list[str]] | None = Field(
         default=None,
         json_schema_extra={
@@ -198,6 +216,17 @@ class SFTDataset(BaseModel):
         default=None,
         json_schema_extra={
             "description": "The specific revision of the dataset to use when loading from the Hugging Face Hub. This can be a commit hash, tag, or branch name. If not specified, the latest version will be used. This parameter is ignored for local datasets."
+        },
+    )
+    weight: float | None = Field(
+        default=None,
+        gt=0.0,
+        le=1.0,
+        json_schema_extra={
+            "description": "Sampling weight for dataset mixing. A float between 0 (exclusive) and 1 (inclusive). "
+            "When set, the dataset is shuffled and subsampled to (weight * dataset_size) examples before "
+            "merging with other datasets. For example, weight=0.5 uses 50% of the dataset. "
+            "If not set, the entire dataset is used (equivalent to weight=1.0)."
         },
     )
 
@@ -257,7 +286,7 @@ class UserDefinedDPOType(BaseModel):
     rejected_format: str | None = None
 
 
-class DPODataset(BaseModel):
+class DPODataset(EvaluationDatasetConfig):
     """DPO configuration subset"""
 
     path: str | None = None
@@ -270,7 +299,7 @@ class DPODataset(BaseModel):
     field_rejected: str | None = None
 
 
-class StepwiseSupervisedDataset(BaseModel):
+class StepwiseSupervisedDataset(EvaluationDatasetConfig):
     """Stepwise supervised dataset configuration subset"""
 
     path: str | None = None
@@ -293,7 +322,7 @@ class UserDefinedKTOType(BaseModel):
     completion_format: str | None = None
 
 
-class KTODataset(BaseModel):
+class KTODataset(EvaluationDatasetConfig):
     """KTO configuration subset"""
 
     path: str | None = None
@@ -304,7 +333,7 @@ class KTODataset(BaseModel):
     revision: str | None = None
 
 
-class SyntheticDataset(BaseModel):
+class SyntheticDataset(EvaluationDatasetConfig):
     """Synthetic dataset configuration for benchmarking and testing.
 
     Generates datasets with configurable sequence length, dataset size, and token ID
@@ -338,6 +367,39 @@ class SyntheticDataset(BaseModel):
         default=None,
         json_schema_extra={"description": "Random seed for reproducibility"},
     )
+    min_turns: int = Field(
+        default=1, ge=1, description="Minimum input/output pairs per row"
+    )
+    max_turns: int = Field(
+        default=1, ge=1, description="Maximum input/output pairs per row"
+    )
+    min_turn_length: int = Field(
+        default=32, ge=1, description="Minimum total tokens per input/output pair"
+    )
+    input_fraction: float = Field(
+        default=0,
+        ge=0,
+        lt=1,
+        allow_inf_nan=False,
+        description="Fraction of input tokens masked to -100 per turn; 0 labels all tokens",
+    )
+
+    @model_validator(mode="after")
+    def validate_turns(self):
+        if self.min_turns > 1 and self.max_turns <= self.min_turns:
+            raise ValueError("max_turns must exceed min_turns for multi-turn data")
+        if self.max_turns > 1 and "input_fraction" not in self.model_fields_set:
+            self.input_fraction = 0.25
+        tokens_per_turn = max(self.min_turn_length, 2 if self.input_fraction > 0 else 1)
+        if (
+            self.sequence_length is not None
+            and (self.max_turns > 1 or self.input_fraction > 0)
+            and self.sequence_length < tokens_per_turn * self.min_turns
+        ):
+            raise ValueError(
+                f"sequence_length must be at least {tokens_per_turn} * min_turns"
+            )
+        return self
 
 
 DatasetConfig = (

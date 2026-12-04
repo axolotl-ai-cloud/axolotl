@@ -1,0 +1,224 @@
+---
+title: CoreWeave
+description: Train on CoreWeave SUNK and publish checkpoints to Dedicated Inference
+---
+
+Axolotl integrates with CoreWeave in three ways:
+
+- **Train on SUNK**: submit an Axolotl job to an existing SUNK (Slurm) cluster.
+- **Publish checkpoints**: hot-load each saved checkpoint into a Dedicated
+  Inference deployment as a compressed delta.
+- **GRPO rollouts**: generate GRPO rollouts on a Dedicated Inference deployment
+  instead of vLLM.
+
+## Setup
+
+```bash
+uv pip install 'axolotl[coreweave]'
+```
+
+The container image used on SUNK must include Axolotl (and `axolotl[coreweave]`
+if you publish checkpoints).
+
+## Train on SUNK
+
+1. Copy [`examples/cloud/coreweave.yaml`][cloud-yaml] and set your cluster details:
+
+    ```yaml
+    provider: coreweave
+    ssh_host: sunk                        # omit when running on the login node
+    shared_dir: /mnt/shared/axolotl-jobs
+    image: /mnt/shared/images/axolotl.sqsh
+
+    partition: h100
+    nodes: 1
+    gpus_per_node: 8
+    # account: your-slurm-account
+    # qos: your-qos
+    ```
+
+2. Submit the job:
+
+    ```bash
+    axolotl train train.yaml --cloud coreweave.yaml --launcher torchrun
+    ```
+
+3. Manage it from the login node with `squeue -j JOB_ID`, `sacct -j JOB_ID`, or
+   `scancel JOB_ID`. The submit command prints the job ID and log path.
+
+Add `dry_run: true` to the cloud YAML to preview the submission without
+allocating resources.
+
+::: {.callout-note}
+- Local files are not uploaded. Datasets, checkpoints, and reward modules must be
+  in the image or on shared storage (`shared_dir` or `mounts`), referenced by
+  absolute paths.
+- Set the topology with `nodes` and `gpus_per_node`, not launcher flags.
+- Your local environment is not forwarded. For secrets such as `HF_TOKEN`, write
+  `KEY=value` lines to a file on shared storage and set `env_file` to its
+  absolute path; it is sourced inside the container. Set other variables (e.g.
+  NCCL) under `env` in the cloud YAML.
+:::
+
+## Train on CKS
+
+The same provider submits to a CoreWeave Kubernetes Service cluster with `backend: cks`:
+one indexed Job with a pod per node, a headless Service for the rendezvous address, and a
+ConfigMap carrying the training YAML and the launcher. Pods request `rdma/ib` and carry
+CoreWeave's InfiniBand NCCL settings; a ReadWriteMany PVC (storage class `shared-vast`)
+holds datasets, the Hugging Face cache and outputs; AI Object Storage is reached through
+workload identity (a projected service-account token), so no access keys are stored.
+
+1. Copy [`examples/cloud/coreweave-cks.yaml`](https://github.com/axolotl-ai-cloud/axolotl/blob/main/examples/cloud/coreweave-cks.yaml) and set the namespace, PVC, node count and secrets:
+
+    ```yaml
+    provider: coreweave
+    backend: cks
+    image: axolotlai/axolotl-cloud:main-latest
+    namespace: my-tenant-namespace
+    nodes: 2
+    gpus_per_node: 8
+    pvc: training-shared          # mounted at /data; relative output_dir lands under /data/axolotl-jobs/<job>/
+    memory_request: 1600Gi
+    secret_env:
+      HF_TOKEN: hf-token/token    # kubectl create secret generic hf-token --from-literal=token=...
+    object_storage:
+      org_id: my-org-id
+      region: US-EAST-15A
+    ```
+
+2. Submit with the ambient `kubectl` context (or `kubeconfig` / `context` in the YAML):
+
+    ```bash
+    axolotl train train.yaml --cloud coreweave-cks.yaml --launcher torchrun
+    ```
+
+   The command prints the job name, a `kubectl logs -f job/<name>` line, and the delete
+   command. `dry_run: true` prints the manifests instead of applying them.
+
+::: {.callout-note}
+- Topology comes from `nodes` and `gpus_per_node`; pod 0 is the rendezvous host.
+- `setup_commands` run in the container before the launcher (extra wheels from the PVC, for example).
+- The Hugging Face cache is pointed at `<pvc_mount>/hf` because the image pins `HF_HUB_CACHE` to the container's overlay disk; the Triton cache stays on node-local scratch, which must not be shared over NFS.
+- An absolute `output_dir` must be under `pvc_mount`, or under node-local `/scratch` when `checkpoint_mirror.dir` is under `pvc_mount`; scratch is lost with the pod.
+- `memory_request` has to hold the whole checkpoint in host RAM on rank 0 when `cpu_ram_efficient_loading` is on.
+:::
+
+## Publish checkpoints to Dedicated Inference
+
+Requires an existing Dedicated Inference deployment with hot-loading enabled.
+Export `CW_API_TOKEN` (an Inference Admin token) and configure AWS credentials
+for CoreWeave AI Object Storage. Then add to your training config:
+
+```yaml
+plugins:
+  - axolotl.integrations.coreweave.CoreWeavePlugin
+
+coreweave:
+  deployment_id: your-deployment-id
+  gateway_url: https://your-gateway-endpoint
+  model: your-deployment-model-name
+  bucket: your-checkpoint-bucket   # must match the deployment's hot-load bucket
+  path_prefix: training/run-001    # must match the deployment's hot-load prefix
+  s3_profile: cw
+
+save_safetensors: true
+save_steps: 100
+```
+
+LoRA checkpoints work too (`adapter: lora`): the adapter is merged into the
+base and published in the base's own format, BF16 or an NVFP4 (modelopt)
+checkpoint trained with `nvfp4_merge_aware: true`. QLoRA, DoRA, and
+`modules_to_save` are not supported.
+
+## GRPO rollouts on Dedicated Inference
+
+Add `rollouts: true` to the `coreweave` block above and disable vLLM:
+
+```yaml
+rl: grpo
+coreweave:
+  # ...deployment and storage settings from above
+  rollouts: true
+trl:
+  use_vllm: false
+  num_generations: 4
+  max_completion_length: 256
+  # reward_funcs as usual
+```
+
+Requirements:
+
+- Full-model training (no adapters; see below for LoRA), text-only
+  conversational prompts, synchronous GRPO.
+- The deployment must use the same tokenizer and support token-ID completions
+  (`return_tokens_as_token_ids`).
+- Only `temperature` and `top_p` sampling are supported. Liger loss kernels and
+  context parallelism are not.
+
+### Async GRPO with merged LoRA
+
+With `adapter: lora` and `trl.async_prefetch: true`, rollouts stream from the
+deployment while training continues. Every `trl.weight_sync_steps` optimizer
+steps (default 1) each rank merges its share of the adapter into the base (experts on their
+expert-parallel owner) from a node-local copy of the base checkpoint, the ranks
+publish the merge as one delta, and the deployment hot-loads it. With an NVFP4
+base and `nvfp4_merge_aware: true`, the served weights are the NVFP4 grid the
+forward trained against.
+
+```yaml
+coreweave:
+  # ...deployment and storage settings from above
+  rollouts: true
+checkpoint_publish:
+  workdir: /scratch/publish  # node-local
+trl:
+  use_vllm: true
+  async_prefetch: true
+  loss_type: cispo
+  token_budget: 8192
+  weight_sync_steps: 1
+  max_staleness: 2
+```
+
+- `checkpoint_publish.every` follows `trl.weight_sync_steps`; setting it to a
+  different value fails validation.
+- Staleness counts weight syncs between the policy being trained and the one
+  every replica serves, as with vLLM; a sync counts as served once the hot-load
+  has converged on all replicas.
+- The weights training starts from (step 0, or the resumed step) are published
+  first, and no rollout starts before they are served.
+- Publishing runs in the background; when it falls behind, only the newest
+  step is published. Training waits for fresh rollouts when the served step is
+  more than `max_staleness` syncs behind.
+- Sampling is limited to `temperature`. `loss_type: score_centering` centers
+  over the gateway's top log-probs; the gateway returns at most 5, so set
+  `trl.num_sampler_logprobs: 5` (TRL defaults to 8).
+
+See [the example][nvfp4-grpo-yaml].
+
+## Notes
+
+- **Delta format**: the first checkpoint is published in full, then later ones
+  as [Slime-compatible][slime] XOR deltas. A new full checkpoint starts every
+  `max_deltas` publishes (at most 63), when the merge numerics change, or
+  when a restart cannot verify the committed baseline.
+- **Background publishing**: checkpoints publish in order while training
+  continues. Queued checkpoints use local disk until published. Set
+  `async_publish: false` to block on each save.
+- **Object storage**: do not delete the full baseline or its deltas; inference
+  needs the whole chain.
+- **LoRA**: each adapter is merged into the base on CPU before computing the
+  delta. CPU memory scales with shard size, but local disk must hold the base
+  plus merged copies.
+- **Rollouts**: before each rollout round, the current weights are published and
+  hot-loaded, so each round samples from the current policy.
+- See [Run veRL on SUNK][verl-sunk] for shared storage and container setup, and
+  [CoreWeave RL Rollouts][cw-rollouts] for deployment prerequisites and
+  recovering from a failed hot-load.
+
+[cloud-yaml]: https://github.com/axolotl-ai-cloud/axolotl/blob/main/examples/cloud/coreweave.yaml
+[nvfp4-grpo-yaml]: https://github.com/axolotl-ai-cloud/axolotl/blob/main/examples/qwen3/30b-a3b-nvfp4-grpo-coreweave.yaml
+[slime]: https://github.com/THUDM/slime/blob/main/docs/en/advanced/delta-weight-sync.md
+[verl-sunk]: https://docs.coreweave.com/products/sunk/tutorials/verl-on-sunk
+[cw-rollouts]: https://docs.coreweave.com/products/inference/rl-rollouts

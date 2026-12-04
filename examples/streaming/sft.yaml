@@ -33,7 +33,7 @@ weight_decay: 0.0
 
 # Precision and performance
 bf16: auto
-tf32: true
+tf32: auto
 
 # Logging and checkpointing
 logging_steps: 10

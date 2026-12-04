@@ -18,12 +18,14 @@ from typing import Any, Dict
 
 import torch
 import transformers.modelcard
+from accelerate.utils.memory import clear_device_cache
 from datasets import Dataset
 from huggingface_hub.errors import OfflineModeIsEnabled
 from peft import PeftConfig, PeftModel
 from transformers import PreTrainedModel, PreTrainedTokenizer, ProcessorMixin
 from transformers.integrations.deepspeed import is_deepspeed_zero3_enabled
 from transformers.trainer import Trainer
+from transformers.trainer_utils import enable_full_determinism, set_seed
 
 from axolotl.common.datasets import TrainDatasetMeta
 from axolotl.contribs.lgpl import (  # pylint: disable = no-name-in-module
@@ -31,9 +33,9 @@ from axolotl.contribs.lgpl import (  # pylint: disable = no-name-in-module
 )
 from axolotl.integrations.base import PluginManager
 from axolotl.loaders import ModelLoader, load_processor, load_tokenizer
+from axolotl.loaders.utils import materialize_trainable_meta_params
 from axolotl.telemetry.errors import send_errors
 from axolotl.telemetry.manager import TelemetryManager
-from axolotl.utils.ctx_managers.sequence_parallel import SequenceParallelContextManager
 from axolotl.utils.dict import DictDefault
 from axolotl.utils.distributed import cleanup_distributed
 from axolotl.utils.freeze import freeze_layers_except, freeze_mm_modules
@@ -48,7 +50,6 @@ if typing.TYPE_CHECKING:
 LOG = get_logger(__name__)
 
 TELEMETRY_MANAGER = TelemetryManager.get_instance()
-PLUGIN_MANAGER = PluginManager.get_instance()
 
 
 def setup_model_and_tokenizer(
@@ -108,6 +109,8 @@ def setup_model_and_tokenizer(
     # Apply freezing if specified
     if cfg.unfrozen_parameters:
         freeze_layers_except(model, cfg.unfrozen_parameters)
+        # unfreezing can promote base params the loader left on meta (non-rank-0) to trainable
+        materialize_trainable_meta_params(model)
         if any(
             any(embed in param for embed in ["lm_head", "embed_tokens"])
             for param in cfg.unfrozen_parameters
@@ -122,7 +125,9 @@ def setup_model_and_tokenizer(
 
 
 def setup_reference_model(
-    cfg: DictDefault, tokenizer: PreTrainedTokenizer
+    cfg: DictDefault,
+    tokenizer: PreTrainedTokenizer,
+    processor: ProcessorMixin | None = None,
 ) -> PreTrainedModel | None:
     """
     Set up the reference model for RL training if needed.
@@ -130,6 +135,7 @@ def setup_reference_model(
     Args:
         cfg: Dictionary mapping `axolotl` config keys to values.
         tokenizer: The tokenizer to use for the reference model.
+        processor: The processor to use for a multimodal reference model.
 
     Returns:
         Reference model if needed for RL training, `None` otherwise.
@@ -149,7 +155,12 @@ def setup_reference_model(
             ):
                 reference_model = False
             # load the model again for model_ref/baseline
-            model_loader = ModelLoader(cfg, tokenizer, reference_model=reference_model)
+            model_loader = ModelLoader(
+                cfg,
+                tokenizer,
+                processor=processor,
+                reference_model=reference_model,
+            )
             model_ref, _ = model_loader.load()
     return model_ref
 
@@ -202,31 +213,18 @@ def execute_training(
                 )
             )
 
-        if cfg.context_parallel_size > 1:
-            models = [trainer.model]
-            if hasattr(trainer, "ref_model") and trainer.ref_model:
-                models.append(trainer.ref_model)
-
-            stack.enter_context(
-                SequenceParallelContextManager(
-                    models=models,
-                    context_parallel_size=cfg.context_parallel_size,
-                    gradient_accumulation_steps=cfg.gradient_accumulation_steps,
-                    ring_attn_func=cfg.ring_attn_func,
-                    heads_k_stride=cfg.heads_k_stride,
-                    gather_outputs=cfg.rl in {RLType.GRPO, RLType.EBFT},
-                    device_mesh=trainer.accelerator.torch_device_mesh,
-                )
-            )
-
         # TODO: disabling for now as not compatible with FSDP2 + torchao low bit optimizers
         # if cfg.bf16:
         #     torch.set_default_dtype(torch.bfloat16)
 
+        PluginManager.get_instance().pre_train(
+            cfg, trainer, resume_from_checkpoint=resume_from_checkpoint
+        )
+
         LOG.info("Starting trainer...")
         trainer.train(resume_from_checkpoint=resume_from_checkpoint)
 
-        PLUGIN_MANAGER.post_train(cfg, trainer.model)
+        PluginManager.get_instance().post_train(cfg, trainer.model)
 
 
 def _rename_fsdp_merged_to_adapter(merged_dir: Path):
@@ -293,27 +291,65 @@ def save_trained_model(
             # final model weights have already been saved by `ReLoRACallback.on_train_end`
             return
 
+    # falls through to the gather paths below when the sharded writer does not apply
+    final_format = cfg.adapter_final_save_format or cfg.adapter_checkpoint_format
+    if (
+        cfg.adapter
+        and final_format == "sharded"
+        and hasattr(trainer, "save_final_adapter")
+    ):
+        if trainer.save_final_adapter(cfg.output_dir):
+            return
+
     # EP-sharded expert LoRA: the adapter is split across the EP axis, so the normal
     # FSDP/PEFT save would persist only the local rank's experts. Gather across EP and
     # write a complete adapter.
     if cfg.adapter and (getattr(cfg, "expert_parallel_size", 1) or 1) > 1:
+        from accelerate.utils.modeling import is_peft_model
+
         from axolotl.integrations.expert_parallel.plugin import ExpertParallelPlugin
         from axolotl.integrations.expert_parallel.shard import save_ep_lora_adapter
+        from axolotl.monkeypatch.accelerate.fsdp2_checkpoint import (
+            _full,
+            _model_needs_ownership,
+        )
+
+        plugin = getattr(
+            getattr(getattr(trainer, "accelerator", None), "state", None),
+            "fsdp_plugin",
+            None,
+        )
+        if (
+            getattr(trainer, "is_fsdp_enabled", False)
+            and plugin is not None
+            and _full(plugin)
+            and is_peft_model(trainer.model)
+            and _model_needs_ownership(trainer.model)
+        ):
+            # streams to rank-0 CPU like the checkpoints; save_ep_lora_adapter gathers on GPU
+            trainer.save_model(cfg.output_dir)
+            return
 
         ep_group = ExpertParallelPlugin._resolve_ep_group(cfg)
         if save_ep_lora_adapter(model, cfg.output_dir, ep_group):
             return
 
+    # TP-local NVFP4 LoRA factors: only the trainer's save gathers them across the TP group
+    if cfg.adapter and (cfg.tensor_parallel_size or 1) > 1:
+        trainer.save_model(cfg.output_dir)
+        return
+
     # FSDP2 (no EP) LoRA: the DCP sharded save fails ("Failed to validate global plan") on the
     # frozen NVFP4 base DTensors, so gather just the adapter and write it directly.
-    if (
-        cfg.adapter
-        and (trainer.is_fsdp_enabled or cfg.fsdp_config)
-        and str(cfg.fsdp_version) == "2"
-    ):
+    if cfg.adapter and (trainer.is_fsdp_enabled or cfg.fsdp_config):
         from axolotl.integrations.expert_parallel.shard import save_fsdp2_lora_adapter
 
         if save_fsdp2_lora_adapter(model, cfg.output_dir):
+            from axolotl.monkeypatch.torchao_nvfp4_merge_persistence import (
+                persist_native_metadata_after_save,
+            )
+
+            persist_native_metadata_after_save(model, cfg.output_dir)
             return
 
     if trainer.is_fsdp_enabled or cfg.fsdp_config:
@@ -366,7 +402,7 @@ def save_trained_model(
                 config = json.load(config_file_io, object_pairs_hook=OrderedDict)
                 if config.get("architectures"):
                     config["architectures"] = [
-                        name.lstrip("FSDP") for name in config["architectures"]
+                        name.removeprefix("FSDP") for name in config["architectures"]
                     ]
             # write the updated model config back
             with open(
@@ -392,11 +428,30 @@ def save_trained_model(
                 os.remove(os.path.join(cfg.output_dir, "model.safetensors"))
             except FileNotFoundError:
                 pass
+    elif (cfg.tensor_parallel_size or 1) > 1 and not cfg.adapter:
+        # every TP rank must join the DTensor gather inside save_pretrained; one rank writes
+        model.save_pretrained(
+            cfg.output_dir, is_main_process=trainer.accelerator.is_main_process
+        )
     elif cfg.local_rank == 0:
         if cfg.rl and cfg.adapter and not cfg.rl_adapter_ref_model:
             trainer.model.save_pretrained(cfg.output_dir)
 
         model.save_pretrained(cfg.output_dir)
+        metadata = getattr(model, "_axolotl_native_nvfp4_metadata", None)
+        if metadata:
+            from axolotl.monkeypatch.torchao_nvfp4_merge_persistence import (
+                clear_native_metadata,
+                native_metadata_valid_for_save,
+                write_native_metadata,
+            )
+
+            if native_metadata_valid_for_save(model):
+                write_native_metadata(cfg.output_dir, metadata)
+            else:
+                clear_native_metadata(cfg.output_dir)
+
+        PluginManager.get_instance().post_model_save(cfg, model, cfg.output_dir)
 
     if hasattr(cfg, "llmcompressor") and cfg.llmcompressor:
         # TODO: add integration support so this can be implemented completely within the plugin
@@ -545,6 +600,17 @@ def handle_untrained_tokens_fix(
         model.save_pretrained(str(Path(cfg.output_dir)))
 
 
+def seed_model_initialization(cfg: DictDefault) -> None:
+    """Seed all model and adapter initialization before the model loader runs."""
+    seed = cfg.seed
+    if seed is None:
+        return
+    if cfg.full_determinism:
+        enable_full_determinism(seed)
+    else:
+        set_seed(seed)
+
+
 def setup_model_and_trainer(
     cfg: DictDefault, dataset_meta: TrainDatasetMeta
 ) -> tuple[
@@ -570,11 +636,11 @@ def setup_model_and_trainer(
             - PEFT config
             - Processor
     """
-    # Load tokenizer, processor and model
+    seed_model_initialization(cfg)
     model, tokenizer, peft_config, processor = setup_model_and_tokenizer(cfg)
 
     # Set up reference model for RL if needed
-    model_ref = setup_reference_model(cfg, tokenizer)
+    model_ref = setup_reference_model(cfg, tokenizer, processor)
 
     # Get datasets from metadata
     train_dataset = dataset_meta.train_dataset
@@ -593,7 +659,7 @@ def setup_model_and_trainer(
         model_ref=model_ref,
         peft_config=peft_config,
     )
-    PLUGIN_MANAGER.post_trainer_create(cfg, trainer)
+    PluginManager.get_instance().post_trainer_create(cfg, trainer)
 
     if cfg.use_ray:
         try:
@@ -652,17 +718,26 @@ def train(
     execute_training(cfg, trainer, resume_from_checkpoint)
 
     # clear cache
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    clear_device_cache()
 
     # Save the trained model and cleanup
+    if cfg.checkpoint_mirror:
+        from axolotl.core.checkpoint_mirror import drain_checkpoint_mirror
+
+        # a sharded final save merges from the newest checkpoint, which on a
+        # node-local output_dir is only complete in the mirror
+        drain_checkpoint_mirror(trainer)
     save_trained_model(cfg, trainer, model)
     tokenizer.save_pretrained(
         str(Path(cfg.output_dir)), save_jinja_files=cfg.tokenizer_save_jinja_files
     )
     create_model_card(cfg, trainer)
+    if cfg.checkpoint_mirror:
+        from axolotl.core.checkpoint_mirror import finish_checkpoint_mirror
+
+        finish_checkpoint_mirror(trainer)
     if not cfg.use_ray:
         cleanup_distributed()
-    PLUGIN_MANAGER.post_train(cfg, model)
+    PluginManager.get_instance().post_train(cfg, model)
 
     return model, tokenizer, trainer

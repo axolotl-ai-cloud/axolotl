@@ -13,10 +13,7 @@ Tencent released a family of opensource models called HunYuan with varying param
 git clone https://github.com/axolotl-ai-cloud/axolotl.git
 cd axolotl
 
-uv pip install --no-build-isolation -e '.'
-
-# Install CCE https://docs.axolotl.ai/docs/custom_integrations.html#cut-cross-entropy
-python scripts/cutcrossentropy_install.py | sh
+uv pip install -e '.'
 ```
 
 2. Run the finetuning example:
@@ -37,15 +34,21 @@ HunYuan Instruct models can choose to enter a slow think or fast think pattern. 
 # fast think pattern
 messages = [
     {"role": "system", "content": "You are a helpful assistant."},
-    {"role": "user", "content": "/no_think What color is the sun?" },
-    {"role": "assistant", "content": "<think>\n\n</think>\n<answer>\nThe sun is yellow.\n</answer>"}
+    {"role": "user", "content": "/no_think What color is the sun?"},
+    {
+        "role": "assistant",
+        "content": "<think>\n\n</think>\n<answer>\nThe sun is yellow.\n</answer>",
+    },
 ]
 
 # slow think pattern
 messages = [
     {"role": "system", "content": "You are a helpful assistant."},
-    {"role": "user", "content": "/no_think What color is the sun?" },
-    {"role": "assistant", "content": "<think>\nThe user is asking about the color of the sun. I need to ...\n</think>\n<answer>\nThe sun is yellow.\n</answer>"}
+    {"role": "user", "content": "/no_think What color is the sun?"},
+    {
+        "role": "assistant",
+        "content": "<think>\nThe user is asking about the color of the sun. I need to ...\n</think>\n<answer>\nThe sun is yellow.\n</answer>",
+    },
 ]
 ```
 
