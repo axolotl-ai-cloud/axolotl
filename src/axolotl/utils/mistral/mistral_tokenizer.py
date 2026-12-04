@@ -125,15 +125,20 @@ class HFMistralTokenizer(MistralCommonBackend):
                 except (AttributeError, NotImplementedError):
                     system_prompt = None
 
-                return normalizer._instruct_request_class(
+                request_class = normalizer._instruct_request_class
+                continuation_kwargs = {}
+                if "continue_final_message" in request_class.model_fields:
+                    continuation_kwargs["continue_final_message"] = getattr(
+                        request, "continue_final_message", False
+                    )
+
+                return request_class(
                     messages=messages,
                     system_prompt=system_prompt,
                     available_tools=request.tools,
                     truncate_at_max_tokens=None,
-                    continue_final_message=getattr(
-                        request, "continue_final_message", False
-                    ),
                     settings=settings,
+                    **continuation_kwargs,
                 )
 
         normalizer.from_chat_completion_request = from_chat_completion_request
@@ -230,7 +235,7 @@ class HFMistralTokenizer(MistralCommonBackend):
                 The specific model version to use. It can be a branch name, a tag name, or a commit id, since we use a
                 git-based system for storing models and other artifacts on huggingface.co, so `revision` can be any
                 identifier allowed by git.
-            max_length (`int`, *optional*):
+            model_max_length (`int`, *optional*):
                 Controls the maximum length to use by one of the truncation/padding parameters.
 
                 If left unset or set to `None`, this will use the predefined model maximum length if a maximum length

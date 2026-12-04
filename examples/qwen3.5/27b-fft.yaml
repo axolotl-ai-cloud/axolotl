@@ -43,11 +43,11 @@ lr_scheduler: cosine
 learning_rate: 0.0002
 
 bf16: auto
-tf32: true
+tf32: auto
 
-gradient_checkpointing: true
-gradient_checkpointing_kwargs:
-  use_reentrant: false
+activation_checkpointing:
+  enabled: true
+  reentrant: false
 resume_from_checkpoint:
 logging_steps: 1
 attn_implementation: flash_attention_2
@@ -58,13 +58,11 @@ saves_per_epoch: 1
 weight_decay: 0.0
 special_tokens:
 
+fsdp_version: 2
 fsdp_config:
-  fsdp_version: 2
   offload_params: false
   cpu_ram_efficient_loading: false
   auto_wrap_policy: TRANSFORMER_BASED_WRAP
   transformer_layer_cls_to_wrap: Qwen3_5DecoderLayer
   state_dict_type: FULL_STATE_DICT
-  sharding_strategy: FULL_SHARD
   reshard_after_forward: true
-  activation_checkpointing: true

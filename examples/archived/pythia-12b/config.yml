@@ -36,7 +36,7 @@ lr_scheduler: cosine
 bf16: false
 fp16: false
 float16: true
-tf32: true
+tf32: auto
 flash_optimum: true
 resume_from_checkpoint:
-gradient_checkpointing: true
+activation_checkpointing: true

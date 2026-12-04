@@ -15,6 +15,7 @@ from datasets import (
 from transformers import PreTrainedTokenizer, ProcessorMixin
 
 from axolotl.prompters import Prompter
+from axolotl.utils.data.evaluation import EvalDataset, load_eval_datasets
 from axolotl.utils.data.lock import FileLockLoader
 from axolotl.utils.data.shared import (
     create_train_validation_split,
@@ -38,6 +39,7 @@ from axolotl.utils.distributed import is_local_main_process
 from axolotl.utils.logging import get_logger
 from axolotl.utils.trainer import (
     calculate_total_num_steps,
+    deepspeed_context_parallel,
     process_datasets_for_packing,
 )
 
@@ -49,7 +51,7 @@ def prepare_datasets(
     cfg: DictDefault,
     tokenizer: PreTrainedTokenizer,
     processor: ProcessorMixin | None = None,
-) -> tuple[IterableDataset | Dataset, Dataset | None, int, list[Prompter | None]]:
+) -> tuple[IterableDataset | Dataset, EvalDataset, int, list[Prompter | None]]:
     """Prepare training and evaluation datasets based on configuration.
 
     Args:
@@ -69,7 +71,7 @@ def _prepare_standard_dataset(
     cfg: DictDefault,
     tokenizer: PreTrainedTokenizer,
     processor: ProcessorMixin | None,
-) -> tuple[Dataset, Dataset | None, int, list[Prompter | None]]:
+) -> tuple[Dataset, EvalDataset, int, list[Prompter | None]]:
     """Prepare standard (non-pretraining) datasets."""
 
     def _load_datasets():
@@ -99,17 +101,34 @@ def _prepare_standard_dataset(
     finally:
         loader.cleanup()
 
+    from axolotl.core.trainers.diffusion_lm.sampling import (
+        filter_native_diffusion_dataset,
+    )
+
+    train_dataset = filter_native_diffusion_dataset(cfg, train_dataset, split="train")
+    if isinstance(eval_dataset, dict):
+        eval_dataset = {
+            name: filter_native_diffusion_dataset(cfg, dataset, split="eval")
+            for name, dataset in eval_dataset.items()
+        }
+    else:
+        eval_dataset = filter_native_diffusion_dataset(cfg, eval_dataset, split="eval")
+
     if os.environ.get("AXOLOTL_IS_PREPROCESS") == "1":
         return train_dataset, eval_dataset, -1, prompters
 
     # Validate sample packing configuration for evaluation
     if eval_dataset and cfg.sample_packing and cfg.eval_sample_packing is not False:
-        total_eval_steps = calculate_total_num_steps(cfg, eval_dataset, update=False)
-        if total_eval_steps == 0:
-            raise ValueError(
-                "eval dataset split is too small for sample_packing. "
-                "You should set `eval_sample_packing: False` in your config."
-            )
+        eval_datasets = (
+            eval_dataset if isinstance(eval_dataset, dict) else {"": eval_dataset}
+        )
+        for name, dataset in eval_datasets.items():
+            total_eval_steps = calculate_total_num_steps(cfg, dataset, update=False)
+            if total_eval_steps == 0:
+                raise ValueError(
+                    f"eval dataset {name or 'aggregate'} is too small for sample_packing. "
+                    "You should set `eval_sample_packing: False` in your config."
+                )
 
     # Calculate total number of training steps
     if cfg.max_steps:
@@ -126,7 +145,7 @@ def _prepare_streaming_dataset(
     cfg: DictDefault,
     tokenizer: PreTrainedTokenizer,
     processor: ProcessorMixin | None,
-) -> tuple[IterableDataset, Dataset | None, int, list[Prompter | None]]:
+) -> tuple[IterableDataset, EvalDataset, int, list[Prompter | None]]:
     """
     Prepare dataset for streaming mode.
 
@@ -152,6 +171,11 @@ def _prepare_streaming_dataset(
             processor=processor,
             streaming=True,
         )
+
+        if cfg.test_datasets:
+            _, eval_dataset, _ = _load_and_prepare_datasets(
+                tokenizer, cfg, split="test", processor=processor
+            )
 
         # Return early for non-packed streaming datasets
         total_num_steps = cfg.max_steps if cfg.max_steps else -1
@@ -206,12 +230,14 @@ def _load_streaming_dataset(
     pretraining_config: DictDefault, cfg: DictDefault, tokenizer: PreTrainedTokenizer
 ) -> IterableDataset:
     """Load and prepare a streaming dataset for pretraining."""
-    # Create dataset wrapper partial function
+    # Tokenize each buffer in-process: a pool per small buffer costs more than it saves,
+    # and DataLoader workers are daemonic, so they cannot start one. None, not 1:
+    # datasets runs map(num_proc=1) in a one-process pool.
     dataset_wrapper_partial = functools.partial(
         get_dataset_wrapper,
         dataset_config=pretraining_config,
         tokenizer=tokenizer,
-        cfg=cfg,
+        cfg=DictDefault({**cfg, "dataset_num_proc": None}),
         dataset_base_type=pretraining_config["type"],
     )
 
@@ -348,8 +374,10 @@ def _load_raw_datasets(
             dataset = handle_long_seq_in_dataset(dataset, cfg.eval_sequence_len, cfg)
         else:
             dataset = handle_long_seq_in_dataset(dataset, cfg.sequence_len, cfg)
-        if (split == "train" and cfg.sample_packing) or (
-            split == "test" and cfg.eval_sample_packing
+        if (
+            (split == "train" and cfg.sample_packing)
+            or (split == "test" and cfg.eval_sample_packing)
+            or deepspeed_context_parallel(cfg)
         ):
             dataset, _ = process_datasets_for_packing(cfg, dataset, None)
 
@@ -406,6 +434,29 @@ def _load_and_process_single_dataset(
         dataset = dataset.shuffle(seed=seed).shard(
             num_shards=dataset_config.shards, index=shards_idx
         )
+
+    # Apply weight-based subsampling before tokenization to save compute
+    if (
+        dataset_config.weight is not None
+        and dataset_config.weight < 1.0
+        and not streaming
+    ):
+        original_len = len(dataset)
+        if original_len == 0:
+            LOG.warning(
+                f"Skipping weight subsampling for dataset "
+                f"'{dataset_config.path}' because it is empty."
+            )
+        else:
+            num_samples = min(
+                original_len,
+                max(1, int(original_len * dataset_config.weight)),
+            )
+            dataset = dataset.shuffle(seed=seed).select(range(num_samples))
+            LOG.info(
+                f"Applied weight={dataset_config.weight} to dataset "
+                f"'{dataset_config.path}': {original_len} -> {num_samples} samples"
+            )
 
     # Apply dataset wrapper
     dataset_wrapper, dataset_prompter = get_dataset_wrapper(
@@ -479,7 +530,7 @@ def _load_and_prepare_datasets(
     split: Literal["train", "test"] = "train",
     processor: ProcessorMixin | None = None,
     streaming: bool = False,
-) -> tuple[Dataset | None, Dataset | None, list[Prompter | None]]:
+) -> tuple[Dataset | None, EvalDataset, list[Prompter | None]]:
     """Load and prepare datasets with optional validation split and sharding.
 
     Args:
@@ -492,6 +543,26 @@ def _load_and_prepare_datasets(
     Returns:
         Tuple of (train_dataset, eval_dataset, prompters).
     """
+    if split == "test" and any(ds.get("eval_name") for ds in cfg.test_datasets or []):
+
+        def load(group_cfg):
+            group_cfg = DictDefault(dict(group_cfg))
+            group_cfg.test_datasets = [
+                DictDefault(
+                    {key: value for key, value in ds.items() if key != "eval_name"}
+                )
+                for ds in group_cfg.test_datasets
+            ]
+            return _load_and_prepare_datasets(
+                tokenizer,
+                group_cfg,
+                split="test",
+                processor=processor,
+                streaming=streaming,
+            )[1]
+
+        return None, load_eval_datasets(cfg, load), []
+
     # Load the base dataset
     dataset, prompters = _load_tokenized_prepared_datasets(
         tokenizer,

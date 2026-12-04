@@ -32,13 +32,6 @@ class TestRegistry:
     def test_unmatched_processor_returns_none(self):
         assert get_model_support_for_processor(object()) is None
 
-    def test_register_requires_model_types(self):
-        class MissingTypes(ModelSupport):
-            pass
-
-        with pytest.raises(ValueError, match="model_types"):
-            register_model_support(MissingTypes)
-
     def test_register_custom_descriptor(self):
         class CustomSupport(ModelSupport):
             model_types = ("my_custom_arch",)
@@ -123,15 +116,17 @@ class TestKimiLinearSupport:
         assert resolved.hooks.for_phase(ModelHookPhase.BEFORE_MODEL_BUILD)
 
     def test_dynamic_module_redirect_requires_exact_module_stem(self):
-        from axolotl.model_support.kimi_linear.patch_kimi_linear import (
-            _kimi_module_entry,
-        )
+        from axolotl.model_support.kimi_linear.patch_kimi_linear import KIMI_MODULES
+        from axolotl.model_support.remote_code import owned_stem
 
-        assert _kimi_module_entry("transformers_modules/x/repo/modeling_kimi.py")
-        assert _kimi_module_entry("transformers_modules.x.repo.modeling_kimi")
-        assert _kimi_module_entry("tokenization_kimi.py")
-        assert _kimi_module_entry("transformers_modules/x/modeling_kimi_vl.py") is None
-        assert _kimi_module_entry("modeling_kimi_vl") is None
+        def entry(module_path):
+            return owned_stem(KIMI_MODULES, module_path)
+
+        assert entry("transformers_modules/x/repo/modeling_kimi.py")
+        assert entry("transformers_modules.x.repo.modeling_kimi")
+        assert entry("tokenization_kimi.py")
+        assert entry("transformers_modules/x/modeling_kimi_vl.py") is None
+        assert entry("modeling_kimi_vl") is None
 
     def test_pre_config_load_patches_dynamic_module_loading(
         self, restore_dynamic_module_loader
@@ -426,3 +421,143 @@ class TestMuseGlimmerSupport:
         support = get_model_support("muse_glimmer")
         with pytest.raises(ValueError, match="muse_glimmer"):
             check_capability(support, "lora_kernels", "muse_glimmer")
+
+
+class TestBailingHybridSupport:
+    """Built-in Ling 3.0 descriptor: cfg matching, remote-code redirect, conversions."""
+
+    def test_registered_and_vanilla_family(self):
+        support = get_model_support("bailing_hybrid")
+        assert support is not None
+        assert type(support).__name__ == "BailingHybridSupport"
+        assert resolve_model_support(support).family == "vanilla_causal_lm"
+
+    def test_matches_cfg_by_model_name(self):
+        from axolotl.model_support.registry import get_model_support_for_cfg
+
+        cfg = DictDefault(base_model_config="inclusionAI/Ling-3.0-flash")
+        assert get_model_support_for_cfg(cfg) is get_model_support("bailing_hybrid")
+
+    def test_no_match_for_other_models(self):
+        from axolotl.model_support.registry import get_model_support_for_cfg
+
+        cfg = DictDefault(base_model_config="Qwen/Qwen3-30B-A3B")
+        assert get_model_support_for_cfg(cfg) is None
+
+    def test_redirects_remote_code_at_every_pre_load_phase(self):
+        support = get_model_support("bailing_hybrid")
+        hooks = resolve_model_support(support).hooks
+        for phase in (
+            ModelHookPhase.BEFORE_CONFIG_LOAD,
+            ModelHookPhase.BEFORE_TOKENIZER_LOAD,
+            ModelHookPhase.BEFORE_MODEL_BUILD,
+        ):
+            assert hooks.for_phase(phase)
+
+    def test_remote_code_resolves_to_the_in_tree_config(self):
+        import transformers.dynamic_module_utils as dynamic_module_utils
+
+        from axolotl.model_support.bailing_hybrid.configuration_bailing_moe_v3 import (
+            BailingMoeV3Config,
+        )
+
+        original = dynamic_module_utils.get_class_in_module
+        try:
+            run_model_support_hooks(
+                get_model_support("bailing_hybrid"),
+                ModelHookPhase.BEFORE_CONFIG_LOAD,
+                ModelHookContext(
+                    cfg=DictDefault(base_model_config="inclusionAI/Ling-3.0-flash")
+                ),
+            )
+            resolved = dynamic_module_utils.get_class_in_module(
+                "BailingMoeV3Config",
+                "transformers_modules/inclusionAI/Ling-3.0-flash/abc/configuration_bailing_moe_v3.py",
+            )
+        finally:
+            dynamic_module_utils.get_class_in_module = original
+
+        assert resolved is BailingMoeV3Config
+
+    def test_context_parallel_uses_capability_validation(self):
+        from axolotl.model_support.base import Experimental
+
+        support = get_model_support("bailing_hybrid")
+        assert isinstance(support.capabilities["context_parallel"], Experimental)
+        run_model_support_hooks(
+            support,
+            ModelHookPhase.CONFIGURE_RUN,
+            ModelHookContext(
+                cfg=DictDefault(context_parallel_size=4, trust_remote_code=True)
+            ),
+        )
+
+    @pytest.mark.parametrize("context_parallel_size", [None, 1])
+    def test_single_rank_is_allowed(self, context_parallel_size):
+        run_model_support_hooks(
+            get_model_support("bailing_hybrid"),
+            ModelHookPhase.CONFIGURE_RUN,
+            ModelHookContext(
+                cfg=DictDefault(
+                    context_parallel_size=context_parallel_size,
+                    trust_remote_code=True,
+                )
+            ),
+        )
+
+    def test_weight_conversions_are_reversible(self):
+        """``save_pretrained`` reverses these to re-emit the published layout."""
+        from axolotl.model_support.bailing_hybrid import _weight_conversions
+
+        transforms = _weight_conversions()["BailingMoeV3ForCausalLM"]
+        assert transforms
+        for transform in transforms:
+            for operation in getattr(transform, "operations", None) or []:
+                assert operation.reverse_op is not None
+
+
+class TestK2HorizonSupport:
+    """Built-in K2-Horizon descriptor: unpatched remote code, capability guards only."""
+
+    def test_registered_and_vanilla_family(self):
+        support = get_model_support("k2_horizon")
+        assert support is not None
+        assert type(support).__name__ == "K2HorizonSupport"
+        assert resolve_model_support(support).family == "vanilla_causal_lm"
+
+    @pytest.mark.parametrize(
+        "capability", ["cut_cross_entropy", "liger", "lora_kernels"]
+    )
+    def test_fused_kernel_features_are_rejected(self, capability):
+        with pytest.raises(ValueError, match="k2_horizon"):
+            check_capability(get_model_support("k2_horizon"), capability, "k2_horizon")
+
+    def test_packs_through_position_ids(self):
+        from axolotl.monkeypatch.multipack import SUPPORTED_MULTIPACK_MODEL_TYPES
+
+        assert "k2_horizon" in SUPPORTED_MULTIPACK_MODEL_TYPES
+
+
+class TestGlm5NextSupport:
+    """Built-in GLM-5.3-Flash descriptor: packing patch plus capability guards."""
+
+    @pytest.mark.parametrize("model_type", ["glm5_next", "glm5_next_text"])
+    def test_registered_and_multimodal_family(self, model_type):
+        support = get_model_support(model_type)
+        assert type(support).__name__ == "Glm5NextSupport"
+        assert resolve_model_support(support).family == "image_text_to_text"
+
+    @pytest.mark.parametrize("capability", ["lora_kernels", "sdpa_varlen"])
+    def test_unsupported_features_are_rejected(self, capability):
+        with pytest.raises(ValueError, match="glm5_next"):
+            check_capability(get_model_support("glm5_next"), capability, "glm5_next")
+
+    def test_cut_cross_entropy_is_supported(self):
+        check_capability(
+            get_model_support("glm5_next"), "cut_cross_entropy", "glm5_next"
+        )
+
+    def test_packs_through_position_ids(self):
+        from axolotl.monkeypatch.multipack import SUPPORTED_MULTIPACK_MODEL_TYPES
+
+        assert {"glm5_next", "glm5_next_text"} <= set(SUPPORTED_MULTIPACK_MODEL_TYPES)

@@ -50,6 +50,12 @@ class VllmServeCliArgs:
             "help": "Number of data parallel workers to use for vLLM serving. This controls how many model replicas are used for parallel inference."
         },
     )
+    node_rank: Optional[int] = field(
+        default=None,
+        metadata={
+            "help": "Rank of this node when `vllm.nnodes > 1`. Node 0 serves the API."
+        },
+    )
     host: Optional[str] = field(
         default=None,  # nosec B104
         metadata={"help": "Host address to run the server on."},
@@ -116,6 +122,35 @@ class QuantizeCliArgs:
     group_size: Optional[int] = field(default=None)
     output_dir: Optional[str] = field(default=None)
     hub_model_id: Optional[str] = field(default=None)
+
+
+@dataclass
+class ExportCliArgs:
+    """Dataclass with CLI arguments for `axolotl export` command."""
+
+    model_dir: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Checkpoint to export. Defaults to the merged/trained output dir."
+        },
+    )
+    outfile: Optional[str] = field(
+        default=None,
+        metadata={"help": "Output path; {ftype} is replaced by each weight type."},
+    )
+    outtype: Optional[str] = field(
+        default=None, metadata={"help": "Weight type of the GGUF conversion."}
+    )
+    quantize: Optional[str] = field(
+        default=None,
+        metadata={"help": "Comma-separated llama.cpp quant types, e.g. Q4_K_M,Q8_0."},
+    )
+    llama_cpp_dir: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Path to a built llama.cpp checkout. Default: $LLAMA_CPP_DIR."
+        },
+    )
 
 
 @dataclass

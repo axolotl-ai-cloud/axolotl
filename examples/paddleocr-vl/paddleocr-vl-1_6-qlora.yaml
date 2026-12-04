@@ -43,9 +43,9 @@ learning_rate: 0.0002
 
 bf16: auto
 fp16:
-tf32: true
+tf32: auto
 
-gradient_checkpointing: true
+activation_checkpointing: true
 logging_steps: 1
 attn_implementation: flash_attention_2
 

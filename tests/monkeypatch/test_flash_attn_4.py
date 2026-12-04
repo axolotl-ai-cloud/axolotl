@@ -7,6 +7,7 @@ import pytest
 
 import axolotl.monkeypatch.attention.flash_attn_4 as fa4
 from axolotl.loaders.model import ModelLoader
+from axolotl.utils.dict import DictDefault
 
 
 class TestQuackVersionGate:
@@ -44,6 +45,8 @@ class TestSm100ElectGate:
             ("4.5.3", True, True),
             ("4.6.0", True, False),
             ("4.6.1", True, False),
+            ("4.6.2", True, True),  # 4.6.2 reverted the internal election
+            ("4.8.0", True, True),
             ("4.6.0", False, True),  # patched FA4
         ],
     )
@@ -96,11 +99,39 @@ class TestConfigureFa4:
         assert "0.5.3" in str(mock_log.warning.call_args)
 
 
+class TestFirstCallLog:
+    def test_logs_first_fa4_call_once(self, monkeypatch):
+        import sys
+        import types
+
+        calls = []
+        cute = types.ModuleType("flash_attn.cute")
+        cute.flash_attn_func = lambda *a, **k: calls.append("f") or "out"
+        cute.flash_attn_varlen_func = lambda *a, **k: calls.append("v") or "out"
+        parent = types.ModuleType("flash_attn")
+        parent.cute = cute
+        monkeypatch.setitem(sys.modules, "flash_attn", parent)
+        monkeypatch.setitem(sys.modules, "flash_attn.cute", cute)
+        info = MagicMock()
+        monkeypatch.setattr(fa4.LOG, "info", info)
+
+        fa4._log_first_fa4_call()
+        fa4._log_first_fa4_call()  # idempotent: no double wrapping
+        assert cute.flash_attn_varlen_func(1) == "out"
+        assert cute.flash_attn_varlen_func(2) == "out"
+        assert cute.flash_attn_func(3) == "out"
+
+        assert calls == ["v", "v", "f"]
+        assert info.call_count == 2
+        assert info.call_args_list[0].args[1] == "flash_attn_varlen_func"
+
+
 class TestResolveFlashAttention4:
     @staticmethod
-    def _loader():
+    def _loader(**cfg):
         loader = ModelLoader.__new__(ModelLoader)
         loader.model_config = object()
+        loader.cfg = DictDefault(cfg)
         return loader
 
     @pytest.mark.parametrize("impl", ["sdpa", "eager", "xformers"])
@@ -141,3 +172,36 @@ class TestResolveFlashAttention4:
             == "flash_attention_2"
         )
         configure.assert_not_called()
+
+    @pytest.mark.parametrize("impl", ["flash_attention_2", "flash_attention_3"])
+    def test_no_upgrade_under_context_parallelism(self, monkeypatch, impl):
+        monkeypatch.setattr(
+            fa4, "fa4_usable", MagicMock(side_effect=AssertionError("must not check"))
+        )
+        configure = MagicMock()
+        monkeypatch.setattr(fa4, "configure_fa4", configure)
+        loader = self._loader(context_parallel_size=2)
+        assert loader._resolve_flash_attention_4(impl) == impl
+        configure.assert_not_called()
+
+    def test_explicit_fa4_still_configured_under_context_parallelism(self, monkeypatch):
+        monkeypatch.setattr(
+            fa4, "fa4_usable", MagicMock(side_effect=AssertionError("must not check"))
+        )
+        configure = MagicMock()
+        monkeypatch.setattr(fa4, "configure_fa4", configure)
+        loader = self._loader(context_parallel_size=2)
+        assert (
+            loader._resolve_flash_attention_4("flash_attention_4")
+            == "flash_attention_4"
+        )
+        configure.assert_called_once()
+
+    def test_upgrade_still_applies_at_context_parallel_size_one(self, monkeypatch):
+        monkeypatch.setattr(fa4, "fa4_usable", lambda _mc: True)
+        monkeypatch.setattr(fa4, "configure_fa4", MagicMock())
+        loader = self._loader(context_parallel_size=1)
+        assert (
+            loader._resolve_flash_attention_4("flash_attention_2")
+            == "flash_attention_4"
+        )

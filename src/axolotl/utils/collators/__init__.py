@@ -1,4 +1,6 @@
-"""Shared axolotl collators for multipacking, mamba, multimodal."""
+"""Shared axolotl collators for multipacking, multimodal."""
+
+from axolotl.utils import make_lazy_getattr
 
 from .batching import (
     BatchSamplerDataCollatorForSeq2Seq,
@@ -6,8 +8,6 @@ from .batching import (
     PretrainingBatchSamplerDataCollatorForSeq2Seq,
     V2BatchSamplerDataCollatorForSeq2Seq,
 )
-from .dpo import AxolotlDPODataCollatorWithPadding
-from .mamba import MambaDataCollator
 
 __all__ = [
     "DataCollatorForSeq2Seq",
@@ -15,5 +15,9 @@ __all__ = [
     "V2BatchSamplerDataCollatorForSeq2Seq",
     "PretrainingBatchSamplerDataCollatorForSeq2Seq",
     "AxolotlDPODataCollatorWithPadding",
-    "MambaDataCollator",
 ]
+
+# lazy so DataLoader workers unpickling a batching collator skip trl (and its peft chain)
+_LAZY_IMPORTS = {"AxolotlDPODataCollatorWithPadding": ".dpo"}
+
+__getattr__ = make_lazy_getattr(_LAZY_IMPORTS, __name__, globals())

@@ -21,6 +21,19 @@ from tests.conftest import capture_axolotl_warnings
 warnings.filterwarnings("error")
 
 
+@pytest.fixture(autouse=True)
+def _stub_flash_attn_available(monkeypatch):
+    # These tests exercise config validation semantics, not whether this box has flash-attn.
+    import transformers.utils
+
+    monkeypatch.setattr(
+        transformers.utils, "is_flash_attn_2_available", lambda **_: True
+    )
+    monkeypatch.setattr(
+        transformers.utils, "is_flash_attn_3_available", lambda **_: True
+    )
+
+
 @pytest.fixture(name="minimal_cfg")
 def fixture_cfg():
     return DictDefault(
@@ -68,12 +81,29 @@ class TestValidation(BaseValidation):
         assert cfg.train_on_inputs is False
         assert cfg.weight_decay is None
 
+    def test_regional_compile_rejected_with_gradient_checkpointing(self, minimal_cfg):
+        test_cfg = DictDefault(
+            {
+                "torch_compile": True,
+                "torch_compile_regional": True,
+                "activation_checkpointing": True,
+            }
+            | minimal_cfg
+        )
+
+        with pytest.raises(
+            ValueError, match="torch_compile_regional cannot be combined"
+        ):
+            validate_config(test_cfg)
+
+        test_cfg.activation_checkpointing = False
+        validate_config(test_cfg)
+
     def test_zero3_qlora_use_reentrant_false(self, minimal_cfg):
         test_cfg = DictDefault(
             {
                 "deepspeed": "deepspeed_configs/zero3_bf16.json",
-                "gradient_checkpointing": True,
-                "gradient_checkpointing_kwargs": {"use_reentrant": False},
+                "activation_checkpointing": {"enabled": True, "reentrant": False},
                 "load_in_4bit": True,
                 "adapter": "qlora",
             }
@@ -83,7 +113,8 @@ class TestValidation(BaseValidation):
         with self._caplog.at_level("WARNING"):
             validate_config(test_cfg)
             assert (
-                "qlora + zero3 with use_reentrant: false may result in a CheckpointError about recomputed values"
+                "qlora + zero3 with activation_checkpointing.reentrant: false may "
+                "result in a CheckpointError about recomputed values"
                 in self._caplog.records[0].message
             )
 
@@ -91,8 +122,7 @@ class TestValidation(BaseValidation):
         test_cfg = DictDefault(
             {
                 "deepspeed": "",
-                "gradient_checkpointing": True,
-                "gradient_checkpointing_kwargs": {"use_reentrant": False},
+                "activation_checkpointing": {"enabled": True, "reentrant": False},
                 "load_in_4bit": True,
                 "adapter": "qlora",
             }
@@ -105,8 +135,7 @@ class TestValidation(BaseValidation):
         test_cfg = DictDefault(
             {
                 "deepspeed": None,
-                "gradient_checkpointing": True,
-                "gradient_checkpointing_kwargs": {"use_reentrant": False},
+                "activation_checkpointing": {"enabled": True, "reentrant": False},
                 "load_in_4bit": True,
                 "adapter": "qlora",
             }
@@ -478,7 +507,7 @@ class TestValidation(BaseValidation):
             DictDefault(
                 {
                     "base_model": "tiiuae/falcon-7b",
-                    "fsdp": ["full_shard", "auto_wrap"],
+                    "fsdp_config": {"reshard_after_forward": True},
                 }
             )
             | minimal_cfg
@@ -492,7 +521,7 @@ class TestValidation(BaseValidation):
             DictDefault(
                 {
                     "base_model": "Falcon-7b",
-                    "fsdp": ["full_shard", "auto_wrap"],
+                    "fsdp_config": {"reshard_after_forward": True},
                 }
             )
             | minimal_cfg
@@ -513,14 +542,14 @@ class TestValidation(BaseValidation):
         validate_config(cfg)
 
     def test_mpt_gradient_checkpointing(self, minimal_cfg):
-        regex_exp = r".*gradient_checkpointing is not supported for MPT models*"
+        regex_exp = r".*activation_checkpointing is not supported for MPT models*"
 
         # Check for lower-case
         cfg = (
             DictDefault(
                 {
                     "base_model": "mosaicml/mpt-7b",
-                    "gradient_checkpointing": True,
+                    "activation_checkpointing": True,
                 }
             )
             | minimal_cfg
@@ -1197,6 +1226,118 @@ class TestValidation(BaseValidation):
             assert new_cfg["dpo_beta"] is None
             assert len(self._caplog.records) == 1
 
+    def test_dpo_liger_kernel_keeps_every_loss_type(self, minimal_cfg):
+        """TRL's liger DPO path only swaps in the chunked log-prob kernel; the loss list, ipo
+        included, goes through the regular dpo_loss unchanged."""
+        cfg = (
+            DictDefault(
+                {
+                    "rl": "dpo",
+                    "dpo_use_liger_kernel": True,
+                    "dpo_loss_type": ["apo_zero", "hinge", "ipo"],
+                    "dpo_loss_weights": [1.0, 0.5, 0.5],
+                }
+            )
+            | minimal_cfg
+        )
+        with self._caplog.at_level("WARNING"):
+            validate_config(cfg)
+            assert not [
+                r for r in self._caplog.records if "liger" in r.getMessage().lower()
+            ]
+
+    def test_dpo_ld_alpha_range(self, minimal_cfg):
+        cfg = DictDefault({"rl": "dpo", "dpo_ld_alpha": 0.3}) | minimal_cfg
+        assert validate_config(cfg).dpo_ld_alpha == 0.3
+        with pytest.raises(ValueError):
+            validate_config(
+                DictDefault({"rl": "dpo", "dpo_ld_alpha": 1.5}) | minimal_cfg
+            )
+
+    @pytest.mark.parametrize("rl", ["dpo", "ipo", "kto", "grpo", "gdpo"])
+    @pytest.mark.parametrize("targets", [["q_proj", "lm_head"], "lm_head"])
+    def test_fused_lm_head_rl_rejects_lm_head_lora(self, minimal_cfg, rl, targets):
+        cfg = DictDefault(
+            {
+                **minimal_cfg,
+                "rl": rl,
+                "adapter": "lora",
+                "lora_target_modules": targets,
+                "remove_unused_columns": False,
+            }
+        )
+        with pytest.raises(ValueError, match="lora_modules_to_save"):
+            validate_config(cfg)
+
+    @pytest.mark.parametrize("rl", [None, "orpo"])
+    def test_lm_head_lora_allowed_without_fused_lm_head(self, minimal_cfg, rl):
+        cfg = DictDefault(
+            {
+                **minimal_cfg,
+                "rl": rl,
+                "adapter": "lora",
+                "lora_target_modules": ["q_proj", "lm_head"],
+            }
+        )
+        assert "lm_head" in validate_config(cfg).lora_target_modules
+
+    def test_fused_lm_head_rl_allows_lm_head_modules_to_save(self, minimal_cfg):
+        cfg = DictDefault(
+            {
+                **minimal_cfg,
+                "rl": "dpo",
+                "adapter": "lora",
+                "lora_target_modules": ["q_proj"],
+                "lora_modules_to_save": ["lm_head"],
+            }
+        )
+        assert validate_config(cfg).lora_modules_to_save == ["lm_head"]
+
+    def test_dpo_liger_kernel_quoted_false_not_treated_as_enabled(self, minimal_cfg):
+        cfg = (
+            DictDefault(
+                {
+                    "rl": "dpo",
+                    "dpo_use_liger_kernel": "false",
+                    "dpo_loss_type": ["ipo"],
+                }
+            )
+            | minimal_cfg
+        )
+
+        new_cfg = validate_config(cfg)
+        assert new_cfg["dpo_use_liger_kernel"] is False
+
+    def test_dpo_liger_kernel_malformed_loss_type_hits_schema_error(self, minimal_cfg):
+        cfg = (
+            DictDefault(
+                {
+                    "rl": "dpo",
+                    "dpo_use_liger_kernel": True,
+                    "dpo_loss_type": 123,
+                }
+            )
+            | minimal_cfg
+        )
+
+        with pytest.raises(ValidationError):
+            validate_config(cfg)
+
+    def test_dpo_liger_kernel_allows_new_liger_loss_types(self, minimal_cfg):
+        cfg = (
+            DictDefault(
+                {
+                    "rl": "dpo",
+                    "dpo_use_liger_kernel": True,
+                    "dpo_loss_type": ["discopop"],
+                }
+            )
+            | minimal_cfg
+        )
+
+        new_cfg = validate_config(cfg)
+        assert new_cfg["dpo_loss_type"] == ["discopop"]
+
     def test_eval_strategy_remap(self, minimal_cfg):
         cfg = (
             DictDefault(
@@ -1214,38 +1355,6 @@ class TestValidation(BaseValidation):
                 "evaluation_strategy is deprecated, use eval_strategy instead"
                 in self._caplog.records[0].message
             )
-
-    def test_torch_version_adopt_req(self, minimal_cfg):
-        cfg = (
-            DictDefault(
-                {
-                    "optimizer": "adopt_adamw",
-                }
-            )
-            | minimal_cfg
-        )
-
-        with pytest.raises(
-            ValueError,
-            match=r".*ADOPT optimizer is incompatible with torch version*",
-        ):
-            env_capabilities = {"torch_version": "2.3.0"}
-            capabilities = {"bf16": False}
-            _ = validate_config(
-                cfg, capabilities=capabilities, env_capabilities=env_capabilities
-            )
-
-        env_capabilities = {"torch_version": "2.6.0"}
-        capabilities = {"bf16": False}
-        _ = validate_config(
-            cfg, capabilities=capabilities, env_capabilities=env_capabilities
-        )
-
-        env_capabilities = {"torch_version": "2.5.2"}
-        capabilities = {"bf16": False}
-        _ = validate_config(
-            cfg, capabilities=capabilities, env_capabilities=env_capabilities
-        )
 
 
 class TestTorchCompileValidation(BaseValidation):
@@ -1270,14 +1379,6 @@ class TestTorchCompileValidation(BaseValidation):
         )
 
         assert updated_cfg.torch_compile is True
-
-        env_capabilities = {"torch_version": "2.4.1"}
-        capabilities = {"bf16": True}
-        updated_cfg = validate_config(
-            cfg, capabilities=capabilities, env_capabilities=env_capabilities
-        )
-
-        assert updated_cfg.torch_compile is False
 
         env_capabilities = {}
         capabilities = {"bf16": True}
@@ -1390,7 +1491,7 @@ class TestTorchCompileValidation(BaseValidation):
             )
             | minimal_cfg
         )
-        env_capabilities = {"torch_version": "2.4.0"}
+        env_capabilities = {}
         with capture_axolotl_warnings(caplog):
             updated_cfg = validate_config(
                 cfg, capabilities={"bf16": True}, env_capabilities=env_capabilities
@@ -1429,6 +1530,53 @@ class TestTorchCompileValidation(BaseValidation):
         with capture_axolotl_warnings(caplog):
             validate_config(cfg, capabilities={"bf16": True}, env_capabilities={})
         assert "CUDA graphs require static shapes" not in caplog.text
+
+
+class TestFP8RecipeValidation:
+    """Validate FP8 recipe defaults and incompatible FSDP combinations."""
+
+    def test_fp8_config_defaults_to_tensorwise(self, minimal_cfg):
+        cfg = DictDefault({**minimal_cfg, "fp8": True, "fp8_config": {}})
+        updated_cfg = validate_config(cfg)
+
+        assert updated_cfg.fp8_config.recipe == "tensorwise"
+
+    @pytest.mark.parametrize("fp8_config", [{}, {"recipe": "rowwise"}])
+    def test_fp8_config_requires_fp8_enabled(self, minimal_cfg, fp8_config):
+        cfg = DictDefault({**minimal_cfg, "fp8_config": fp8_config})
+
+        with pytest.raises(ValidationError, match=r"requires `fp8: true`"):
+            validate_config(cfg)
+
+    def test_fp8_config_rejects_nested_all_gather_key(self, minimal_cfg):
+        cfg = DictDefault(
+            {
+                **minimal_cfg,
+                "fp8": True,
+                "fp8_config": {
+                    "recipe": "rowwise",
+                    "enable_fsdp_float8_all_gather": True,
+                },
+            }
+        )
+
+        with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+            validate_config(cfg)
+
+    @pytest.mark.parametrize("recipe", ["rowwise", "rowwise_with_gw_hp"])
+    def test_rowwise_recipe_rejects_fsdp_float8_all_gather(self, minimal_cfg, recipe):
+        cfg = DictDefault(
+            {
+                **minimal_cfg,
+                "fp8": True,
+                "fp8_config": {"recipe": recipe},
+                "fp8_enable_fsdp_float8_all_gather": True,
+                "fsdp_version": 2,
+            }
+        )
+
+        with pytest.raises(ValidationError, match="only supports the tensorwise"):
+            validate_config(cfg)
 
 
 class TestSampleOptimConfigValidation(BaseValidation):
@@ -1867,6 +2015,25 @@ class TestDataloaderValidation(BaseValidation):
         assert new_cfg.dataloader_num_workers == 8
         assert new_cfg.dataloader_pin_memory is True
         assert new_cfg.dataloader_prefetch_factor == 256
+
+    def test_persistent_workers_keep_auto_defaults(self, minimal_cfg):
+        cfg = DictDefault({"dataloader_persistent_workers": True}) | minimal_cfg
+
+        new_cfg = validate_config(cfg, {"n_gpu": 8}, {"torch_version": "2.6.0"})
+
+        assert new_cfg.dataloader_persistent_workers is True
+        assert new_cfg.dataloader_num_workers == 8
+
+    def test_persistent_workers_require_workers(self, minimal_cfg):
+        cfg = (
+            DictDefault(
+                {"dataloader_num_workers": 0, "dataloader_persistent_workers": True}
+            )
+            | minimal_cfg
+        )
+
+        with pytest.raises(ValueError, match="requires dataloader_num_workers > 0"):
+            validate_config(cfg, {"n_gpu": 8}, {"torch_version": "2.6.0"})
 
 
 class TestGCStepsMigration(BaseValidation):

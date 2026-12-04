@@ -1,10 +1,10 @@
 """Shared pytest fixtures"""
 
-import collections
 import functools
 import importlib
 import logging
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -13,17 +13,42 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Generator
 
+import httpx
 import pytest
-import requests
 
-from axolotl.utils.dict import DictDefault
+# Must precede axolotl imports; telemetry reads it at import time.
+os.environ["AXOLOTL_DO_NOT_TRACK"] = "1"
+os.environ["DO_NOT_TRACK"] = "1"
+# The CLI calls load_dotenv(); keep a local .env from leaking into tests.
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
+from axolotl.utils.dict import DictDefault  # noqa: E402
+
+from tests.cuda_init_guard import CudaInitGuard
+from tests.global_state import GlobalStateGuard
 from tests.hf_offline_utils import (
     enable_hf_offline,
     hf_offline_context,
 )
 
 logging.getLogger("filelock").setLevel(logging.CRITICAL)
+
+# Installed at import so it also sees the conftests pytest loads before pytest_configure.
+_cuda_init_guard = CudaInitGuard.from_env()
+
+
+@pytest.fixture(autouse=True)
+def _propagate_axolotl_logs():
+    """configure_logging() sets propagate=False on the axolotl logger, hiding its records from caplog.
+
+    Importing axolotl.cli runs it at collection time, so any session that collects a CLI
+    test would otherwise break every caplog assertion on an axolotl.* logger.
+    """
+    ax_logger = logging.getLogger("axolotl")
+    old_propagate = ax_logger.propagate
+    ax_logger.propagate = True
+    yield
+    ax_logger.propagate = old_propagate
 
 
 @contextmanager
@@ -37,6 +62,22 @@ def capture_axolotl_warnings(caplog):
             yield
     finally:
         ax_logger.propagate = old_propagate
+
+
+@pytest.fixture(params=["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def inferred_device(request):
+    """For tests whose device is picked by Accelerate/PEFT rather than the test itself.
+
+    Each case runs only on the matching host, so the CPU lane keeps the cpu case and the
+    GPU lane's ``-m gpu`` keeps the cuda case without either running on the wrong device.
+    """
+    import torch
+
+    if request.param == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    if request.param == "cpu" and torch.cuda.is_available():
+        pytest.skip("the library places this test on the accelerator here")
+    return request.param
 
 
 def _apply_transformers_test_shims():
@@ -66,8 +107,11 @@ def _apply_transformers_test_shims():
         )
 
 
-def pytest_configure(config):  # pylint: disable=unused-argument
+def pytest_configure(config):
     _apply_transformers_test_shims()
+    config.pluginmanager.register(GlobalStateGuard(config), "axolotl-global-state")
+    if _cuda_init_guard is not None:
+        config.pluginmanager.register(_cuda_init_guard, "axolotl-cuda-init-guard")
 
 
 # A device-side assert / illegal access poisons the process-wide CUDA context, so
@@ -79,6 +123,75 @@ _CUDA_FATAL_MARKERS = (
 )
 _cuda_context_poisoned = False
 
+GPU_SKIP_REASON_RE = re.compile(r"\b(?:cuda|gpu)s?\b", re.IGNORECASE)
+_GPU_MARKER_PROPERTY = "axolotl_gpu_marker_missing"
+_gpu_marker_missing: dict[str, str] = {}
+
+
+# Blackwell-only gates name an SM10x-12x arch (or "Blackwell") and no pre-Blackwell one;
+# "Hopper (sm_90) or Blackwell" and "Marlin sm80+ / CUTLASS sm120" run on older GPUs.
+BLACKWELL_SKIP_REASON_RE = re.compile(
+    r"\bblackwell\b|\bsm[_ ]?(?:>=\s*)?1[0-2]\d\b", re.IGNORECASE
+)
+PRE_BLACKWELL_ARCH_RE = re.compile(
+    r"\bsm[_ ]?[5-9]\d\b|\b(?:ampere|ada|hopper|[ah]100|l40s?)\b", re.IGNORECASE
+)
+
+
+def is_gpu_skip_reason(reason) -> bool:
+    return bool(reason) and GPU_SKIP_REASON_RE.search(str(reason)) is not None
+
+
+def is_blackwell_skip_reason(reason) -> bool:
+    text = str(reason or "")
+    return (
+        BLACKWELL_SKIP_REASON_RE.search(text) is not None
+        and PRE_BLACKWELL_ARCH_RE.search(text) is None
+    )
+
+
+def skip_marker_text(mark) -> str:
+    parts = [str(mark.kwargs.get("reason", ""))]
+    parts.extend(arg for arg in mark.args if isinstance(arg, str))
+    return " ".join(parts)
+
+
+def item_is_cuda_gated(item) -> bool:
+    return any(
+        mark.name in ("skipif", "skip") and is_gpu_skip_reason(skip_marker_text(mark))
+        for mark in item.iter_markers()
+    )
+
+
+def needs_gpu_blackwell_marker(item) -> bool:
+    # Multi-GPU NVFP4 tests keep their own `nvfp4` lane (cicd/nvfp4.sh).
+    if item.get_closest_marker("gpu_blackwell") or item.get_closest_marker("nvfp4"):
+        return False
+    return any(
+        mark.name in ("skipif", "skip")
+        and is_blackwell_skip_reason(skip_marker_text(mark))
+        for mark in item.iter_markers()
+    )
+
+
+def skip_reason_from_report(report) -> str:
+    longrepr = getattr(report, "longrepr", None)
+    if isinstance(longrepr, tuple) and len(longrepr) == 3:
+        return str(longrepr[2])
+    return str(longrepr or "")
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):  # pylint: disable=unused-argument
+    for item in items:
+        if needs_gpu_blackwell_marker(item):
+            item.add_marker(pytest.mark.gpu_blackwell)
+        if item.get_closest_marker("gpu") is None and (
+            item.get_closest_marker("gpu_blackwell") is not None
+            or item_is_cuda_gated(item)
+        ):
+            item.add_marker(pytest.mark.gpu)
+
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):  # pylint: disable=unused-argument
@@ -88,6 +201,51 @@ def pytest_runtest_makereport(item, call):  # pylint: disable=unused-argument
     if report.failed and call.excinfo is not None:
         if any(marker in str(call.excinfo.value) for marker in _CUDA_FATAL_MARKERS):
             _cuda_context_poisoned = True
+    if (
+        report.skipped
+        and not _cuda_context_poisoned
+        and item.get_closest_marker("gpu") is None
+    ):
+        reason = skip_reason_from_report(report)
+        if is_gpu_skip_reason(reason):
+            report.user_properties.append((_GPU_MARKER_PROPERTY, reason))
+
+
+def pytest_runtest_logreport(report):
+    for key, reason in report.user_properties:
+        if key == _GPU_MARKER_PROPERTY:
+            _gpu_marker_missing[report.nodeid] = reason
+
+
+def pytest_sessionfinish(session, exitstatus):  # pylint: disable=unused-argument
+    if hasattr(session.config, "workerinput") or not _gpu_marker_missing:
+        return
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    lines = [
+        f"[gpu-marker] {nodeid}: {reason}"
+        for nodeid, reason in sorted(_gpu_marker_missing.items())
+    ]
+    header = (
+        f"[gpu-marker] {len(lines)} CUDA-gated test(s) skipped without @pytest.mark.gpu"
+    )
+    if reporter is not None:
+        reporter.write_sep("-", header)
+        for line in lines:
+            reporter.write_line(line)
+    else:
+        print(header, *lines, sep="\n")
+    if os.environ.get("AXOLOTL_CI_ENFORCE_GPU_MARKER") == "1":
+        session.exitstatus = 1
+
+
+@pytest.hookimpl(hookwrapper=True, trylast=True)
+def pytest_runtest_protocol(item, nextitem):  # pylint: disable=unused-argument
+    # coverage's sysmon core reports each line once; re-arm so testmon credits every test.
+    # trylast nests this inside testmon's wrapper, after its per-test context switch.
+    sysmon_coverage = sys.monitoring.get_tool(sys.monitoring.COVERAGE_ID)
+    if sysmon_coverage and item.config.pluginmanager.has_plugin("TestmonCollect"):
+        sys.monitoring.restart_events()
+    yield
 
 
 def pytest_runtest_setup(item):
@@ -103,13 +261,16 @@ def retry_on_request_exceptions(max_retries=3, delay=1):
     def decorator(func):
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
+            from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
+
             for attempt in range(max_retries):
                 try:
                     return func(*args, **kwargs)
+                # snapshot_download reports network errors and hub outages as LocalEntryNotFoundError
                 except (
-                    requests.exceptions.ReadTimeout,
-                    requests.exceptions.ConnectionError,
-                    requests.exceptions.HTTPError,
+                    httpx.TransportError,
+                    HfHubHTTPError,
+                    LocalEntryNotFoundError,
                 ) as exc:
                     if attempt < max_retries - 1:
                         wait = 2**attempt * delay  # in seconds
@@ -156,15 +317,16 @@ def download_smollm2_135m_model():
 
 
 @pytest.fixture(scope="session", autouse=True)
-def download_smollm2_135m_instruct_model():
-    # download the model
-    snapshot_download_w_retry("HuggingFaceTB/SmolLM2-135M-Instruct", repo_type="model")
+def download_smollm2_135m_bnb_nf4_model():
+    snapshot_download_w_retry(
+        "axolotl-ai-co/SmolLM2-135M-bnb-nf4-bf16", repo_type="model"
+    )
 
 
 @pytest.fixture(scope="session", autouse=True)
-def download_smollm2_135m_gptq_model():
+def download_smollm2_135m_instruct_model():
     # download the model
-    snapshot_download_w_retry("lilmeaty/SmolLM2-135M-Instruct-GPTQ", repo_type="model")
+    snapshot_download_w_retry("HuggingFaceTB/SmolLM2-135M-Instruct", repo_type="model")
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -325,14 +487,6 @@ def download_tiny_shakespeare_dataset():
 
 
 @pytest.fixture(scope="session", autouse=True)
-def download_evolkit_kd_sample_dataset():
-    # download the dataset
-    snapshot_download_w_retry(
-        "axolotl-ai-co/evolkit-logprobs-pipeline-75k-v2-sample", repo_type="dataset"
-    )
-
-
-@pytest.fixture(scope="session", autouse=True)
 def download_deepseek_model_fixture():
     snapshot_download_w_retry("axolotl-ai-co/DeepSeek-V3-11M", repo_type="model")
 
@@ -342,16 +496,6 @@ def download_huggyllama_model_fixture():
     # download the tokenizer only
     snapshot_download_w_retry(
         "huggyllama/llama-7b",
-        repo_type="model",
-        allow_patterns=["*token*", "config.json"],
-    )
-
-
-@pytest.fixture(scope="session", autouse=True)
-def download_llama33_70b_model_fixture():
-    # download the tokenizer only
-    snapshot_download_w_retry(
-        "axolotl-ai-co/Llama-3.3-70B-Instruct-tokenizer",
         repo_type="model",
         allow_patterns=["*token*", "config.json"],
     )
@@ -395,6 +539,34 @@ def download_muse_glimmer_tokenizer_fixture():
         "meta-models/Muse-Glimmer-30B",
         repo_type="model",
         allow_patterns=["*token*", "config.json", "chat_template.jinja"],
+    )
+
+
+# mistral-common tokenizers live in tekken.json, which `*token*` does not match
+@pytest.fixture(scope="session")
+def download_magistral_tokenizer_fixture():
+    snapshot_download_w_retry(
+        "mistralai/Magistral-Small-2506",
+        repo_type="model",
+        allow_patterns=["tekken.json"],
+    )
+
+
+@pytest.fixture(scope="session")
+def download_devstral_tokenizer_fixture():
+    snapshot_download_w_retry(
+        "mistralai/Devstral-Small-2505",
+        repo_type="model",
+        allow_patterns=["tekken.json"],
+    )
+
+
+@pytest.fixture(scope="session")
+def download_devstral_1_1_tokenizer_fixture():
+    snapshot_download_w_retry(
+        "mistralai/Devstral-Small-2507",
+        repo_type="model",
+        allow_patterns=["tekken.json"],
     )
 
 
@@ -489,14 +661,6 @@ def download_llama2_model_fixture():
     )
 
 
-@pytest.fixture(scope="session", autouse=True)
-def download_llama32_1b_model_fixture():
-    snapshot_download_w_retry(
-        "osllmai-community/Llama-3.2-1B",
-        repo_type="model",
-    )
-
-
 @pytest.fixture
 @enable_hf_offline
 def tokenizer_huggyllama(
@@ -580,10 +744,7 @@ def _clear_plugin_manager():
     from axolotl.integrations.base import PluginManager
 
     PluginManager._cfg = None
-    # Don't reset _instance to None — module-level PLUGIN_MANAGER references
-    # in train.py, model.py, etc. would become stale
-    if PluginManager._instance is not None:
-        PluginManager._instance.plugins = collections.OrderedDict()
+    PluginManager._instance = None
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -688,26 +849,6 @@ def dataset_winglian_tiny_shakespeare(
 
 
 @pytest.fixture
-def dataset_tatsu_lab_alpaca(
-    download_ds_fixture_bundle: Path,
-):
-    from datasets import load_from_disk
-
-    ds_path = download_ds_fixture_bundle / "tatsu-lab__alpaca"
-    return load_from_disk(ds_path)["train"]
-
-
-@pytest.fixture
-def dataset_mhenrichsen_alpaca_2k_test(
-    download_ds_fixture_bundle: Path,
-):
-    from datasets import load_from_disk
-
-    ds_path = download_ds_fixture_bundle / "mhenrichsen__alpaca_2k_test"
-    return load_from_disk(ds_path)["train"]
-
-
-@pytest.fixture
 def dataset_argilla_ultrafeedback_binarized_preferences_cleaned(
     download_ds_fixture_bundle: Path,
 ):
@@ -716,29 +857,6 @@ def dataset_argilla_ultrafeedback_binarized_preferences_cleaned(
     ds_path = (
         download_ds_fixture_bundle
         / "argilla__ultrafeedback-binarized-preferences-cleaned"
-    )
-    return load_from_disk(ds_path)["train"]
-
-
-@pytest.fixture
-def dataset_fozziethebeat_alpaca_messages_2k_dpo_test(
-    download_ds_fixture_bundle: Path,
-):
-    from datasets import load_from_disk
-
-    ds_path = download_ds_fixture_bundle / "fozziethebeat__alpaca_messages_2k_dpo_test"
-    return load_from_disk(ds_path)["train"]
-
-
-@pytest.fixture
-def dataset_fozziethebeat_alpaca_messages_2k_dpo_test_rev_ea82cff(
-    download_ds_fixture_bundle: Path,
-):
-    from datasets import load_from_disk
-
-    ds_path = (
-        download_ds_fixture_bundle
-        / "fozziethebeat__alpaca_messages_2k_dpo_test__rev_ea82cff"
     )
     return load_from_disk(ds_path)["train"]
 
@@ -791,7 +909,6 @@ def test_load_fixtures(
     download_llama3_8b_model_fixture,
     download_llama3_8b_instruct_model_fixture,
     download_phi_35_mini_model_fixture,
-    download_phi_3_medium_model_fixture,
     download_phi_4_reasoning_model_fixture,
     download_mistral_7b_model_fixture,
     download_gemma_2b_model_fixture,
@@ -800,9 +917,3 @@ def test_load_fixtures(
     download_llama2_model_fixture,
 ):
     pass
-
-
-@pytest.fixture(autouse=True)
-def disable_telemetry(monkeypatch):
-    monkeypatch.setenv("AXOLOTL_DO_NOT_TRACK", "1")
-    yield

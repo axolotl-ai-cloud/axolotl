@@ -7,36 +7,16 @@ import torch.nn.functional as F
 from axolotl.monkeypatch.attention.sdpa_varlen import (
     patch_sdpa_varlen,
     unpatch_sdpa_varlen,
-    varlen_available,
-)
-
-pytestmark = pytest.mark.skipif(
-    not varlen_available(), reason="torch.nn.attention.varlen needs torch >= 2.10"
 )
 
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="varlen_attn needs CUDA"
 )
+CUDA_MARKS = [pytest.mark.gpu, requires_cuda]
 
 DEV = "cuda"
 # The fallback path never reaches varlen_attn, so it runs on CPU too.
-FALLBACK_DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-
-
-def _varlen_supports_window() -> bool:
-    """varlen_attn gained the ``window_size`` arg (sliding window) in torch 2.11; on causal-only
-    builds the sdpa_varlen patch refuses sliding, so those params can't be exercised here."""
-    if not varlen_available():
-        return False
-    import inspect
-
-    from torch.nn.attention.varlen import varlen_attn
-
-    try:
-        params = set(inspect.signature(varlen_attn).parameters)
-    except (TypeError, ValueError):
-        params = set()
-    return "window_size" in params or "is_causal" not in params
+FALLBACK_DEVICES = ["cpu", pytest.param("cuda", marks=CUDA_MARKS)]
 
 
 class _Mod:
@@ -81,21 +61,14 @@ def patched():
     unpatch_sdpa_varlen()
 
 
+@pytest.mark.gpu
 @requires_cuda
 @pytest.mark.parametrize(
     "doclens,sliding,label",
     [
         ([[2048, 2048]], None, "B1-2docs"),
         ([[1000, 1500, 1596]], None, "B1-3docs"),
-        pytest.param(
-            [[2048, 2048]],
-            1024,
-            "B1-sliding",
-            marks=pytest.mark.skipif(
-                not _varlen_supports_window(),
-                reason="sliding-window varlen needs varlen_attn(window_size=...) (torch >= 2.11)",
-            ),
-        ),
+        ([[2048, 2048]], 1024, "B1-sliding"),
         ([[2000, 2096], [1500, 1000, 1596]], None, "B2-padded"),
     ],
 )
@@ -140,6 +113,7 @@ def _assert_defers_to_stock(mod, q, k, v, pos):
     assert torch.equal(out_w, out_o)
 
 
+@pytest.mark.gpu
 @requires_cuda
 def test_varlen_matches_flash_attention_2_e2e():
     """The varlen path matches FA2 (the canonical varlen-packing impl) on a real packed forward."""
@@ -225,8 +199,11 @@ def test_falls_back_on_large_head_dim(patched, device):
 @pytest.mark.parametrize(
     "device,dtype",
     # cpu/bf16 isolates the device guard, cuda/fp32 the dtype guard, cpu/fp32 hits both.
-    [("cpu", torch.bfloat16), ("cpu", torch.float32)]
-    + ([("cuda", torch.float32)] if torch.cuda.is_available() else []),
+    [
+        ("cpu", torch.bfloat16),
+        ("cpu", torch.float32),
+        pytest.param("cuda", torch.float32, marks=CUDA_MARKS),
+    ],
 )
 def test_falls_back_on_unsupported_dtype_or_device(patched, device, dtype):
     """Regression: only CUDA fp16/bf16 QKV may reach varlen_attn — its Flash kernel raises on
@@ -249,6 +226,7 @@ def test_falls_back_on_unsupported_dtype_or_device(patched, device, dtype):
     assert torch.allclose(out, ref, atol=1e-4 if dtype == torch.float32 else 1e-2)
 
 
+@pytest.mark.gpu
 @requires_cuda
 def test_varlen_engages_in_training_forward():
     """Regression: in a real training forward (use_cache=False) transformers builds a 4D

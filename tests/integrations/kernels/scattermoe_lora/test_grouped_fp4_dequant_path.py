@@ -43,6 +43,7 @@ from .test_grouped_fp4_train import (
     _make_inputs,
     quantize_nvfp4,
 )
+from tests.cuda_gates import AtSetup
 
 _IS_CUDA = torch.cuda.is_available()
 
@@ -63,7 +64,7 @@ def _grouped_available() -> bool:
 
 
 pytestmark = pytest.mark.skipif(
-    not _grouped_available(),
+    AtSetup(lambda: not _grouped_available()),
     reason="grouped NVFP4 needs CUDA + a resolvable fp4 forward backend (Marlin sm80+ / "
     "DeepGEMM sm90+ / CUTLASS sm120)",
 )
@@ -352,11 +353,8 @@ def test_grouped_experts_function_backward_returns_none_for_nondiff_inputs():
 # Marlin fused-dequant bit-exactness on sm80+ (executes on sm89 via the Marlin ext)
 # ===========================================================================
 #
-# test_grouped_fp4_train.py also has marlin bit-exact tests, but they sit under that module's
-# Blackwell pytestmark AND a per-test capability==12 gate, so they only run on sm120. The Marlin
-# W4A16 ext is sm80+ (see marlin_w4a16/__init__: standard Ampere mma, no Blackwell intrinsics), so
-# the fused marlin->bf16 dequant is bit-exact-checkable on sm89 too. These sm80+-gated variants give
-# that numeric check real coverage on the L40S CI without touching the Blackwell module.
+# The Marlin W4A16 ext is sm80+ (see marlin_w4a16/__init__: standard Ampere mma, no Blackwell
+# intrinsics), so the fused marlin->bf16 dequant is bit-exact-checkable on sm89 too.
 
 
 def _marlin_available() -> bool:
@@ -373,7 +371,7 @@ def _marlin_available() -> bool:
 
 
 @pytest.mark.skipif(
-    not _marlin_available(),
+    AtSetup(lambda: not _marlin_available()),
     reason="marlin W4A16 ext (sm80+, nvcc) required",
 )
 @pytest.mark.parametrize(

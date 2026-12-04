@@ -12,7 +12,9 @@ from transformers.testing_utils import get_torch_dist_unique_port
 
 from axolotl.utils.dict import DictDefault
 
-from tests.e2e.utils import check_tensorboard
+from tests.e2e.utils import check_tensorboard, requires_flash_attn
+
+pytestmark = requires_flash_attn
 
 AXOLOTL_ROOT = Path(__file__).parent.parent.parent.parent
 
@@ -59,10 +61,7 @@ class TestMultiGPUGemma3:
                 "num_epochs": 1,
                 "max_steps": 2,
                 "micro_batch_size": 4,
-                "gradient_checkpointing": True,
-                "gradient_checkpointing_kwargs": {
-                    "use_reentrant": False,
-                },
+                "activation_checkpointing": {"enabled": True, "reentrant": False},
                 "gradient_accumulation_steps": 2,
                 "output_dir": temp_dir,
                 "dataset_prepared_path": temp_dir + "/last_run_prepared",

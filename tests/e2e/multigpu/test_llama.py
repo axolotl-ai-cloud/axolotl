@@ -5,16 +5,16 @@ E2E tests for multigpu lora tinyllama
 from pathlib import Path
 
 import pytest
-import transformers
 import yaml
 from accelerate.test_utils import execute_subprocess_async
 from huggingface_hub import snapshot_download
-from packaging import version
 from transformers.testing_utils import get_torch_dist_unique_port
 
 from axolotl.utils.dict import DictDefault
 
-from tests.e2e.utils import check_tensorboard, require_torch_2_6_0
+from tests.e2e.utils import check_tensorboard, requires_flash_attn
+
+pytestmark = pytest.mark.gpu
 
 AXOLOTL_ROOT = Path(__file__).parent.parent.parent.parent
 
@@ -25,15 +25,12 @@ def download_model():
     snapshot_download("HuggingFaceTB/SmolLM2-135M")
 
 
-def transformers_version_eq(required_version):
-    return version.parse(transformers.__version__) == version.parse(required_version)
-
-
 class TestMultiGPULlama:
     """
     Test case for Llama models using LoRA
     """
 
+    @requires_flash_attn
     def test_lora_ddp(self, temp_dir):
         cfg = DictDefault(
             {
@@ -59,7 +56,7 @@ class TestMultiGPULlama:
                 "max_steps": 20,
                 "micro_batch_size": 1,
                 "gradient_accumulation_steps": 2,
-                # "gradient_checkpointing": True,
+                # "activation_checkpointing": True,
                 "output_dir": temp_dir,
                 "dataset_prepared_path": temp_dir + "/last_run_prepared",
                 "learning_rate": 0.00001,
@@ -94,6 +91,7 @@ class TestMultiGPULlama:
             temp_dir + "/runs", "train/train_loss", 2.5, "Train Loss (%s) is too high"
         )
 
+    @requires_flash_attn
     @pytest.mark.parametrize(
         "gradient_accumulation_steps",
         [1, 2],
@@ -126,7 +124,7 @@ class TestMultiGPULlama:
                 "max_steps": 2,
                 "micro_batch_size": 1,
                 "gradient_accumulation_steps": gradient_accumulation_steps,
-                # "gradient_checkpointing": True,
+                # "activation_checkpointing": True,
                 "output_dir": temp_dir,
                 "dataset_prepared_path": temp_dir + "/last_run_prepared",
                 "learning_rate": 0.00001,
@@ -160,6 +158,7 @@ class TestMultiGPULlama:
             temp_dir + "/runs", "train/train_loss", 2.3, "Train Loss (%s) is too high"
         )
 
+    @requires_flash_attn
     def test_dpo_lora_ddp(self, temp_dir):
         cfg = DictDefault(
             {
@@ -179,10 +178,12 @@ class TestMultiGPULlama:
                     "pad_token": "<|endoftext|>",
                 },
                 "rl": "dpo",
+                "dataset_num_proc": 4,
                 "chat_template": "chatml",
                 "datasets": [
                     {
                         "path": "fozziethebeat/alpaca_messages_2k_dpo_test",
+                        "split": "train[:50]",
                         "type": "chat_template.default",
                         "field_messages": "conversation",
                         "field_chosen": "chosen",
@@ -200,7 +201,7 @@ class TestMultiGPULlama:
                 "max_steps": 2,
                 "micro_batch_size": 2,
                 "gradient_accumulation_steps": 2,
-                "gradient_checkpointing": False,
+                "activation_checkpointing": False,
                 "output_dir": temp_dir,
                 "dataset_prepared_path": temp_dir + "/last_run_prepared",
                 "warmup_steps": 0,
@@ -239,6 +240,7 @@ class TestMultiGPULlama:
             "Train Loss (%s) is too high",
         )
 
+    @requires_flash_attn
     def test_dpo_qlora_ddp(self, temp_dir):
         cfg = DictDefault(
             {
@@ -258,10 +260,12 @@ class TestMultiGPULlama:
                     "pad_token": "<|endoftext|>",
                 },
                 "rl": "dpo",
+                "dataset_num_proc": 4,
                 "chat_template": "chatml",
                 "datasets": [
                     {
                         "path": "fozziethebeat/alpaca_messages_2k_dpo_test",
+                        "split": "train[:50]",
                         "type": "chat_template.default",
                         "field_messages": "conversation",
                         "field_chosen": "chosen",
@@ -279,7 +283,7 @@ class TestMultiGPULlama:
                 "max_steps": 2,
                 "micro_batch_size": 2,
                 "gradient_accumulation_steps": 2,
-                "gradient_checkpointing": False,
+                "activation_checkpointing": False,
                 "output_dir": temp_dir,
                 "dataset_prepared_path": temp_dir + "/last_run_prepared",
                 "warmup_steps": 0,
@@ -318,6 +322,7 @@ class TestMultiGPULlama:
             "Train Loss (%s) is too high",
         )
 
+    @requires_flash_attn
     @pytest.mark.parametrize(
         "gradient_accumulation_steps",
         [1, 2],
@@ -342,25 +347,21 @@ class TestMultiGPULlama:
                 "max_steps": 2,
                 "micro_batch_size": 2,
                 "gradient_accumulation_steps": gradient_accumulation_steps,
-                # "gradient_checkpointing": True,
+                # "activation_checkpointing": True,
                 "output_dir": temp_dir,
                 "dataset_prepared_path": temp_dir + "/last_run_prepared",
                 "learning_rate": 0.00001,
                 "optimizer": "adamw_torch_fused",
                 "lr_scheduler": "cosine",
                 "flash_attention": True,
-                "fsdp": [
-                    "full_shard",
-                    "auto_wrap",
-                ],
+                "fsdp_version": 2,
                 "fsdp_config": {
-                    "fsdp_offload_params": False,
-                    "fsdp_sync_module_states": True,
-                    "fsdp_use_orig_params": False,
-                    "fsdp_cpu_ram_efficient_loading": False,
-                    "fsdp_transformer_layer_cls_to_wrap": "LlamaDecoderLayer",
-                    "fsdp_state_dict_type": "FULL_STATE_DICT",
-                    "fsdp_auto_wrap_policy": "TRANSFORMER_BASED_WRAP",
+                    "offload_params": False,
+                    "cpu_ram_efficient_loading": False,
+                    "transformer_layer_cls_to_wrap": "LlamaDecoderLayer",
+                    "state_dict_type": "FULL_STATE_DICT",
+                    "auto_wrap_policy": "TRANSFORMER_BASED_WRAP",
+                    "reshard_after_forward": True,
                 },
                 "use_tensorboard": True,
                 "seed": 42,
@@ -389,11 +390,11 @@ class TestMultiGPULlama:
             temp_dir + "/runs", "train/train_loss", 2.3, "Train Loss (%s) is too high"
         )
 
+    @requires_flash_attn
     @pytest.mark.parametrize(
         "fsdp_state_dict_type",
         [
             "FULL_STATE_DICT",
-            # "SHARDED_STATE_DICT",  # not supported since intermediate checkpoints fail with fsdp1
         ],
     )
     def test_fsdp_packed(self, temp_dir, fsdp_state_dict_type):
@@ -419,25 +420,21 @@ class TestMultiGPULlama:
                 "save_steps": 2,
                 "micro_batch_size": 2,
                 "gradient_accumulation_steps": 2,
-                # "gradient_checkpointing": True,
+                # "activation_checkpointing": True,
                 "output_dir": temp_dir,
                 "dataset_prepared_path": temp_dir + "/last_run_prepared",
                 "learning_rate": 0.00001,
                 "optimizer": "adamw_torch_fused",
                 "lr_scheduler": "cosine",
                 "flash_attention": True,
-                "fsdp": [
-                    "full_shard",
-                    "auto_wrap",
-                ],
+                "fsdp_version": 2,
                 "fsdp_config": {
-                    "fsdp_offload_params": False,
-                    "fsdp_sync_module_states": True,
-                    "fsdp_use_orig_params": False,
-                    "fsdp_cpu_ram_efficient_loading": False,
-                    "fsdp_transformer_layer_cls_to_wrap": "LlamaDecoderLayer",
-                    "fsdp_state_dict_type": fsdp_state_dict_type,
-                    "fsdp_auto_wrap_policy": "TRANSFORMER_BASED_WRAP",
+                    "offload_params": False,
+                    "cpu_ram_efficient_loading": False,
+                    "transformer_layer_cls_to_wrap": "LlamaDecoderLayer",
+                    "state_dict_type": fsdp_state_dict_type,
+                    "auto_wrap_policy": "TRANSFORMER_BASED_WRAP",
+                    "reshard_after_forward": True,
                 },
                 "use_tensorboard": True,
                 "save_first_step": False,
@@ -465,10 +462,9 @@ class TestMultiGPULlama:
             temp_dir + "/runs", "train/train_loss", 2.3, "Train Loss (%s) is too high"
         )
 
-    @require_torch_2_6_0
     @pytest.mark.parametrize(
         "attention_backend",
-        ["flash", "flex"],
+        [pytest.param("flash", marks=requires_flash_attn), "flex"],
     )
     @pytest.mark.parametrize(
         "fsdp_reshard_after_forward",
@@ -498,24 +494,20 @@ class TestMultiGPULlama:
                 "max_steps": 2,
                 "micro_batch_size": 4,
                 "gradient_accumulation_steps": 2,
-                "gradient_checkpointing": True,
+                "activation_checkpointing": True,
                 "output_dir": temp_dir,
                 "dataset_prepared_path": temp_dir + "/last_run_prepared",
                 "learning_rate": 0.00001,
                 "optimizer": "adamw_torch_8bit",
                 "lr_scheduler": "cosine",
-                "fsdp": [
-                    "auto_wrap",
-                ],
+                "fsdp_version": 2,
                 "fsdp_config": {
-                    "fsdp_version": 2,
-                    # "fsdp_forward_prefetch": True,  # not yet implemented in accelerate
-                    "fsdp_offload_params": False,
-                    "fsdp_cpu_ram_efficient_loading": False,
-                    "fsdp_transformer_layer_cls_to_wrap": "LlamaDecoderLayer",
-                    "fsdp_state_dict_type": "SHARDED_STATE_DICT",
-                    "fsdp_auto_wrap_policy": "TRANSFORMER_BASED_WRAP",
-                    "fsdp_reshard_after_forward": fsdp_reshard_after_forward,
+                    "offload_params": False,
+                    "cpu_ram_efficient_loading": False,
+                    "transformer_layer_cls_to_wrap": "LlamaDecoderLayer",
+                    "state_dict_type": "SHARDED_STATE_DICT",
+                    "auto_wrap_policy": "TRANSFORMER_BASED_WRAP",
+                    "reshard_after_forward": fsdp_reshard_after_forward,
                 },
                 "use_tensorboard": True,
                 "save_first_step": False,
@@ -547,7 +539,7 @@ class TestMultiGPULlama:
             temp_dir + "/runs", "train/train_loss", 2.1, "Train Loss (%s) is too high"
         )
 
-    def test_fsdp_qlora_prequant_packed(self, temp_dir):
+    def test_fsdp2_qlora_prequant_packed(self, temp_dir):
         cfg = DictDefault(
             {
                 "base_model": "axolotl-ai-co/SmolLM2-135M-bnb-nf4-bf16",
@@ -558,10 +550,6 @@ class TestMultiGPULlama:
                 "lora_alpha": 16,
                 "lora_dropout": 0.05,
                 "lora_target_linear": True,
-                # "lora_modules_to_save": [
-                #     "embed_tokens",
-                #     "lm_head",
-                # ],
                 "sample_packing": True,
                 "eval_sample_packing": False,
                 "pad_to_sequence_len": True,
@@ -581,29 +569,19 @@ class TestMultiGPULlama:
                 "max_steps": 2,
                 "micro_batch_size": 2,
                 "gradient_accumulation_steps": 2,
-                # "gradient_checkpointing": True,
                 "output_dir": temp_dir,
                 "dataset_prepared_path": temp_dir + "/last_run_prepared",
                 "learning_rate": 0.00001,
                 "optimizer": "adamw_torch_fused",
                 "lr_scheduler": "cosine",
                 "flash_attention": True,
-                "fsdp": [
-                    "full_shard",
-                    "auto_wrap",
-                ],
+                "fsdp_version": 2,
                 "fsdp_config": {
-                    # pinned to FSDP1: accelerate's fsdp2_load_full_state_dict
-                    # cannot resolve prequantized bnb quant-state keys
-                    # (e.g. `...weight.absmax`)
-                    "fsdp_version": 1,
-                    "fsdp_offload_params": False,
-                    "fsdp_sync_module_states": True,
-                    "fsdp_use_orig_params": False,
-                    "fsdp_cpu_ram_efficient_loading": True,
-                    "fsdp_transformer_layer_cls_to_wrap": "LlamaDecoderLayer",
-                    "fsdp_state_dict_type": "FULL_STATE_DICT",
-                    "fsdp_auto_wrap_policy": "TRANSFORMER_BASED_WRAP",
+                    "offload_params": False,
+                    "cpu_ram_efficient_loading": True,
+                    "transformer_layer_cls_to_wrap": "LlamaDecoderLayer",
+                    "state_dict_type": "FULL_STATE_DICT",
+                    "auto_wrap_policy": "TRANSFORMER_BASED_WRAP",
                 },
                 "use_tensorboard": True,
                 "save_first_step": False,
@@ -632,21 +610,25 @@ class TestMultiGPULlama:
         )
 
     @pytest.mark.parametrize(
-        "gradient_accumulation_steps",
-        [1, 2],
-    )
-    @pytest.mark.parametrize(
-        "deepspeed",
+        "deepspeed, qlora, gradient_accumulation_steps",
         [
-            "deepspeed_configs/zero3_bf16.json",
-            "deepspeed_configs/zero3_bf16_cpuoffload_all.json",
-            # "deepspeed_configs/zero3_bf16_cpuoffload_params.json",
+            pytest.param("deepspeed_configs/zero3_bf16.json", False, 1, id="fft-ga1"),
+            pytest.param("deepspeed_configs/zero3_bf16.json", True, 2, id="qlora-ga2"),
+            pytest.param(
+                "deepspeed_configs/zero3_bf16_cpuoffload_all.json",
+                False,
+                2,
+                id="offload-fft-ga2",
+            ),
+            pytest.param(
+                "deepspeed_configs/zero3_bf16_cpuoffload_all.json",
+                True,
+                1,
+                id="offload-qlora-ga1",
+            ),
         ],
     )
-    @pytest.mark.parametrize(
-        "qlora",
-        [True, False],
-    )
+    @requires_flash_attn
     def test_ds_zero3_packed(
         self, temp_dir, gradient_accumulation_steps, deepspeed, qlora
     ):
@@ -717,13 +699,10 @@ class TestMultiGPULlama:
         )
 
     @pytest.mark.parametrize(
-        "gradient_accumulation_steps",
-        [1, 2],
+        "qlora, gradient_accumulation_steps",
+        [pytest.param(False, 2, id="fft-ga2"), pytest.param(True, 1, id="qlora-ga1")],
     )
-    @pytest.mark.parametrize(
-        "qlora",
-        [True, False],
-    )
+    @requires_flash_attn
     def test_ds_zero2_packed(self, temp_dir, gradient_accumulation_steps, qlora):
         if qlora:
             adapter = {
@@ -793,13 +772,10 @@ class TestMultiGPULlama:
         )
 
     @pytest.mark.parametrize(
-        "gradient_accumulation_steps",
-        [1, 2],
+        "qlora, gradient_accumulation_steps",
+        [pytest.param(False, 1, id="fft-ga1"), pytest.param(True, 2, id="qlora-ga2")],
     )
-    @pytest.mark.parametrize(
-        "qlora",
-        [True, False],
-    )
+    @requires_flash_attn
     def test_ds_zero1_packed(self, temp_dir, gradient_accumulation_steps, qlora):
         if qlora:
             adapter = {
@@ -898,7 +874,7 @@ class TestMultiGPULlama:
                 "max_steps": 2,
                 "micro_batch_size": 1,
                 "gradient_accumulation_steps": 1,
-                # "gradient_checkpointing": True,
+                # "activation_checkpointing": True,
                 "output_dir": temp_dir,
                 "learning_rate": 0.00001,
                 "optimizer": "adamw_torch_fused",

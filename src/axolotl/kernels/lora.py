@@ -10,17 +10,129 @@ See "DoRA: Weight-Decomposed Low-Rank Adaptation" (https://arxiv.org/abs/2402.09
 Credit to `unsloth` (https://unsloth.ai/) for inspiration for this implementation.
 """
 
+import functools
 from typing import Callable
 
 import torch
 from bitsandbytes.functional import QuantState
 from torch import nn
 from torch.distributed.tensor import DTensor
+from torch.optim.optimizer import register_optimizer_step_post_hook
 
-from .geglu import geglu_backward, geglu_forward
 from .quantize import dequantize
-from .swiglu import swiglu_backward, swiglu_forward
 from .utils import torch_amp_custom_bwd, torch_amp_custom_fwd
+
+
+def _activation_kernels(kind: str) -> tuple[Callable, Callable]:
+    """(forward, backward) Triton kernels for a gated activation, imported on first use so this
+    module (and the patch tables that import it) load where Triton is absent."""
+    if kind == "swiglu":
+        from .swiglu import swiglu_backward, swiglu_forward
+
+        return swiglu_forward, swiglu_backward
+    from .geglu import geglu_backward, geglu_forward
+
+    if kind == "geglu_tanh":
+        return (
+            functools.partial(geglu_forward, approximate=True),
+            functools.partial(geglu_backward, approximate=True),
+        )
+    return geglu_forward, geglu_backward
+
+
+_TANH_GELU = (
+    "GELUTanh",
+    "PytorchGELUTanh",
+    "NewGELUActivation",
+    "FastGELUActivation",
+    "AccurateGELUActivation",
+)
+
+
+def _geglu_kind(act_fn) -> str | None:
+    """GEGLU kernel kind reproducing ``act_fn``, or None when only the eager act_fn is exact."""
+    if act_fn is None:
+        # Liger's GEGLU MLPs drop act_fn and hardcode tanh GELU
+        return "geglu_tanh"
+    if isinstance(act_fn, nn.GELU):
+        return "geglu_tanh" if act_fn.approximate == "tanh" else "geglu"
+    name = type(act_fn).__name__
+    if name == "GELUActivation":
+        return "geglu"
+    return "geglu_tanh" if name in _TANH_GELU else None
+
+
+def _parameter_dtypes(*parameters):
+    return tuple(param.dtype if param is not None else None for param in parameters)
+
+
+def _gradient_mm(left, right, dtype, scale):
+    if dtype == torch.float32 and left.dtype in (torch.float16, torch.bfloat16):
+        with torch.autocast(device_type=left.device.type, enabled=False):
+            if left.is_cuda or left.is_xpu:
+                return torch.mm(left, right, out_dtype=torch.float32).mul_(scale)
+            return torch.mm(left.float(), right.float()).mul_(scale)
+    result = torch.empty(
+        (left.shape[0], right.shape[1]), device=left.device, dtype=left.dtype
+    )
+    return result.addmm_(left, right, alpha=scale, beta=0)
+
+
+def _lora_parameter_gradients(X_t, grad, A, grad_B, scale, dtypes):
+    return (
+        _gradient_mm(X_t, grad_B, dtypes[0], scale),
+        _gradient_mm(A @ X_t, grad, dtypes[1], scale),
+    )
+
+
+def _requires_projection_forward(proj: nn.Module) -> bool:
+    if hasattr(proj, "_ma_orig_forward"):
+        return True
+    base = proj.get_base_layer() if hasattr(proj, "get_base_layer") else proj
+    weight = getattr(base, "weight", None)
+    if weight is not None and hasattr(weight, "to_local"):
+        weight = weight.to_local()
+    return type(weight).__name__ == "NVFP4Tensor"
+
+
+class _GatedActivation(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, gate, up, kind):
+        ctx.save_for_backward(gate, up)
+        ctx.kind = kind
+        forward, _ = _activation_kernels(kind)
+        return forward(
+            gate.reshape(1, -1, gate.shape[-1]), up.reshape(1, -1, up.shape[-1])
+        ).view_as(gate)
+
+    @staticmethod
+    def backward(ctx, grad):
+        gate, up = ctx.saved_tensors
+        _, backward = _activation_kernels(ctx.kind)
+        # The activation kernels overwrite all three inputs.
+        _, dg, du = backward(
+            grad.contiguous().clone(),
+            gate.contiguous().clone(),
+            up.contiguous().clone(),
+        )
+        return dg, du, None
+
+
+def _projection_forward_mlp(self, X, kind):
+    gate = apply_lora_linear(self.gate_proj, X)
+    up = apply_lora_linear(self.up_proj, X)
+    exact_activation = (
+        isinstance(self.act_fn, nn.SiLU)
+        or type(self.act_fn).__name__ == "SiLUActivation"
+        if kind == "swiglu"
+        else _geglu_kind(getattr(self, "act_fn", None)) == kind
+    )
+    hidden = (
+        _GatedActivation.apply(gate, up, kind)
+        if (gate.is_cuda or gate.is_xpu) and exact_activation
+        else self.act_fn(gate) * up
+    )
+    return apply_lora_linear(self.down_proj, hidden)
 
 
 def get_lora_parameters(
@@ -78,11 +190,10 @@ def get_lora_parameters(
     linear_A = proj.lora_A[active_adapter]
     linear_B = proj.lora_B[active_adapter]
 
-    # This manual unsharding is needed for FSDP2 + LoRA kernels compatibility.
-    # We fuse linear layers + LoRA adapters calculations into a single
-    # torch.autograd.Function, bypassing the registered unshard / reshard behavior.
-    # Note that we don't apply resharding later in this module (it gets messy quickly),
-    # but LoRA parameters are generally small enough that this is not an issue.
+    # Adapters normally live in the decoder-layer FSDP2 unit, so by the time this runs
+    # the layer's pre-forward has gathered them and these are plain tensors. The
+    # manual unshard only fires when the adapters were carved into their own unit
+    # (mixed trainable dtypes), since this fused path bypasses that unit's hooks.
     if isinstance(linear_A.weight, DTensor):
         linear_A.unshard()
         linear_B.unshard()
@@ -128,6 +239,16 @@ def _apply_dropout(
 
 
 _USE_TRITON_DORA: bool | None = None
+_OPTIMIZER_STEPS = 0
+
+
+def _count_optimizer_step(*_) -> None:
+    global _OPTIMIZER_STEPS
+    _OPTIMIZER_STEPS += 1
+
+
+# Fused optimizers and FSDP2's all-gathered params don't bump _version.
+register_optimizer_step_post_hook(_count_optimizer_step)
 
 
 def _should_use_triton_dora() -> bool:
@@ -161,22 +282,25 @@ def _compute_dora_scale(
     Returns:
         mag_norm_scale: [out_features] tensor = magnitude / ||W + s * B @ A||_2
     """
-    # Check cache on magnitude tensor (avoids expensive norm recomputation)
-    # Use tensor._version which increments on any in-place modification
-    # (data_ptr doesn't change when optimizers update params in-place)
-    cache = getattr(magnitude, "_dora_cache", None)
-    if cache is not None:
-        cached_a_ver, cached_b_ver, cached_norm = cache
-        if cached_a_ver == A._version and cached_b_ver == B._version:
-            return magnitude.to(dtype) / cached_norm
+    # Uncached under torch.compile: the key forces a recompile per step and the
+    # cache side effect can break tracing.
+    use_cache = not torch.compiler.is_compiling()
+    if use_cache:
+        cache_key = (_OPTIMIZER_STEPS, A._version, B._version)
+        cache = getattr(magnitude, "_dora_cache", None)
+        if cache is not None:
+            cached_key, cached_norm = cache
+            if cached_key == cache_key:
+                return magnitude.to(dtype) / cached_norm
 
     # Full recomputation - try Triton first
-    if _should_use_triton_dora() and W.is_cuda:
+    if _should_use_triton_dora() and (W.is_cuda or W.is_xpu):
         from .dora import triton_dora_scale
 
         result = triton_dora_scale(W, W_quant, A, B, s, magnitude, dtype)
-        weight_norm = (magnitude.to(dtype) / result).detach()
-        magnitude._dora_cache = (A._version, B._version, weight_norm)
+        if use_cache:
+            weight_norm = (magnitude.to(dtype) / result).detach()
+            magnitude._dora_cache = (cache_key, weight_norm)
         return result
 
     # PyTorch fallback
@@ -186,39 +310,8 @@ def _compute_dora_scale(
     weight_norm = torch.linalg.norm(combined, dim=1).to(dtype)
     weight_norm = weight_norm.detach()
 
-    magnitude._dora_cache = (A._version, B._version, weight_norm)
-
-    return magnitude.to(dtype) / weight_norm
-
-
-def _compute_dora_scale_cached(
-    proj: nn.Module,
-    W: torch.Tensor,
-    W_quant: QuantState | torch.Tensor | None,
-    A: torch.Tensor,
-    B: torch.Tensor,
-    s: float,
-    magnitude: torch.Tensor,
-    dtype: torch.dtype,
-) -> torch.Tensor:
-    """Compute DoRA scale with caching. Recomputes only when LoRA params change.
-
-    Caches the weight norm on the projection module. The cache is invalidated
-    when LoRA A/B data pointers change (indicating an optimizer step occurred).
-    """
-    cache = getattr(proj, "_dora_norm_cache", None)
-    if cache is not None:
-        cached_a_ver, cached_b_ver, cached_norm = cache
-        if cached_a_ver == A._version and cached_b_ver == B._version:
-            return magnitude.to(dtype) / cached_norm
-
-    # Cache miss - full recomputation
-    W_full = dequantize(W.t(), W_quant).t().to(dtype)
-    lora_weight = B.to(dtype) @ A.to(dtype)
-    combined = W_full + s * lora_weight
-    weight_norm = torch.linalg.norm(combined, dim=1).to(dtype).detach()
-
-    proj._dora_norm_cache = (A._version, B._version, weight_norm)
+    if use_cache:
+        magnitude._dora_cache = (cache_key, weight_norm)
 
     return magnitude.to(dtype) / weight_norm
 
@@ -255,13 +348,14 @@ def matmul_lora(
     dtype = X.dtype
     W = dequantize(W.t(), W_quant)
 
-    reshape = False
-    if X.dim() == 3:
-        batch, seq_len, _ = X.shape
-        X = X.view(-1, X.shape[-1])
+    lead = X.shape[:-1]
+    reshape = X.dim() > 2
+    if reshape:
+        X = X.reshape(-1, X.shape[-1])
         if X_drop is not None:
-            X_drop = X_drop.view(-1, X_drop.shape[-1])
-        reshape = True
+            X_drop = X_drop.reshape(-1, X_drop.shape[-1])
+        if out is not None:
+            out = out.view(-1, out.shape[-1])
 
     out = torch.matmul(X, W, out=out)
     if W_quant is not None:
@@ -277,7 +371,7 @@ def matmul_lora(
     if b is not None:
         out += b
 
-    return out.view(batch, seq_len, -1) if reshape else out
+    return out.view(*lead, -1) if reshape else out
 
 
 class LoRA_MLP(torch.autograd.Function):
@@ -326,6 +420,9 @@ class LoRA_MLP(torch.autograd.Function):
         activation_fn_backward: Callable,
         inplace: bool | None = True,
     ) -> torch.Tensor:
+        ctx.lora_grad_dtypes = _parameter_dtypes(
+            gate_A, gate_B, up_A, up_B, down_A, down_B
+        )
         has_dropout = X_drop is not None
         has_dora = gate_magnitude is not None
         dtype = X.dtype
@@ -543,7 +640,7 @@ class LoRA_MLP(torch.autograd.Function):
         down_B_t = down_B.t() if down_B is not None else None
 
         # Reshape inputs
-        batch, seq_len, hd = X.shape
+        in_shape = X.shape
         grad_output = grad_output.view(-1, grad_output.shape[-1])
         X = X.view(-1, X.shape[-1])
         X_lora = X_lora.view(-1, X_lora.shape[-1])
@@ -610,25 +707,35 @@ class LoRA_MLP(torch.autograd.Function):
 
         if down_A_t is not None and down_B_t is not None:
             grad_B_down = grad_output @ down_B_t.t()  # reused in matmul_lora above too
-            d_down_A = torch.empty_like(down_A_t)
-            d_down_B = torch.empty_like(down_B_t)
-            d_down_A.addmm_(h.t(), grad_B_down, alpha=down_scale, beta=0)
-            d_down_B.addmm_(down_A_t.t() @ h.t(), grad_output, alpha=down_scale, beta=0)
+            d_down_A, d_down_B = _lora_parameter_gradients(
+                h.t(),
+                grad_output,
+                down_A_t.t(),
+                grad_B_down,
+                down_scale,
+                ctx.lora_grad_dtypes[4:6],
+            )
 
         if up_A_t is not None and up_B_t is not None:
             grad_B_up = grad_up @ up_B_t.t()  # [T, rank] — reuse for dX
-            d_up_A = torch.empty_like(up_A_t)
-            d_up_B = torch.empty_like(up_B_t)
-            d_up_A.addmm_(X_lora.t(), grad_B_up, alpha=up_scale, beta=0)
-            d_up_B.addmm_(up_A_t.t() @ X_lora.t(), grad_up, alpha=up_scale, beta=0)
+            d_up_A, d_up_B = _lora_parameter_gradients(
+                X_lora.t(),
+                grad_up,
+                up_A_t.t(),
+                grad_B_up,
+                up_scale,
+                ctx.lora_grad_dtypes[2:4],
+            )
 
         if gate_A_t is not None and gate_B_t is not None:
             grad_B_gate = grad_gate @ gate_B_t.t()  # [T, rank] — reuse for dX
-            d_gate_A = torch.empty_like(gate_A_t)
-            d_gate_B = torch.empty_like(gate_B_t)
-            d_gate_A.addmm_(X_lora.t(), grad_B_gate, alpha=gate_scale, beta=0)
-            d_gate_B.addmm_(
-                gate_A_t.t() @ X_lora.t(), grad_gate, alpha=gate_scale, beta=0
+            d_gate_A, d_gate_B = _lora_parameter_gradients(
+                X_lora.t(),
+                grad_gate,
+                gate_A_t.t(),
+                grad_B_gate,
+                gate_scale,
+                ctx.lora_grad_dtypes[0:2],
             )
 
         # Compute input gradients
@@ -653,14 +760,14 @@ class LoRA_MLP(torch.autograd.Function):
                     dX_drop.addmm_(grad_B_up, up_A_t.t(), alpha=up_scale)  # type: ignore[union-attr]
                 if grad_B_gate is not None:
                     dX_drop.addmm_(grad_B_gate, gate_A_t.t(), alpha=gate_scale)  # type: ignore[union-attr]
-                dX_drop = dX_drop.view(batch, seq_len, hd)
+                dX_drop = dX_drop.view(in_shape)
             else:
                 if grad_B_up is not None:
                     dX.addmm_(grad_B_up, up_A_t.t(), alpha=up_scale)  # type: ignore[union-attr]
                 if grad_B_gate is not None:
                     dX.addmm_(grad_B_gate, gate_A_t.t(), alpha=gate_scale)  # type: ignore[union-attr]
 
-            dX = dX.view(batch, seq_len, hd)
+            dX = dX.view(in_shape)
 
         # Return gradients matching forward input order:
         # X, X_drop,
@@ -710,6 +817,11 @@ def apply_lora_mlp_swiglu(self, X: torch.Tensor, inplace: bool = True) -> torch.
 
     Supports bias, dropout, and DoRA.
     """
+    if any(
+        _requires_projection_forward(p)
+        for p in (self.gate_proj, self.up_proj, self.down_proj)
+    ):
+        return _projection_forward_mlp(self, X, "swiglu")
     gateW, gateb, gateW_quant, gateA, gateB, gateS, gateLB, gateDrop, gateMag = (
         get_lora_parameters(self.gate_proj)
     )
@@ -754,8 +866,7 @@ def apply_lora_mlp_swiglu(self, X: torch.Tensor, inplace: bool = True) -> torch.
         downLB,
         downMag,
         # Activation and flags
-        swiglu_forward,
-        swiglu_backward,
+        *_activation_kernels("swiglu"),
         inplace,
     )
 
@@ -767,6 +878,12 @@ def apply_lora_mlp_geglu(self, X: torch.Tensor, inplace: bool = True) -> torch.T
 
     Supports bias, dropout, and DoRA.
     """
+    kind = _geglu_kind(getattr(self, "act_fn", None))
+    if kind is None or any(
+        _requires_projection_forward(p)
+        for p in (self.gate_proj, self.up_proj, self.down_proj)
+    ):
+        return _projection_forward_mlp(self, X, kind or "geglu")
     gateW, gateb, gateW_quant, gateA, gateB, gateS, gateLB, gateDrop, gateMag = (
         get_lora_parameters(self.gate_proj)
     )
@@ -810,8 +927,7 @@ def apply_lora_mlp_geglu(self, X: torch.Tensor, inplace: bool = True) -> torch.T
         downLB,
         downMag,
         # Activation and flags
-        geglu_forward,
-        geglu_backward,
+        *_activation_kernels(kind),
         inplace,
     )
 
@@ -862,6 +978,7 @@ class LoRA_QKV(torch.autograd.Function):
         # Flags
         inplace: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ctx.lora_grad_dtypes = _parameter_dtypes(q_A, q_B, k_A, k_B, v_A, v_B)
         has_dropout = X_drop is not None
         has_dora = q_magnitude is not None
 
@@ -1042,7 +1159,7 @@ class LoRA_QKV(torch.autograd.Function):
             q_mag_scale = k_mag_scale = v_mag_scale = None
             Q_combined = K_combined = V_combined = None
 
-        batch, seq_len = X.shape[:2]
+        lead = X.shape[:-1]
         q_grad = q_grad.view(-1, q_grad.shape[-1])
         k_grad = k_grad.reshape(-1, k_grad.shape[-1])
         v_grad = v_grad.view(-1, v_grad.shape[-1])
@@ -1103,24 +1220,36 @@ class LoRA_QKV(torch.autograd.Function):
 
         if A_q is not None and B_q is not None:
             grad_B_q = q_grad @ B_q  # [T, rank] — reused for dA and dX
-            d_A_q = torch.empty_like(A_q.t())
-            d_B_q = torch.empty_like(B_q.t())
-            d_A_q.addmm_(X_lora_t, grad_B_q, alpha=q_scale, beta=0)
-            d_B_q.addmm_(A_q @ X_lora_t, q_grad, alpha=q_scale, beta=0)
+            d_A_q, d_B_q = _lora_parameter_gradients(
+                X_lora_t,
+                q_grad,
+                A_q,
+                grad_B_q,
+                q_scale,
+                ctx.lora_grad_dtypes[0:2],
+            )
 
         if A_k is not None and B_k is not None:
             grad_B_k = k_grad @ B_k
-            d_A_k = torch.empty_like(A_k.t())
-            d_B_k = torch.empty_like(B_k.t())
-            d_A_k.addmm_(X_lora_t, grad_B_k, alpha=k_scale, beta=0)
-            d_B_k.addmm_(A_k @ X_lora_t, k_grad, alpha=k_scale, beta=0)
+            d_A_k, d_B_k = _lora_parameter_gradients(
+                X_lora_t,
+                k_grad,
+                A_k,
+                grad_B_k,
+                k_scale,
+                ctx.lora_grad_dtypes[2:4],
+            )
 
         if A_v is not None and B_v is not None:
             grad_B_v = v_grad @ B_v
-            d_A_v = torch.empty_like(A_v.t())
-            d_B_v = torch.empty_like(B_v.t())
-            d_A_v.addmm_(X_lora_t, grad_B_v, alpha=v_scale, beta=0)
-            d_B_v.addmm_(A_v @ X_lora_t, v_grad, alpha=v_scale, beta=0)
+            d_A_v, d_B_v = _lora_parameter_gradients(
+                X_lora_t,
+                v_grad,
+                A_v,
+                grad_B_v,
+                v_scale,
+                ctx.lora_grad_dtypes[4:6],
+            )
 
         # writing into saved X is untraceable when X is another Function's view output
         q_weight_t = dequantize(q_weight, q_quant)
@@ -1164,9 +1293,9 @@ class LoRA_QKV(torch.autograd.Function):
             d_A_v = d_A_v.t()
             d_B_v = d_B_v.t()  # type: ignore[union-attr]
 
-        grad_X = grad_X.view(batch, seq_len, -1)
+        grad_X = grad_X.view(*lead, -1)
         if grad_X_drop is not None:
-            grad_X_drop = grad_X_drop.view(batch, seq_len, -1)
+            grad_X_drop = grad_X_drop.view(*lead, -1)
 
         # Return gradients for all forward inputs:
         # X, X_drop,
@@ -1224,16 +1353,15 @@ def _lora_only(
             device=X.device,
             dtype=dtype,
         )
-    reshape = False
-    if X.dim() == 3:
-        batch, seq_len, _ = X.shape
-        X = X.view(-1, X.shape[-1])
-        reshape = True
+    lead = X.shape[:-1]
+    reshape = X.dim() > 2
+    if reshape:
+        X = X.reshape(-1, X.shape[-1])
     At, Bt = A.t().to(dtype), B.t().to(dtype)  # type: ignore[union-attr]
     out = s * X @ At @ Bt
     if lora_bias is not None:
         out = out + s * lora_bias
-    return out.view(batch, seq_len, -1) if reshape else out
+    return out.view(*lead, -1) if reshape else out
 
 
 def apply_lora_qkv(
@@ -1246,6 +1374,9 @@ def apply_lora_qkv(
     Function so PyTorch handles its backward automatically. A single shared
     dropout mask is used across Q, K, V projections for memory efficiency.
     """
+    projections = (self.q_proj, self.k_proj, self.v_proj)
+    if any(_requires_projection_forward(p) for p in projections):
+        return tuple(apply_lora_linear(p, X) for p in projections)
     QW, Qb, QW_quant, QA, QB, QS, Qlb, Qdrop, Qmag = get_lora_parameters(self.q_proj)
     KW, Kb, KW_quant, KA, KB, KS, Klb, Kdrop, Kmag = get_lora_parameters(self.k_proj)
     VW, Vb, VW_quant, VA, VB, VS, Vlb, Vdrop, Vmag = get_lora_parameters(self.v_proj)
@@ -1328,6 +1459,7 @@ class LoRA_QK(torch.autograd.Function):
         # Flags
         inplace: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.lora_grad_dtypes = _parameter_dtypes(q_A, q_B, k_A, k_B)
         has_dropout = X_drop is not None
         has_dora = q_magnitude is not None
 
@@ -1464,7 +1596,7 @@ class LoRA_QK(torch.autograd.Function):
             q_mag_scale = k_mag_scale = None
             Q_combined = K_combined = None
 
-        batch, seq_len = X.shape[:2]
+        lead = X.shape[:-1]
         q_grad = q_grad.view(-1, q_grad.shape[-1])
         k_grad = k_grad.reshape(-1, k_grad.shape[-1])
         X = X.view(-1, X.shape[-1])
@@ -1496,17 +1628,25 @@ class LoRA_QK(torch.autograd.Function):
 
         if A_q is not None and B_q is not None:
             grad_B_q = q_grad @ B_q
-            d_A_q = torch.empty_like(A_q.t())
-            d_B_q = torch.empty_like(B_q.t())
-            d_A_q.addmm_(X_lora_t, grad_B_q, alpha=q_scale, beta=0)
-            d_B_q.addmm_(A_q @ X_lora_t, q_grad, alpha=q_scale, beta=0)
+            d_A_q, d_B_q = _lora_parameter_gradients(
+                X_lora_t,
+                q_grad,
+                A_q,
+                grad_B_q,
+                q_scale,
+                ctx.lora_grad_dtypes[0:2],
+            )
 
         if A_k is not None and B_k is not None:
             grad_B_k = k_grad @ B_k
-            d_A_k = torch.empty_like(A_k.t())
-            d_B_k = torch.empty_like(B_k.t())
-            d_A_k.addmm_(X_lora_t, grad_B_k, alpha=k_scale, beta=0)
-            d_B_k.addmm_(A_k @ X_lora_t, k_grad, alpha=k_scale, beta=0)
+            d_A_k, d_B_k = _lora_parameter_gradients(
+                X_lora_t,
+                k_grad,
+                A_k,
+                grad_B_k,
+                k_scale,
+                ctx.lora_grad_dtypes[2:4],
+            )
 
         # writing into saved X is untraceable when X is another Function's view output
         q_weight_t = dequantize(q_weight, q_quant)
@@ -1538,9 +1678,9 @@ class LoRA_QK(torch.autograd.Function):
             d_A_k = d_A_k.t()
             d_B_k = d_B_k.t()  # type: ignore[union-attr]
 
-        grad_X = grad_X.view(batch, seq_len, -1)
+        grad_X = grad_X.view(*lead, -1)
         if grad_X_drop is not None:
-            grad_X_drop = grad_X_drop.view(batch, seq_len, -1)
+            grad_X_drop = grad_X_drop.view(*lead, -1)
 
         # Return gradients for all forward inputs:
         # X, X_drop,
@@ -1586,6 +1726,10 @@ def apply_lora_qk(
 
     Supports bias, dropout, and DoRA.
     """
+    if any(_requires_projection_forward(p) for p in (self.q_proj, self.k_proj)):
+        query = apply_lora_linear(self.q_proj, X)
+        key = apply_lora_linear(self.k_proj, X)
+        return query, key, key
     QW, Qb, QW_quant, QA, QB, QS, Qlb, Qdrop, Qmag = get_lora_parameters(self.q_proj)
     KW, Kb, KW_quant, KA, KB, KS, Klb, Kdrop, Kmag = get_lora_parameters(self.k_proj)
 
@@ -1641,6 +1785,7 @@ class LoRA_O(torch.autograd.Function):
         lora_bias: torch.Tensor | None,
         magnitude: torch.Tensor | None,
     ) -> torch.Tensor:
+        ctx.lora_grad_dtypes = _parameter_dtypes(A, B)
         has_dropout = X_drop is not None
         has_dora = magnitude is not None
         dtype = X.dtype
@@ -1711,7 +1856,7 @@ class LoRA_O(torch.autograd.Function):
             A, B, X, X_lora, lora_bias = ctx.saved_tensors
             magnitude = mag_scale = combined = None
 
-        batch, seq_len, hd = X.shape
+        in_shape = X.shape
         dY = dY.reshape(-1, dY.shape[-1])
         X = X.reshape(-1, X.shape[-1])
         X_lora = X_lora.reshape(-1, X_lora.shape[-1])
@@ -1734,10 +1879,14 @@ class LoRA_O(torch.autograd.Function):
         if A is not None:
             grad_B = dY @ B  # [T, rank] — reused below
             X_lora_t = X_lora.t()
-            d_A = torch.empty_like(A.t())
-            d_B = torch.empty_like(B.t())
-            d_A.addmm_(X_lora_t, grad_B, alpha=s, beta=0)
-            d_B.addmm_(A @ X_lora_t, dY, alpha=s, beta=0)
+            d_A, d_B = _lora_parameter_gradients(
+                X_lora_t,
+                dY,
+                A,
+                grad_B,
+                s,
+                ctx.lora_grad_dtypes,
+            )
 
         # Base path input gradient
         W_deq = dequantize(W.t(), W_quant)
@@ -1747,7 +1896,7 @@ class LoRA_O(torch.autograd.Function):
         if has_dropout:
             dX_drop = None
             if grad_B is not None:
-                dX_drop = (grad_B @ A * s).view(batch, seq_len, hd)
+                dX_drop = (grad_B @ A * s).view(in_shape)
         else:
             dX_drop = None
             if grad_B is not None:
@@ -1755,7 +1904,7 @@ class LoRA_O(torch.autograd.Function):
 
         # X, X_drop, W, b, W_quant, A, B, s, lora_bias, magnitude
         return (
-            dX.view(batch, seq_len, hd),
+            dX.view(in_shape),
             dX_drop,
             None,
             None,
@@ -1774,6 +1923,8 @@ def apply_lora_o(self, X: torch.Tensor) -> torch.Tensor:
 
     Supports bias, dropout, and DoRA.
     """
+    if _requires_projection_forward(self.o_proj):
+        return apply_lora_linear(self.o_proj, X)
     OW, Ob, OW_quant, OA, OB, OS, Olb, Odrop, Omag = get_lora_parameters(self.o_proj)
     X_drop = _apply_dropout(Odrop, X, self.training)
     output = LoRA_O.apply(X, X_drop, OW, Ob, OW_quant, OA, OB, OS, Olb, Omag)
@@ -1781,8 +1932,75 @@ def apply_lora_o(self, X: torch.Tensor) -> torch.Tensor:
     return output
 
 
+class LoRA_Delta(torch.autograd.Function):
+    """Fuse the adapter while the quantized base retains its own autograd path."""
+
+    @staticmethod
+    @torch_amp_custom_fwd
+    def forward(ctx, base, X, A, B, scale, bias):
+        dtype = base.dtype
+        x = X.reshape(-1, X.shape[-1]).to(dtype)
+        a, b = A.to(dtype), B.to(dtype)
+        ctx.save_for_backward(x, a, b)
+        ctx.scale = scale
+        ctx.input_shape = X.shape
+        ctx.parameter_dtypes = _parameter_dtypes(A, B)
+        ctx.bias_dtype = bias.dtype if bias is not None else None
+        result = torch.addmm(
+            base.reshape(-1, base.shape[-1]), x @ a.t(), b.t(), alpha=scale
+        )
+        if bias is not None:
+            result.add_(bias.to(dtype), alpha=scale)
+        return result.view_as(base)
+
+    @staticmethod
+    @torch_amp_custom_bwd
+    def backward(ctx, grad):
+        x, a, b = ctx.saved_tensors
+        dy = grad.reshape(-1, grad.shape[-1])
+        grad_b = dy @ b
+        da, db = _lora_parameter_gradients(
+            x.t(), dy, a, grad_b, ctx.scale, ctx.parameter_dtypes
+        )
+        dx = (grad_b @ a).mul_(ctx.scale).reshape(ctx.input_shape)
+        dbias = None
+        if ctx.bias_dtype is not None:
+            dbias = dy.sum(dim=0, dtype=ctx.bias_dtype).mul_(ctx.scale)
+        return grad, dx, da.t(), db.t(), None, dbias
+
+
+def _apply_native_quantized_lora(proj, X):
+    base_layer = proj.get_base_layer() if hasattr(proj, "get_base_layer") else proj
+    weight = base_layer.weight
+    if hasattr(weight, "to_local"):
+        weight = weight.to_local()
+    if getattr(weight, "act_quant_kwargs", None) is not None:
+        raise NotImplementedError(
+            "LoRA kernels require weight-only NVFP4 bases; torchao dynamic "
+            "activation quantization does not preserve the base input gradient."
+        )
+    if (
+        not hasattr(proj, "lora_A")
+        or proj.disable_adapters
+        or proj.merged
+        or len(proj.active_adapters) != 1
+        or any(proj.use_dora.values())
+    ):
+        return proj(X)
+    _, _, _, A, B, scale, bias, dropout, _ = get_lora_parameters(proj)
+    base = base_layer(X)
+    X_drop = _apply_dropout(dropout, X, proj.training)
+    return LoRA_Delta.apply(
+        base, X_drop if X_drop is not None else X, A, B, scale, bias
+    )
+
+
 def apply_lora_linear(proj: nn.Module, X: torch.Tensor) -> torch.Tensor:
-    """Routed through ``LoRA_O`` to avoid peft's bf16->fp32->bf16 dtype round-trip."""
+    """Fuse LoRA while retaining protected or native quantized base forwards."""
+    if _requires_projection_forward(proj):
+        if hasattr(proj, "_ma_orig_forward"):
+            return proj(X)
+        return _apply_native_quantized_lora(proj, X)
     W, b, W_quant, A, B, s, lora_bias, dropout, magnitude = get_lora_parameters(proj)
     X_drop = _apply_dropout(dropout, X, proj.training)
     return LoRA_O.apply(X, X_drop, W, b, W_quant, A, B, s, lora_bias, magnitude)
@@ -1817,6 +2035,10 @@ class LoRA_FusedProj(torch.autograd.Function):
         dtype = X.dtype
         X_lora = X_drop if has_dropout else X
 
+        ctx.lora_grad_dtypes = [
+            _parameter_dtypes(group[2], group[3])
+            for group in _chunk(tensors, _FUSED_PROJ_NUM_TENSORS)
+        ]
         outs = []
         weights = []
         saved = [X, X_drop if has_dropout else X]
@@ -1875,7 +2097,7 @@ class LoRA_FusedProj(torch.autograd.Function):
         scales, quants, weights = ctx.scales, ctx.quants, ctx.weights
         has_dropout = ctx.has_dropout
 
-        batch, seq_len = X.shape[:2]
+        lead = X.shape[:-1]
         X_lora = X_lora.view(-1, X_lora.shape[-1])
         # X_lora aliases X when there is no dropout; keep grad_X out-of-place so
         # this transpose stays valid across every projection's LoRA grads.
@@ -1901,10 +2123,14 @@ class LoRA_FusedProj(torch.autograd.Function):
             grad_B = d_A = d_B = None
             if A is not None and B is not None:
                 grad_B = dY @ B
-                d_A = torch.empty_like(A.t())
-                d_B = torch.empty_like(B.t())
-                d_A.addmm_(X_lora_t, grad_B, alpha=s, beta=0)
-                d_B.addmm_(A @ X_lora_t, dY, alpha=s, beta=0)
+                d_A, d_B = _lora_parameter_gradients(
+                    X_lora_t,
+                    dY,
+                    A,
+                    grad_B,
+                    s,
+                    ctx.lora_grad_dtypes[i],
+                )
 
             # .to(dY.dtype): an NF4 base with an fp32 quant_state dequants to fp32,
             # which the shared in-place grad_X accumulator cannot mix. No-op in the
@@ -1935,9 +2161,9 @@ class LoRA_FusedProj(torch.autograd.Function):
             )
 
         assert grad_X is not None  # every projection contributes a base dY @ W
-        grad_X = grad_X.view(batch, seq_len, -1)
+        grad_X = grad_X.view(*lead, -1)
         if grad_X_drop is not None:
-            grad_X_drop = grad_X_drop.view(batch, seq_len, -1)
+            grad_X_drop = grad_X_drop.view(*lead, -1)
 
         # scales, quants, X, X_drop, *tensors
         return (None, None, grad_X, grad_X_drop, *tensor_grads)
@@ -1947,6 +2173,8 @@ def apply_lora_gdn_in_proj(
     self, X: torch.Tensor, proj_names: tuple[str, ...]
 ) -> dict[str, torch.Tensor]:
     """Fuse GDN in-projections (shared ``X``) into one call; base-only projs fold in too."""
+    if any(_requires_projection_forward(getattr(self, name)) for name in proj_names):
+        return {name: apply_lora_linear(getattr(self, name), X) for name in proj_names}
     scales, quants, flat = [], [], []
     dropout_mod = None
     for name in proj_names:
@@ -2146,7 +2374,9 @@ class LoRA_Embedding(torch.autograd.Function):
 
             # d_A: gradient flows through F.embedding lookup
             # d_after_A = s * grad @ B = [T, hidden] @ [hidden, rank] = [T, rank]
-            d_after_A = s * grad_flat @ B_f
+            # custom_bwd restores autocast, but index_add_ requires fp32 contributions.
+            with torch.autocast(device_type=grad_flat.device.type, enabled=False):
+                d_after_A = s * grad_flat @ B_f
 
             # F.embedding backward: scatter d_after_A into A^T gradient
             x_flat = x.view(-1)
@@ -2208,3 +2438,12 @@ def apply_lora_embedding(self, x: torch.Tensor) -> torch.Tensor:
 
     # Cast to model dtype (LoRA ops may upcast to float32)
     return result.to(output_dtype)
+
+
+def apply_lora_mlp_relu2(self, X: torch.Tensor) -> torch.Tensor:
+    """Fuse dense non-gated LoRA projections and ReLU-squared activation."""
+    from .relu2 import apply_relu2
+
+    return apply_lora_linear(
+        self.down_proj, apply_relu2(apply_lora_linear(self.up_proj, X))
+    )

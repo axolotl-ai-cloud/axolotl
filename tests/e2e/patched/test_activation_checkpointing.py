@@ -11,7 +11,9 @@ from axolotl.train import train
 from axolotl.utils.config import normalize_config, validate_config
 from axolotl.utils.dict import DictDefault
 
-from ..utils import check_model_output_exists
+from ..utils import check_model_output_exists, requires_flash_attn
+
+pytestmark = requires_flash_attn
 
 
 @pytest.fixture()
@@ -26,14 +28,22 @@ class TestActivationCheckpointing:
     """
 
     @pytest.mark.parametrize(
-        "gradient_checkpointing",
-        ["offload", "offload_disk"],
+        "offload_all",
+        [
+            "cpu",
+            pytest.param(
+                "disk",
+                marks=pytest.mark.skip(
+                    reason="activation_checkpointing.offload: disk is disabled"
+                ),
+            ),
+        ],
     )
     def test_activation_checkpointing_offload(
         self,
         temp_dir,
         fix_checkpoint_after_test,
-        gradient_checkpointing,
+        offload_all,
     ):
         cfg = DictDefault(
             {
@@ -66,7 +76,10 @@ class TestActivationCheckpointing:
                 "flash_attention": True,
                 "sample_packing": True,
                 "bf16": True,
-                "gradient_checkpointing": gradient_checkpointing,
+                "activation_checkpointing": {
+                    "enabled": True,
+                    "offload": {"all": offload_all},
+                },
                 "save_first_step": False,
                 "dataset_num_proc": 4,
             }

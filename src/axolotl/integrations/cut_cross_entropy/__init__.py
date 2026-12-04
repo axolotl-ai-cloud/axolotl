@@ -20,6 +20,7 @@ from Apple's ML team.
 """
 
 import importlib
+import inspect
 from functools import partial
 
 import torch
@@ -29,15 +30,25 @@ from axolotl.model_support import check_capability, get_model_support
 from axolotl.utils import get_pytorch_version
 from axolotl.utils.callbacks.models import get_causal_lm_model_cls_prefix
 from axolotl.utils.logging import get_logger
+from axolotl.utils.schemas.enums import RLType, rl_uses_fused_lm_head
 
 from .args import CutCrossEntropyArgs as CutCrossEntropyArgs
 
 LOG = get_logger(__name__)
 
+# --force-reinstall: removing an old cut-cross-entropy deletes files the new package shares
 _CCE_INSTALL_MESSAGE = (
-    "Please install Axolotl's fork of cut_cross_entropy with transformers support using "
-    '`pip uninstall -y cut-cross-entropy && pip install "cut-cross-entropy[transformers] @ git+https://github.com/axolotl-ai-cloud/ml-cross-entropy.git@e947d90"`'
+    "Axolotl's fork of cut_cross_entropy is the `axolotl-cut-cross-entropy` package. "
+    "Replace any older install with "
+    '`pip uninstall -y cut-cross-entropy && pip install --force-reinstall --no-deps "axolotl-cut-cross-entropy==0.3.2"`'
 )
+
+# logit transforms the generic (Llama) CCE forward drops, mapped to their no-op value
+_LOGIT_TRANSFORM_IDENTITY = {
+    "final_logit_softcapping": None,
+    "logit_scale": 1.0,
+    "logits_scaling": 1.0,
+}
 
 
 class CutCrossEntropyPlugin(BasePlugin):
@@ -87,6 +98,14 @@ class CutCrossEntropyPlugin(BasePlugin):
     def pre_model_load(self, cfg):
         """Apply cut cross entropy before model loading if enabled."""
         if cfg.cut_cross_entropy:
+            if rl_uses_fused_lm_head(cfg):
+                LOG.warning(
+                    "Cut Cross Entropy is not applied for rl: %s: TRL scores its tokens "
+                    "with a fused LM head, which already avoids the full logits and "
+                    "bypasses the CausalLM forward that CCE patches.",
+                    RLType(cfg.rl).value,
+                )
+                return
             check_capability(
                 get_model_support(cfg.model_config_type),
                 "cut_cross_entropy",
@@ -94,6 +113,10 @@ class CutCrossEntropyPlugin(BasePlugin):
                 hint="Disable cut_cross_entropy for this model.",
             )
             self._check_requirements()
+            if getattr(cfg, "adapter", None) == "multilora":
+                LOG.info("Multi-LoRA will apply Cut Cross Entropy per adapter")
+                return
+            self._check_generic_patch_applies(cfg)
             self.patch_llama_like(cfg.model_config_type)
 
             from cut_cross_entropy.transformers.patch import cce_patch
@@ -102,12 +125,91 @@ class CutCrossEntropyPlugin(BasePlugin):
                 f"Applying Cut Cross Entropy to model type: {cfg.model_config_type}"
             )
 
-            # The patch checks model_type internally
+            patch_kwargs = {
+                "remote_model_id": cfg.base_model if cfg.trust_remote_code else None,
+                "accum_c_fp32": bool(cfg.cut_cross_entropy_accum_c_fp32),
+            }
+            if cfg.cut_cross_entropy_accum_e_fp32:
+                patch_kwargs["accum_e_fp32"] = True
+            if cfg.cut_cross_entropy_gradient_filtering is False:
+                patch_kwargs["filter_eps"] = None
+            if cfg.cut_cross_entropy_c_grad_chunk_size:
+                if "c_grad_chunk_size" not in inspect.signature(cce_patch).parameters:
+                    raise ImportError(
+                        "The installed cut_cross_entropy does not support "
+                        "`cut_cross_entropy_c_grad_chunk_size`. " + _CCE_INSTALL_MESSAGE
+                    )
+                patch_kwargs["c_grad_chunk_size"] = self._resolve_c_grad_chunk_size(cfg)
 
-            cce_patch(
-                cfg.model_config_type,
-                remote_model_id=cfg.base_model if cfg.trust_remote_code else None,
+            # The patch checks model_type internally
+            cce_patch(cfg.model_config_type, **patch_kwargs)
+
+    def _check_generic_patch_applies(self, cfg) -> None:
+        """Refuse the generic patch for models whose logit transform it would drop."""
+        from cut_cross_entropy.transformers.patch import PATCH_FNS
+
+        if cfg.model_config_type in PATCH_FNS:
+            return
+
+        from axolotl.loaders.utils import load_model_config
+
+        model_config = load_model_config(cfg)
+        if hasattr(model_config, "get_text_config"):
+            model_config = model_config.get_text_config()
+        transforms = {
+            attr: value
+            for attr, identity in _LOGIT_TRANSFORM_IDENTITY.items()
+            if (value := getattr(model_config, attr, None)) not in (None, identity)
+        }
+        if transforms:
+            raise ValueError(
+                f"The installed cut_cross_entropy has no patch for model type "
+                f"`{cfg.model_config_type}`, and the generic patch would drop its logit "
+                f"transform ({transforms}), training on the wrong loss. Set "
+                "`cut_cross_entropy: false`, or, if the installed fork is out of date, "
+                "update it. " + _CCE_INSTALL_MESSAGE
             )
+
+    def _resolve_c_grad_chunk_size(self, cfg) -> int:
+        chunk = cfg.cut_cross_entropy_c_grad_chunk_size
+        if chunk != "auto":
+            return int(chunk)
+
+        try:
+            from cut_cross_entropy import recommend_c_grad_chunk_size
+        except ImportError as e:
+            raise ImportError(
+                "The installed cut_cross_entropy cannot recommend a chunk size. "
+                + _CCE_INSTALL_MESSAGE
+            ) from e
+        if not torch.cuda.is_available():
+            raise ValueError(
+                "`cut_cross_entropy_c_grad_chunk_size: auto` needs a CUDA device to "
+                "size the chunk; set an explicit multiple of 128 instead."
+            )
+
+        from axolotl.loaders.utils import load_model_config
+
+        model_config = load_model_config(cfg)
+        if hasattr(model_config, "get_text_config"):
+            model_config = model_config.get_text_config()
+
+        # tokens the loss sees per local microbatch; CP splits the sequence across ranks
+        num_tokens = cfg.micro_batch_size * (
+            cfg.sequence_len // max(cfg.context_parallel_size or 1, 1)
+        )
+        chunk = recommend_c_grad_chunk_size(
+            num_tokens=num_tokens,
+            vocab_size=model_config.vocab_size,
+            hidden_size=model_config.hidden_size,
+            device=torch.cuda.current_device(),
+        )
+        LOG.info(
+            "Cut Cross Entropy classifier-gradient chunk size resolved to %d "
+            "(0 keeps the full fp32 accumulator)",
+            chunk,
+        )
+        return chunk
 
     def patch_llama_like(
         self,

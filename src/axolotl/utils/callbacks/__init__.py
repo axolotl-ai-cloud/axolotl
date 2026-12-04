@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gc
 import json
 import os
 import traceback
@@ -17,6 +16,7 @@ import torch
 import torch.distributed as dist
 import wandb
 import yaml
+from accelerate.utils.memory import clear_device_cache
 from datasets import load_dataset
 from tqdm import tqdm
 from transformers import (
@@ -33,6 +33,7 @@ from transformers.trainer_utils import (
 from trl.models import unwrap_model_for_generation
 
 from axolotl.utils import is_comet_available, is_mlflow_available
+from axolotl.utils.activation_checkpointing import disable_activation_checkpointing
 from axolotl.utils.callbacks.perplexity import Perplexity
 from axolotl.utils.distributed import (
     barrier,
@@ -878,7 +879,7 @@ class SaveAxolotlConfigtoWandBCallback(TrainerCallback):
 
 
 class GCCallback(TrainerCallback):
-    """Runs ``gc.collect()`` + ``torch.cuda.empty_cache()`` on
+    """Runs ``gc.collect()`` + device cache release on
     ``gc_collect_steps`` intervals and on eval/save/epoch boundaries that
     the Trainer's native ``torch_empty_cache_steps`` doesn't cover. The two
     settings are complementary; overlapping intervals just double-clear.
@@ -891,8 +892,7 @@ class GCCallback(TrainerCallback):
         self.next_gc_on_begin_step: int = -1
 
     def _gc(self):
-        gc.collect()
-        torch.cuda.empty_cache()
+        clear_device_cache(garbage_collection=True)
 
     def on_train_begin(
         self,
@@ -968,7 +968,7 @@ def colab_inference_post_train_callback(trainer: Trainer):
                 and self.cfg.attn_implementation == "xformers"
             ):
                 trainer.model.config._attn_implementation = "eager"
-            trainer.model.gradient_checkpointing_disable()
+            disable_activation_checkpointing(trainer.model)
             trainer.model.config.use_cache = True
             trainer.model.eval()
 
