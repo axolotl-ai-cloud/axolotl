@@ -1,11 +1,81 @@
-"""TRL prepares reference, teacher and reward models with ``prepare_fsdp``; under FSDP2
-they must be sharded per layer and frozen, so their root reshards after forward."""
+"""TRL prepares reference, teacher and reward models with ``prepare_fsdp``, which its
+trainers bind at import; every binding must reach Axolotl's FSDP2 path, and under FSDP2
+the models must be sharded per layer and frozen, so their root reshards after forward."""
 
 import copy
+import subprocess  # nosec B404
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+
+_BINDING_CHECK = """
+import importlib
+import sys
+
+import trl.models.utils
+
+from axolotl.monkeypatch.trainer import trl as trl_patch
+
+original = trl.models.utils.prepare_fsdp
+order, users = sys.argv[1], sys.argv[2:]
+if order == "before":
+    for name in users:
+        importlib.import_module(name)
+    trl_patch.patch_trl_prepare_fsdp2()
+else:
+    trl_patch.patch_trl_prepare_fsdp2()
+    for name in users:
+        importlib.import_module(name)
+    # the reference model's load applies the patch again
+    trl_patch.patch_trl_prepare_fsdp2()
+
+stale = [
+    f"{name}.{attr}"
+    for name, module in list(sys.modules.items())
+    if module is not None and name.partition(".")[0] == "trl"
+    for attr, value in vars(module).items()
+    if value is original
+]
+assert not stale, stale
+unpatched = [
+    name for name in users if sys.modules[name].prepare_fsdp is not trl_patch.prepare_fsdp
+]
+assert not unpatched, unpatched
+from trl.models import prepare_fsdp
+
+assert prepare_fsdp is trl_patch.prepare_fsdp
+"""
+
+
+def _trl_prepare_fsdp_users() -> list[str]:
+    import trl
+
+    root = Path(trl.__file__).parent
+    users = {
+        ".".join(path.relative_to(root.parent).with_suffix("").parts)
+        for path in root.rglob("*.py")
+        if "prepare_fsdp(" in path.read_text(encoding="utf-8")
+    }
+    return sorted(users - {"trl.models.utils"})
+
+
+@pytest.mark.parametrize("trainers_imported", ["before", "after"])
+def test_every_trl_binding_resolves_to_axolotl(trainers_imported):
+    users = _trl_prepare_fsdp_users()
+    assert {
+        "trl.trainer.dpo_trainer",
+        "trl.trainer.grpo_trainer",
+        "trl.trainer.kto_trainer",
+        "trl.trainer.rloo_trainer",
+    } <= set(users)
+    # a fresh interpreter, so the import order is the one under test
+    subprocess.run(  # nosec B603
+        [sys.executable, "-c", _BINDING_CHECK, trainers_imported, *users],
+        check=True,
+    )
 
 
 def _tiny_llama():
