@@ -286,6 +286,19 @@ DATA_PRODUCER_REMOVED_OPTIONS = {
     "reroll_max_groups": "none",
 }
 
+# Async GRPO options TRL 1.18 removed, with what replaced them; ignored with a warning
+ASYNC_GRPO_REMOVED_OPTIONS = {
+    "queue_maxsize": "generation is held to `max_staleness` optimizer steps of tokens",
+    "request_timeout": "`trl.vllm_server_timeout` bounds every request",
+    "weight_sync_timeout": "`trl.vllm_server_timeout` bounds every weight sync call",
+    "fork_threshold_tokens": "a multi-turn rollout starts a new training row at "
+    "every re-tokenization drift",
+}
+ASYNC_GRPO_RENAMED_OPTIONS = {
+    "max_inflight_tasks": "max_concurrent_rollouts",
+    "heartbeat_stale_after_s": "rollout_worker_timeout",
+}
+
 # fsdp_config keys accelerate rejects under FSDP2; the value names the FSDP2 replacement
 FSDP1_ONLY_REJECTED_KEYS = {
     "sharding_strategy": "reshard_after_forward",
@@ -2915,6 +2928,34 @@ class GRPOVllmValidationMixin:
 
     @model_validator(mode="before")
     @classmethod
+    def map_async_grpo_options(cls, data):
+        """Map the async GRPO options TRL 1.18 renamed, and drop the ones it removed."""
+        trl = data.get("trl") or {}
+        for legacy, current in ASYNC_GRPO_RENAMED_OPTIONS.items():
+            value = trl.get(legacy)
+            if value is None:
+                continue
+            if trl.get(current) is not None and trl[current] != value:
+                raise ValueError(
+                    f"`trl.{legacy}: {value}` conflicts with `trl.{current}: "
+                    f"{trl[current]}`; set only `{current}`"
+                )
+            LOG.warning(f"`trl.{legacy}` is deprecated, use `trl.{current}`")
+            # -1 asked TRL 1.17 to size the in-flight cap itself.
+            if not (legacy == "max_inflight_tasks" and value < 0):
+                trl[current] = value
+            trl[legacy] = None
+        for name, replacement in ASYNC_GRPO_REMOVED_OPTIONS.items():
+            if trl.get(name) is not None:
+                LOG.warning(
+                    f"`trl.{name}` was removed from async GRPO and is ignored: "
+                    f"{replacement}"
+                )
+                trl[name] = None
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
     def check_data_producer_options(cls, data):
         """Reject the removed data producer trainer's options, map its alias."""
         trl = data.get("trl") or {}
@@ -3153,6 +3194,16 @@ class GRPOVllmValidationMixin:
             problems.append("entropy regularization is not supported")
         if trl.rollout_func:
             problems.append("`rollout_func` is not supported")
+        if trl.token_budget is not None and trl.token_budget <= 0:
+            problems.append(
+                "`token_budget` must be positive, or unset for the vLLM server's "
+                "max_model_len: rollouts are packed by token budget"
+            )
+        if trl.repetition_penalty not in (None, 1.0):
+            problems.append(
+                "`repetition_penalty` is not supported: vLLM's log-probs include it "
+                "and the trainer's do not, which biases the importance ratio"
+            )
         unsent = [
             f"`{option}`"
             for option in ("generation_kwargs", "vllm_guided_decoding_regex")
