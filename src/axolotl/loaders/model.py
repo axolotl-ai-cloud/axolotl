@@ -4,19 +4,22 @@ Model loader class implementation for loading, configuring, and patching various
 
 from __future__ import annotations
 
-import gc
 import math
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from functools import cached_property
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any
 
 import peft
 import torch
+import torch.distributed as dist
 import transformers
 import transformers.modeling_utils
 from accelerate import init_empty_weights
 from accelerate.parallelism_config import ParallelismConfig
+from accelerate.utils.memory import clear_device_cache
 from peft import (
     PeftConfig,
     PeftMixedModel,
@@ -41,23 +44,32 @@ from transformers.integrations.deepspeed import (
 
 from axolotl.common.architectures import MOE_ARCH_BLOCK
 from axolotl.integrations.base import PluginManager
-from axolotl.loaders.adapter import load_adapter
+from axolotl.loaders.adapter import load_adapter, read_saved_adapter_config
 from axolotl.loaders.constants import MULTIMODAL_AUTO_MODEL_MAPPING
 from axolotl.loaders.patch_manager import PatchManager
 from axolotl.loaders.utils import (
     get_linear_embedding_layers,
     get_module_class_from_name,
     load_model_config,
+    materialize_trainable_meta_params,
 )
 from axolotl.model_support import get_model_support, resolve_model_support
-from axolotl.models.mamba import fix_mamba_attn_for_loss
 from axolotl.telemetry.errors import send_errors
+from axolotl.utils.activation_checkpointing import (
+    checkpointing_config,
+    checkpointing_kwargs,
+    enable_activation_checkpointing,
+    fsdp_checkpointing_enabled,
+    hf_checkpointing_enabled,
+    offload_placement,
+)
 from axolotl.utils.bench import log_gpu_memory_usage
 from axolotl.utils.dict import DictDefault
 from axolotl.utils.distributed import (
     build_parallelism_config,
     get_device_count,
     get_device_type,
+    init_distributed_state,
 )
 from axolotl.utils.fp32_norms import (
     _matches_norm_class,
@@ -66,13 +78,141 @@ from axolotl.utils.fp32_norms import (
 )
 from axolotl.utils.logging import get_logger
 from axolotl.utils.model_shard_quant import load_sharded_model_quant
+from axolotl.utils.precision.fsdp2 import policy_mapping
 from axolotl.utils.schemas.enums import RLType
+from axolotl.utils.schemas.peft import VALUE_INDEPENDENT_LORA_INIT
 
 if TYPE_CHECKING:
     from transformers import ProcessorMixin
 
 LOG = get_logger(__name__)
-PLUGIN_MANAGER = PluginManager.get_instance()
+
+
+def check_tensor_parallel_adapter_support(native_nvfp4_prepared) -> None:
+    """Adapters under TP exist only for native NVFP4 bases (``torchao_tp_lora``); on a bf16
+    base PEFT sizes the LoRA factors from the already-sharded weight, so every rank trains
+    a different shard-local adapter and the save writes one shard.
+
+    Takes the result of ``prepare_native_nvfp4_tp_lora`` (or a bool for the all-or-nothing
+    case). A partially quantized checkpoint whose unquantized modules are still in the
+    ``tp_plan`` is rejected too: those LoRA modules would get plain PEFT on a TP-sharded base.
+    """
+    skipped = tuple(getattr(native_nvfp4_prepared, "skipped", ()))
+    if skipped:
+        shown = ", ".join(skipped[:5]) + (", ..." if len(skipped) > 5 else "")
+        raise ValueError(
+            "tensor_parallel_size > 1 with an adapter (lora/qlora) requires every LoRA "
+            "target to sit on a native NVFP4 weight; these targets are TP-sharded but not "
+            f"NVFP4 (e.g. modules_to_not_convert): {shown}. Drop them from "
+            "lora_target_modules or use FSDP (dp_shard_size) / context_parallel_size instead"
+        )
+    if native_nvfp4_prepared:
+        return
+    raise ValueError(
+        "tensor_parallel_size > 1 with an adapter (lora/qlora) is only supported for "
+        "native NVFP4 base models; use FSDP (dp_shard_size) or context_parallel_size instead"
+    )
+
+
+def check_tensor_parallel_rl_adapter_support(cfg) -> None:
+    """DPO/IPO/KTO hand TRL the peft config and TRL wraps the already TP-sharded model, after
+    the loader could install ``torchao_tp_lora``, so even an NVFP4 base ends up shard-local."""
+    if not cfg.adapter or (cfg.tensor_parallel_size or 1) <= 1:
+        return
+    if cfg.rl in [RLType.DPO, RLType.IPO, RLType.KTO] and not cfg.merge_lora:
+        raise ValueError(
+            f"tensor_parallel_size > 1 with an adapter is not supported for rl: {cfg.rl}; "
+            "the trainer applies PEFT to the TP-sharded model itself, so every rank would "
+            "train a shard-local adapter. Use FSDP (dp_shard_size) or "
+            "context_parallel_size instead"
+        )
+
+
+def _is_native_nvfp4_quantization_config(config) -> bool:
+    quant_type = getattr(config, "quant_type", None)
+    if type(quant_type).__name__ == "NVFP4WeightOnlyConfig":
+        return True
+    if not isinstance(config, dict):
+        return False
+    pending = [config]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            if value.get("_type") == "NVFP4WeightOnlyConfig":
+                return True
+            pending.extend(value.values())
+    return False
+
+
+def _nf4_shape_stand_in(original):
+    def forward(self, data, *args, **kwargs):
+        if args or kwargs:
+            return original(self, data, *args, **kwargs)
+        return torch.zeros((), dtype=self.dtype, device=data.device).expand(self.shape)
+
+    return forward
+
+
+@contextmanager
+def _nf4_shape_stand_ins() -> Iterator[None]:
+    """Answer shape, dtype and device queries on packed weights without dequantizing.
+
+    PEFT reads ``base_layer.weight`` around twenty times per targeted module while it
+    builds the LoRA layers, and on a staged NF4 model every read dequantizes the whole
+    tensor on rank zero. Nothing in that path needs the values, so hand back a
+    zero-storage view of the right shape instead.
+
+    The stand-in is installed on the parametrization classes, not their instances:
+    adapter creation may deepcopy modules (``peft_layer_replication``), and a copy
+    would carry an instance-level override past the end of this scope.
+    """
+    from axolotl.utils.nf4 import BnbNF4Parametrization, TorchaoNF4Parametrization
+
+    originals = [
+        (cls, cls.forward) for cls in (BnbNF4Parametrization, TorchaoNF4Parametrization)
+    ]
+    try:
+        for cls, original in originals:
+            cls.forward = _nf4_shape_stand_in(original)  # type: ignore[method-assign]
+        yield
+    finally:
+        for cls, original in originals:
+            cls.forward = original  # type: ignore[method-assign]
+
+
+def should_convert_embedding_dtypes(cfg: DictDefault) -> bool:
+    """Whether the post-quantization pass converts modules back to `torch_dtype`."""
+    fsdp_enabled = cfg.fsdp_config is not None or cfg.fsdp is not None
+    qlora_and_fsdp_enabled = fsdp_enabled and cfg.adapter == "qlora"
+    needs_fa2_dtype = bool(cfg.adapter or fsdp_enabled)
+
+    return bool(
+        # LlamaRMSNorm layers are in fp32 after kbit_training or full finetune, so
+        # we need to convert them back to fp16/bf16 for flash-attn compatibility.
+        ((needs_fa2_dtype or cfg.attn_needs_dtype_cast) and not qlora_and_fsdp_enabled)
+        or (
+            # CCE requires embedding layers to be in fp16/bf16 for backward pass
+            cfg.cut_cross_entropy
+        )
+    )
+
+
+def should_skip_peft_embedding_upcast(cfg: DictDefault) -> bool:
+    """Whether PEFT's kbit preparation should leave the embeddings alone.
+
+    Upcasting them there is pure peak memory whenever the later conversion back to
+    `torch_dtype` reverts it, so skip it then unless the user asked otherwise.
+    """
+    if not cfg.adapter:
+        return False
+    if cfg.embeddings_skip_upcast is not None:
+        return bool(cfg.embeddings_skip_upcast)
+    return should_convert_embedding_dtypes(cfg)
+
+
+def no_split_module_classes(model) -> list[str]:
+    """Module class names a device map must keep on one device (transformers stores them as a set)."""
+    return sorted(getattr(model, "_no_split_modules", None) or ())
 
 
 class ModelLoader:
@@ -105,6 +245,10 @@ class ModelLoader:
     use_parallel_config: bool | None = False
     parallelism_config: ParallelismConfig | None = None
     device_mesh: DeviceMesh | None = None
+
+    @property
+    def plugin_manager(self) -> PluginManager:
+        return PluginManager.get_instance()
 
     def __init__(
         self,
@@ -186,29 +330,70 @@ class ModelLoader:
         self._apply_pre_model_load_setup()
 
         # Build the model
-        PLUGIN_MANAGER.pre_model_load(self.cfg)
+        self.plugin_manager.pre_model_load(self.cfg)
         self.patch_manager.apply_post_plugin_pre_model_load_patches()
 
         skip_move_to_device = self._build_model()
-        self.patch_manager.apply_post_model_build_patches(self.model)
+        if getattr(self, "_native_nvfp4_zero3_loading", False):
+            self.model._axolotl_native_nvfp4_zero3_dynamic_allowed = True
+        from axolotl.utils.nf4_loading import nf4_phase
 
-        PLUGIN_MANAGER.post_model_build(self.cfg, self.model)
+        staged_nf4 = getattr(self.model, "_axolotl_staged_nf4", False)
+        with nf4_phase("NF4 post-load configuration", enabled=staged_nf4):
+            self.patch_manager.apply_post_model_build_patches(self.model)
 
-        # Post-build model configuration
-        self._apply_post_model_load_setup()
+            self.plugin_manager.post_model_build(self.cfg, self.model)
 
-        # Load adapters (LoRA, etc.)
-        PLUGIN_MANAGER.pre_lora_load(self.cfg, self.model)
-        lora_config = self._load_adapters()
-        PLUGIN_MANAGER.post_lora_load(self.cfg, self.model)
+            # Post-build model configuration
+            self._apply_post_model_load_setup()
 
-        # Apply remaining patches and finalize
-        self._apply_post_lora_load_setup(skip_move_to_device)
-        self.patch_manager.apply_post_model_load_patches(self.model)
-        PLUGIN_MANAGER.post_model_load(self.cfg, self.model)
+        with nf4_phase("NF4 adapter initialization", enabled=staged_nf4):
+            # Load adapters (LoRA, etc.)
+            self.plugin_manager.pre_lora_load(self.cfg, self.model)
+            lora_config = self._load_adapters()
+            self.plugin_manager.post_lora_load(self.cfg, self.model)
+            self._apply_lora_merge_aware()
+            self._materialize_trainable_meta_params()
+            # after materialization so every rank (not just rank 0) holds its own draw
+            self._reinit_lora_from_seed(lora_config)
 
+        with nf4_phase("NF4 post-adapter configuration", enabled=staged_nf4):
+            # Apply remaining patches and finalize
+            self._apply_post_lora_load_setup(skip_move_to_device)
+            self.patch_manager.apply_post_model_load_patches(self.model)
+            self.plugin_manager.post_model_load(self.cfg, self.model)
+            if (
+                (self.cfg.tensor_parallel_size or 1) > 1
+                and self.device_mesh is not None
+                and not self.is_fsdp_enabled
+                and not self.cfg.adapter
+            ):
+                from axolotl.monkeypatch.accelerate.tp import (
+                    replicate_plain_params_for_tp,
+                )
+
+                replicate_plain_params_for_tp(self.model, self.device_mesh["tp"])
+        quantizer = getattr(self.model, "hf_quantizer", None)
+        if (
+            self.cfg.adapter in ("lora", "qlora")
+            and quantizer is not None
+            and quantizer.quantization_config.quant_method == "torchao"
+        ):
+            from axolotl.monkeypatch.torchao_lora import (
+                enable_native_nvfp4_lora_training,
+            )
+
+            enable_native_nvfp4_lora_training(self.model)
+        if self.cfg.lora_fp32_gradients:
+            from axolotl.utils.lora_precision import upcast_lora_parameters
+
+            self.model._axolotl_lora_fp32_gradients = True
+            if not self.cfg.deepspeed:
+                upcast_lora_parameters(self.model)
         if self.cfg.fp32_norms:
             tag_model_fp32_norms(self.model, self.cfg)
+        if (mapping := policy_mapping(self.cfg.fsdp_config)) is not None:
+            self.model._axolotl_fsdp2_mp_policy = mapping
 
         return self.model, lora_config
 
@@ -223,8 +408,6 @@ class ModelLoader:
                     and self.cfg.context_parallel_size > 1
                 )
             )
-            if self.cfg.fsdp_config and self.cfg.fsdp_version != 2:
-                self.use_parallel_config = False
 
         if self.use_parallel_config:
             self._set_parallel_config()
@@ -240,17 +423,15 @@ class ModelLoader:
         self._set_attention_config()
         self._check_model_requirements()
 
-        # MX-quantized checkpoints carry MXTensor weights but no HF quantizer, so
-        # transformers' load-time weight re-init would crash on them; this guards it.
-        # torchao is absent on macOS/aarch64, where MX checkpoints can't exist anyway.
-        try:
-            from axolotl.utils.quantization import (
-                patch_transformers_skip_quantized_init,
-            )
+        self._patch_quantized_init()
 
-            patch_transformers_skip_quantized_init()
-        except ImportError:
-            pass
+    @staticmethod
+    def _patch_quantized_init():
+        from axolotl.monkeypatch.quantized_init import (
+            patch_transformers_skip_quantized_init,
+        )
+
+        patch_transformers_skip_quantized_init()
 
     def _apply_post_model_load_setup(self):
         """Configure the model after it has been loaded."""
@@ -264,6 +445,7 @@ class ModelLoader:
         self._configure_experts_implementation()
         self._apply_selective_checkpointing()
         self._apply_activation_checkpointing()
+        self._configure_fsdp_activation_checkpointing()
         self._resize_token_embeddings()
         self._reinitialize_classification_head()
         self._adjust_model_config()
@@ -331,51 +513,78 @@ class ModelLoader:
 
         self.model.set_experts_implementation(impl)
 
+    def _selective_checkpointing_kwargs(self) -> dict | None:
+        sac = checkpointing_config(self.cfg).selective
+        if sac is None:
+            return None
+        sac_kwargs = sac if isinstance(sac, dict) else {}
+        return {
+            "save": sac_kwargs.get("save"),
+            "save_sliding_window": bool(sac_kwargs.get("save_sliding_window")),
+            "recompute_layer_types": sac_kwargs.get("recompute_layer_types"),
+            "offload": offload_placement(self.cfg, "selective") == "cpu",
+            "save_modules": sac_kwargs.get("save_modules"),
+            "save_matmul_min_k": sac_kwargs.get("save_matmul_min_k"),
+        }
+
     def _apply_selective_checkpointing(self):
-        sac = self.cfg.selective_checkpointing
-        if not sac:
+        sac_kwargs = self._selective_checkpointing_kwargs()
+        # FSDP's checkpoint wrapper takes the policy from _configure_fsdp_activation_checkpointing
+        if sac_kwargs is None or fsdp_checkpointing_enabled(self.cfg):
             return
 
         from axolotl.monkeypatch.selective_checkpointing import (
             apply_selective_checkpointing,
         )
 
-        sac_kwargs = sac if isinstance(sac, dict) else {}
-        apply_selective_checkpointing(
+        apply_selective_checkpointing(self.model, **sac_kwargs)
+
+    def _configure_fsdp_activation_checkpointing(self):
+        """Attach the block's settings for FSDP2's checkpoint wrapper to the model."""
+        if not fsdp_checkpointing_enabled(self.cfg):
+            return
+        if hasattr(self.model, "_enable_split_checkpointing"):
+            raise ValueError(
+                "DiffusionGemma checkpoints only its feed-forward halves through "
+                "transformers' checkpointing; set activation_checkpointing.implementation: "
+                "hf"
+            )
+
+        from axolotl.utils.activation_checkpointing import (
+            FSDPCheckpointing,
+            set_fsdp_checkpointing,
+        )
+
+        checkpoint_kwargs = dict(checkpointing_config(self.cfg).get("kwargs") or {})
+        every_n_layers = checkpoint_kwargs.pop("every_n_layers", 1)
+        context_fn = None
+        sac_kwargs = self._selective_checkpointing_kwargs()
+        if sac_kwargs is not None:
+            from axolotl.monkeypatch.selective_checkpointing import (
+                build_selective_checkpointing,
+            )
+
+            context_fn = build_selective_checkpointing(self.model, **sac_kwargs)
+        set_fsdp_checkpointing(
             self.model,
-            save=sac_kwargs.get("save"),
-            save_sliding_window=bool(sac_kwargs.get("save_sliding_window")),
-            recompute_layer_types=sac_kwargs.get("recompute_layer_types"),
-            offload=bool(sac_kwargs.get("offload")),
+            FSDPCheckpointing(
+                context_fn=context_fn,
+                checkpoint_kwargs=checkpoint_kwargs,
+                every_n_layers=every_n_layers,
+                offload_inputs=offload_placement(self.cfg, "hidden_states") == "cpu",
+            ),
         )
 
     def _apply_activation_checkpointing(self):
-        ao = self.cfg.activation_offloading
-        if ao == "hidden_states":
-            use_reentrant = (self.cfg.gradient_checkpointing_kwargs or {}).get(
-                "use_reentrant", False
-            )
-            if not use_reentrant:
-                return
-
+        if (
+            offload_placement(self.cfg, "hidden_states") == "cpu"
+            and checkpointing_config(self.cfg).reentrant
+        ):
             from axolotl.monkeypatch.activation_offload_checkpoint import (
                 patch_hidden_states_offload,
             )
 
             patch_hidden_states_offload()
-            return
-        # TRL offloader is adapter-aware:
-        #   - LoRA/QLoRA: offload *replaces* recompute (pure offload is leaner/faster;
-        #     recompute would pin the offloaded tensors and balloon memory). No wrap.
-        #   - Full finetune: pure offload of every activation exceeds PCIe bandwidth
-        #     (backlogs on-GPU, OOMs at long seq), so keep recompute and offload only
-        #     the checkpoint boundaries — apply the manual wrap.
-        if ao and not self.cfg.adapter:
-            from axolotl.core.trainers.mixins.activation_checkpointing import (
-                ac_wrap_hf_model,
-            )
-
-            ac_wrap_hf_model(self.model)
 
     def _resize_token_embeddings(self):
         """Resize token embeddings if needed."""
@@ -427,21 +636,71 @@ class ModelLoader:
             and self.model.config.eos_token_id
             and self.model.config.eos_token_id != self.tokenizer.eos_token_id
         ):
-            self.model.config.eos_token_id = self.tokenizer.eos_token_id
+            if not isinstance(self.model.config.eos_token_id, list):
+                self.model.config.eos_token_id = self.tokenizer.eos_token_id
+            elif (
+                self.tokenizer.eos_token_id is not None
+                and self.tokenizer.eos_token_id not in self.model.config.eos_token_id
+            ):
+                self.model.config.eos_token_id = [
+                    *self.model.config.eos_token_id,
+                    self.tokenizer.eos_token_id,
+                ]
+
+        self._sync_generation_config_eos()
+
+    def _sync_generation_config_eos(self):
+        """Make generation stop on the tokenizer eos and the configured eot tokens."""
+        generation_config = getattr(self.model, "generation_config", None)
+        if generation_config is None or self.tokenizer.eos_token_id is None:
+            return
+
+        existing = generation_config.eos_token_id
+        if existing is None:
+            existing = []
+        elif isinstance(existing, int):
+            existing = [existing]
+        eos_ids = list(existing)
+
+        candidates = [self.tokenizer.eos_token_id]
+        # mistral-common strategies ignore eot_tokens, so they are not trained
+        if not self.cfg.tokenizer_use_mistral_common:
+            for token in self.cfg.eot_tokens or []:
+                token_ids = self.tokenizer.encode(token, add_special_tokens=False)
+                if len(token_ids) == 1:
+                    candidates.append(token_ids[0])
+        for token_id in candidates:
+            if token_id not in eos_ids:
+                eos_ids.append(token_id)
+
+        if eos_ids != existing:
+            LOG.info(
+                f"Setting generation_config.eos_token_id from "
+                f"{generation_config.eos_token_id} to {eos_ids}"
+            )
+            generation_config.eos_token_id = (
+                eos_ids[0] if len(eos_ids) == 1 else eos_ids
+            )
+
+    def _should_convert_embedding_dtypes(self) -> bool:
+        """Whether the post-quantization pass converts modules back to `torch_dtype`."""
+        return should_convert_embedding_dtypes(self.cfg)
 
     def _configure_embedding_dtypes(self):
         """Configure embedding module dtypes."""
         # Get embedding modules
         embedding_modules = get_linear_embedding_layers(self.cfg.model_config_type)
 
-        # Initial dtype conversion
-        if not self.is_fsdp_enabled:
-            # We don't run this during FSDP because this will leave mixed and bfloat16
-            # dtypes in the model which FSDP doesn't like
-            if self.cfg.load_in_4bit and self.cfg.embeddings_skip_upcast:
-                embedding_modules = []
+        should_convert = self._should_convert_embedding_dtypes()
+
+        # An upcast the conversion below would immediately revert is pure peak memory:
+        # the `.to()` holds an fp32 and a `torch_dtype` copy of the embeddings at once.
+        upcast_embeddings = not should_convert and not (
+            self.cfg.load_in_4bit and self.cfg.embeddings_skip_upcast
+        )
+        if upcast_embeddings or not self.is_fsdp_enabled:
             self._convert_embedding_modules_dtype(
-                embedding_modules,
+                embedding_modules if upcast_embeddings else [],
                 dist_dtype=torch.float32,
                 before_kbit_train_or_finetune=True,
             )
@@ -453,30 +712,13 @@ class ModelLoader:
         ):
             self._set_z3_leaf_modules()
 
-        # Apply gradient checkpointing if needed
-        needs_fa2_dtype = self.cfg.adapter or self.is_fsdp_enabled
-        if self.cfg.adapter in ["lora", "qlora"]:
-            needs_fa2_dtype = True
-            if self.cfg.gradient_checkpointing:
-                self.model.gradient_checkpointing_enable(
-                    gradient_checkpointing_kwargs=self.cfg.gradient_checkpointing_kwargs
-                )
+        # Apply activation checkpointing if needed
+        if self.plugin_manager.is_lora_like(
+            self.cfg.adapter
+        ) and hf_checkpointing_enabled(self.cfg):
+            enable_activation_checkpointing(self.model, checkpointing_kwargs(self.cfg))
 
         self._prepare_model_for_quantization()
-
-        # Convert dtypes if needed
-        should_convert = (
-            # LlamaRMSNorm layers are in fp32 after kbit_training or full finetune, so
-            # we need to convert them back to fp16/bf16 for flash-attn compatibility.
-            (
-                (needs_fa2_dtype or self.cfg.attn_needs_dtype_cast)
-                and not self.is_qlora_and_fsdp_enabled
-            )
-            or (
-                # CCE requires embedding layers to be in fp16/bf16 for backward pass
-                self.cfg.cut_cross_entropy
-            )
-        )
 
         if should_convert:
             LOG.info("Converting modules to %s", self.cfg.torch_dtype)
@@ -499,11 +741,87 @@ class ModelLoader:
                 self.cfg.qat.quantize_embedding,
             )
 
+    def _reject_value_dependent_saved_adapter_init(self) -> None:
+        """`check_staged_nf4` rejects value-dependent inits from the config, but PEFT re-runs
+        the saved adapter's own init on load, so `lora_model_dir` can still request one."""
+        if not self.cfg.lora_model_dir:
+            return
+        saved = read_saved_adapter_config(self.cfg.lora_model_dir, from_hub=True)
+        if saved is None:
+            raise ValueError(
+                f"Could not read adapter_config.json for {self.cfg.lora_model_dir}, so "
+                "its LoRA init cannot be checked; CPU-staged NF4 cannot resume an adapter "
+                "saved with a value-dependent init."
+            )
+        if bool(saved.get("loftq_config")) or (
+            saved.get("init_lora_weights", True) not in VALUE_INDEPENDENT_LORA_INIT
+        ):
+            raise ValueError(
+                f"The adapter in {self.cfg.lora_model_dir} was saved with a "
+                "value-dependent LoRA init "
+                f"({saved.get('init_lora_weights')!r}), which CPU-staged NF4 cannot "
+                "resume: PEFT re-runs that init on load and a packed base weight cannot "
+                "take the residual write-back. Convert the adapter with PEFT's "
+                "`path_initial_model_for_weight_conversion` before resuming."
+            )
+
     def _load_adapters(self) -> PeftConfig | None:
         """Load LoRA or other adapters."""
-        # Load LoRA or adapter
+        staged = getattr(self.model, "_axolotl_staged_nf4", False)
+        if staged:
+            self._reject_value_dependent_saved_adapter_init()
+        with _nf4_shape_stand_ins() if staged else nullcontext():
+            return self._build_adapters()
+
+    def _apply_lora_merge_aware(self):
+        # DPO/IPO/KTO adapters are built inside the trainer; the RL builder installs those.
+        if (
+            not self.cfg.lora_merge_aware
+            or self.cfg.merge_lora
+            or self.inference
+            or self.reference_model
+            or not isinstance(self.model, PeftModel)
+        ):
+            return
+        from axolotl.monkeypatch.lora_merge_aware import configure_lora_merge_aware
+
+        configure_lora_merge_aware(self.cfg, self.model)
+
+    def _reinit_lora_from_seed(self, lora_config: PeftConfig | None) -> None:
+        """Per-module seeded draws keep a seed's adapter init identical across parallel layouts;
+        expert parallelism sizes the expert adapter locally, which would otherwise shift PEFT's
+        RNG stream for every later module."""
+        if (
+            lora_config is None
+            or self.cfg.lora_model_dir
+            or getattr(lora_config, "init_lora_weights", None) is not True
+        ):
+            return
+        from axolotl.loaders.adapter import reinit_lora_from_seed
+
+        reinit_lora_from_seed(self.model, self._lora_init_seed())
+
+    def _lora_init_seed(self) -> int:
+        """Nothing seeds torch before model load, so an unseeded run's ``torch.initial_seed()``
+        differs per process; every rank must draw the same adapter for its experts. The value
+        travels through the process group's store: no collective, so no device to get wrong
+        before the loader has pinned one."""
+        if self.cfg.seed is not None:
+            return int(self.cfg.seed)
+        seed = torch.initial_seed()
+        if dist.is_available() and dist.is_initialized():
+            store = dist.distributed_c10d._get_default_store()
+            key = "axolotl/lora_init_seed"
+            if dist.get_rank() == 0:
+                store.set(key, str(seed))
+            seed = int(store.get(key))
+        return seed
+
+    def _build_adapters(self) -> PeftConfig | None:
+        """Build the adapter, or only its config for a reference model."""
         lora_config = None
         if not self.reference_model or self.cfg.lora_model_dir:
+            check_tensor_parallel_rl_adapter_support(self.cfg)
             # If we're not loading the reference model, then we're loading the model
             # for training. Then, the DPO trainer doesn't want the PEFT model loaded
             # over it, it just wants the LoRA / PEFT config.
@@ -523,17 +841,102 @@ class ModelLoader:
                 self.model, lora_config = load_adapter(
                     self.model, self.cfg, self.cfg.adapter
                 )
+                if (self.cfg.tensor_parallel_size or 1) > 1:
+                    from axolotl.monkeypatch.torchao_tp_lora import (
+                        prepare_native_nvfp4_tp_lora,
+                    )
+
+                    prepared = prepare_native_nvfp4_tp_lora(
+                        self.model,
+                        merge_aware=self.cfg.get("nvfp4_merge_aware") is not False,
+                    )
+                    if self.cfg.adapter:
+                        check_tensor_parallel_adapter_support(prepared)
+                elif not self.cfg.merge_lora:
+                    from axolotl.integrations.kernels.merge_aware_setup import (
+                        configure_native_merge_aware,
+                    )
+
+                    configure_native_merge_aware(
+                        self.cfg,
+                        self.model,
+                        sharded_backend=(
+                            "FSDP"
+                            if self.is_fsdp_enabled
+                            else "DeepSpeed"
+                            if self.cfg.deepspeed
+                            else None
+                        ),
+                    )
 
         return lora_config
 
+    def _materialize_trainable_meta_params(self):
+        """Non-rank-0 loads onto meta and PEFT follows the base layer's device; the optimizer is
+        built before `accelerator.prepare`, which remaps its params by `data_ptr()` (0 on meta)."""
+        if not (
+            self.cfg.fsdp_config and self.cfg.fsdp_config.cpu_ram_efficient_loading
+        ):
+            return
+        # staged NF4 loads on global rank 0 only, so on other nodes local rank 0 is meta too
+        if getattr(self.model, "_axolotl_staged_nf4", False):
+            rank = (
+                dist.get_rank()
+                if dist.is_initialized()
+                else int(os.getenv("RANK", "0"))
+            )
+        else:
+            rank = int(os.getenv("LOCAL_RANK", "0"))
+        if rank != 0:
+            materialize_trainable_meta_params(self.model)
+
+    def _keep_no_placement_params_on_cpu(self):
+        """Stop the offloaded ``_no_placement_params`` being pulled back into VRAM.
+
+        These land in host RAM on their own (Qwen3.8-Flash-Next's n-gram table arrives as
+        128 checkpoint shards that transformers concatenates on CPU) and the model gathers
+        rows on whatever device the weight sits on. What drags them onto the accelerator is
+        ``Accelerator.prepare_model``, which skips its ``model.to(device)`` for a quantized
+        model carrying an ``hf_device_map`` but does not get one from transformers when the
+        map is a single device.
+
+        That skip is accelerate 1.13.0's ``accelerator.py`` L1824 branch shadowing the
+        ``model.to(self.device)`` at L1864, so an accelerate bump that reorders the two
+        silently pulls the table back into VRAM.
+        ``tests/loaders/test_ple_offload_accelerate_contract.py`` fails if that happens.
+        """
+        suffixes = getattr(self.model, "_no_placement_params", None) or []
+        targets = [
+            name
+            for name, param in self.model.named_parameters()
+            if any(name.endswith(suffix) for suffix in suffixes)
+            and param.device.type == "cpu"
+        ]
+        if not targets:
+            LOG.warning(
+                "ple_cpu_offload is set but no `_no_placement_params` of %s are in host "
+                "RAM, so there is nothing to keep there.",
+                self.cfg.model_config_type,
+            )
+            return
+
+        if not hasattr(self.model, "hf_device_map"):
+            self.model.hf_device_map = {"": int(os.environ.get("LOCAL_RANK", 0))}
+        LOG.info("ple_cpu_offload: keeping %s in host RAM", ", ".join(targets))
+
     def _apply_post_lora_load_setup(self, skip_move_to_device: bool):
         """Apply final optimizations and patches."""
+        if self.cfg.ple_cpu_offload:
+            self._keep_no_placement_params_on_cpu()
+
         # Place model on accelerator
         if (
             self.cfg.ddp
             and not self.cfg.load_in_8bit
             and not (self.cfg.rl and self.cfg.load_in_4bit)
             and not skip_move_to_device
+            # would drag the offloaded table onto the accelerator with everything else
+            and not self.cfg.ple_cpu_offload
         ):
             self.model.to(f"{str(get_device_type())}:{self.cfg.local_rank}")
 
@@ -556,8 +959,7 @@ class ModelLoader:
             log_gpu_memory_usage(LOG, "after adapters", self.model.device)
 
         for _ in range(3):
-            gc.collect()
-            torch.cuda.empty_cache()
+            clear_device_cache(garbage_collection=True)
 
     def _set_parallel_config(self):
         """Set parallelism configuration (DP, FSDP, TP, CP) in PartialState/Accelerator"""
@@ -640,6 +1042,7 @@ class ModelLoader:
             device_map = infer_auto_device_map(
                 model_canvas,
                 max_memory=max_memory,
+                no_split_module_classes=no_split_module_classes(model_canvas),
                 dtype=self.cfg.torch_dtype,
             )
             # We can discard max_memory now as we have a device map set up
@@ -727,7 +1130,7 @@ class ModelLoader:
                     **self.model_config.quantization_config
                 )
         if (
-            self.cfg.adapter in ["qlora", "lora"]
+            self.plugin_manager.is_lora_like(self.cfg.adapter)
             and hasattr(self.model_config, "quantization_config")
             and self.model_config.quantization_config["quant_method"]
             in ["gptq", "awq", "bitsandbytes"]
@@ -746,7 +1149,11 @@ class ModelLoader:
                 self.model_kwargs["quantization_config"] = BitsAndBytesConfig(
                     **self.model_config.quantization_config
                 )
-        elif self.cfg.adapter == "qlora" and self.cfg.load_in_4bit:
+        elif (
+            self.cfg.adapter != "lora"
+            and self.plugin_manager.is_lora_like(self.cfg.adapter)
+            and self.cfg.load_in_4bit
+        ):
             bnb_config = {
                 "load_in_4bit": True,
                 "llm_int8_threshold": 6.0,
@@ -764,9 +1171,12 @@ class ModelLoader:
                 # for some reason, this causes the loss to be off by an order of magnitude
                 # but deepspeed needs this still in bfloat16
                 bnb_config["bnb_4bit_quant_storage"] = torch.float32
-            if self.cfg.model_config_type == "falcon_h1":
-                # output projection cannot be quantized for Falcon-H1 models
-                bnb_config["llm_int8_skip_modules"] = ["out_proj"]
+            from axolotl.utils.nf4 import bnb_4bit_skip_modules
+
+            # An explicit skip list replaces the default output-head skip.
+            skip_modules = bnb_4bit_skip_modules(self.cfg.model_config_type)
+            if skip_modules is not None:
+                bnb_config["llm_int8_skip_modules"] = skip_modules
 
             if self.cfg.bnb_config_kwargs:
                 bnb_config.update(self.cfg.bnb_config_kwargs)
@@ -790,16 +1200,62 @@ class ModelLoader:
 
     def _set_attention_config(self):
         # fp8 replaces sdpa post-load (load as sdpa).
-        _LOAD_TIME_OVERRIDE = {"fp8": "sdpa"}
+        _LOAD_TIME_OVERRIDE = {"fp8": "sdpa", "varlen": "eager"}
         if self.cfg.attn_implementation:
             hf_impl = _LOAD_TIME_OVERRIDE.get(
                 self.cfg.attn_implementation, self.cfg.attn_implementation
             )
+            hf_impl = self._resolve_flash_attention_4(hf_impl)
+            hf_impl = self._gemma4_hybrid_attention(hf_impl)
             self.model_kwargs["attn_implementation"] = hf_impl
             self.model_config._attn_implementation = hf_impl
 
         if self.cfg.low_cpu_mem_usage:
             self.model_kwargs["low_cpu_mem_usage"] = True
+
+    def _gemma4_hybrid_attention(self, hf_impl):
+        """Gemma 4 multimodal classes refuse flash attention; scope it to the text config."""
+        if not self.cfg.gemma4_hybrid_attn_impl or self.model_config.model_type not in (
+            "gemma4",
+            "gemma4_unified",
+        ):
+            return hf_impl
+        return {"": "sdpa", "text_config": hf_impl}
+
+    def _resolve_flash_attention_4(self, hf_impl):
+        """Prefer native FA4 over the FA2 path when FA4 is installed and usable.
+
+        transformers dispatches ``flash_attention_4`` natively; ``flash_attention_2`` only
+        reaches FA4 when the FA2 library is present, otherwise it resolves to an
+        unregistered hub kernel. Upgrade to the native name so FA4 is actually used.
+        """
+        if hf_impl not in (
+            "flash_attention_2",
+            "flash_attention_3",
+            "flash_attention_4",
+        ):
+            return hf_impl
+
+        from axolotl.monkeypatch.attention.flash_attn_4 import configure_fa4, fa4_usable
+
+        if hf_impl == "flash_attention_4":
+            configure_fa4()
+            return hf_impl
+
+        # Ring attention only substitutes the `flash_attention_2` dispatch key.
+        if (self.cfg.context_parallel_size or 1) > 1:
+            LOG.info(
+                "Not upgrading %s to Flash Attention 4: ring attention only "
+                "supports the flash attention 2 backend.",
+                hf_impl,
+            )
+            return hf_impl
+
+        if fa4_usable(self.model_config):
+            configure_fa4()
+            LOG.info("Flash Attention 4 enabled (upgraded from %s).", hf_impl)
+            return "flash_attention_4"
+        return hf_impl
 
     def _check_model_requirements(self):
         if self.cfg.model_config_type in ["lfm2-vl", "lfm2"]:
@@ -875,22 +1331,72 @@ class ModelLoader:
             "trust_remote_code": self.cfg.trust_remote_code or False,
             **self.model_kwargs,
         }
+        quantization_config = self.model_kwargs.get(
+            "quantization_config",
+            getattr(self.model_config, "quantization_config", None),
+        )
+        if (
+            self.cfg.tensor_parallel_size or 1
+        ) > 1 and _is_native_nvfp4_quantization_config(quantization_config):
+            from axolotl.monkeypatch.torchao_tp import (
+                native_nvfp4_tp_checkpoint_loading,
+            )
+
+            with native_nvfp4_tp_checkpoint_loading(self.device_mesh):
+                return loader.from_pretrained(self.base_model, **kwargs)
         return loader.from_pretrained(self.base_model, **kwargs)
 
     def _build_model(self) -> bool:
         """Load model, with load strategy depending on config."""
+        from axolotl.loaders.nf4 import load_nf4_model, uses_staged_nf4
+        from axolotl.monkeypatch.bnb_large_tensors import patch_bnb_large_tensors
+
+        if self.cfg.load_in_4bit:
+            patch_bnb_large_tensors()
+        if uses_staged_nf4(self.cfg):
+            self.model_kwargs["device_map"] = {"": "cpu"}
+            if self.cfg.fsdp_config:
+                init_distributed_state()
+            kwargs = dict(self.model_kwargs)
+            kwargs["trust_remote_code"] = self.cfg.trust_remote_code or False
+            self.model = load_nf4_model(
+                self.auto_model_loader, self.model_config, kwargs, self.cfg
+            )
+            self.model._moe_experts_quantized = bool(self.cfg.quantize_moe_experts)
+            if not self.cfg.fsdp_config:
+                self.model.to(
+                    f"{str(get_device_type())}:{int(os.environ.get('LOCAL_RANK', 0))}"
+                )
+            return True
+
         skip_move_to_device = False
 
         if self.cfg.tensor_parallel_size > 1:
-            self.model_kwargs["tp_size"] = self.cfg.tensor_parallel_size
-            self.model_kwargs["tp_plan"] = "auto"
+            from transformers.distributed import DistributedConfig
+
+            # transformers requires tp_size * fsdp_size == world_size; the data axes (dp_shard,
+            # dp_replicate, cp) all count as its "fsdp" size, and TP is still applied on our mesh's
+            # `tp` dim only.
+            world_size = int(os.environ.get("WORLD_SIZE", 1))
+            self.model_kwargs["distributed_config"] = DistributedConfig(
+                tp_size=self.cfg.tensor_parallel_size,
+                tp_plan="auto",
+                fsdp_size=max(1, world_size // self.cfg.tensor_parallel_size),
+            )
             self.model_kwargs["device_mesh"] = self.device_mesh
             if "device_map" in self.model_kwargs:
                 del self.model_kwargs["device_map"]  # not compatible with `tp_plan`
+            # the TP load places shards by mesh coordinate while later index-less "cuda"
+            # allocations follow the current device, which nothing else sets before training
+            if torch.cuda.is_available():
+                torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
 
         if self.is_fsdp_enabled:
             if self.cfg.fsdp_config.cpu_ram_efficient_loading:
                 skip_move_to_device = True
+                # transformers' non-rank-0 meta gate needs an initialized process group; the
+                # mesh build normally provides one, pure EP builds no mesh (no-op if already up)
+                init_distributed_state()
                 # Don't delete device_map for QLoRA + FSDP - it was set correctly in
                 # _set_device_map
                 if (
@@ -904,7 +1410,6 @@ class ModelLoader:
             if (
                 self.cfg.tensor_parallel_size <= 1
                 and self.cfg.fsdp_config.cpu_ram_efficient_loading
-                and self.cfg.fsdp_version == 2
             ):
                 # setting device_map for TP is not supported
                 local_rank = int(os.getenv("LOCAL_RANK", "0"))
@@ -941,27 +1446,10 @@ class ModelLoader:
                 quantization_config=quantization_config,
             )
             skip_move_to_device = True
-        elif self.model_type == "MambaLMHeadModel":
-            if self.cfg.reinit_weights:
-                LOG.warning(
-                    "reinit_weights is not supported with MambaLMHeadModel. "
-                    "Loading from pretrained weights instead."
-                )
-            # FIXME this is janky at best and hacked together to make it work
-            MambaLMHeadModel = fix_mamba_attn_for_loss()
-
-            self.model_kwargs["dtype"] = self.model_kwargs["torch_dtype"]
-            self.model_kwargs["device"] = torch.cuda.current_device()
-            self.model_kwargs.pop("torch_dtype", None)
-            self.model_kwargs.pop("device_map", None)
-
-            self.model = MambaLMHeadModel.from_pretrained(
-                self.base_model,
-                **self.model_kwargs,
-            )
         else:
-            # Please don't remove underscore binding without reading the fn docstring
+            # Transformers stores only a weakref, so keep this local through from_pretrained.
             _ = self._configure_zero3_memory_efficient_loading()
+            self._native_nvfp4_zero3_loading = _ is not None
 
             if (
                 self.model_type
@@ -1045,18 +1533,21 @@ class ModelLoader:
             # Make sure everything is in the same dtype
             skip_prepare_model_for_kbit_training = True
 
-        if getattr(self.model, "_moe_experts_quantized", False):
+        if getattr(self.model, "_moe_experts_quantized", False) or getattr(
+            self.model, "_axolotl_staged_nf4", False
+        ):
             # Parametrized expert tensors dequantize on access — would OOM.
             skip_prepare_model_for_kbit_training = True
 
         if (
             not skip_prepare_model_for_kbit_training
-            and self.cfg.adapter in ["lora", "qlora"]
+            and self.plugin_manager.is_lora_like(self.cfg.adapter)
             and (self.cfg.load_in_8bit or self.cfg.load_in_4bit)
         ):
             LOG.info("converting PEFT model w/ prepare_model_for_kbit_training")
             self.model = prepare_model_for_kbit_training(
-                self.model, use_gradient_checkpointing=self.cfg.gradient_checkpointing
+                self.model,
+                use_gradient_checkpointing=hf_checkpointing_enabled(self.cfg),
             )
 
     def _convert_embedding_modules_dtype(

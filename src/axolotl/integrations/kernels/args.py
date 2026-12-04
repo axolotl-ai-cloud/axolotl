@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, model_validator
 
 from axolotl.utils.logging import get_logger
@@ -5,18 +7,30 @@ from axolotl.utils.logging import get_logger
 LOG = get_logger(__name__)
 
 
-# deep_ep[_*] are EP-plugin composites, passed through when expert_parallel_size > 1.
 _BUILTIN_EXPERTS_IMPLS = {"eager", "batched_mm", "grouped_mm"}
 _KERNEL_EXPERTS_IMPLS = {"scattermoe", "sonicmoe"}
-_EP_EXPERTS_IMPLS = {
-    "deep_ep",
-    "deep_ep_grouped_mm",
-    "deep_ep_scattermoe",
-    "deep_ep_sonicmoe",
-}
-_VALID_EXPERTS_IMPLS = (
-    _BUILTIN_EXPERTS_IMPLS | _KERNEL_EXPERTS_IMPLS | _EP_EXPERTS_IMPLS
-)
+_EP_EXPERTS_IMPLS = {"expert_parallel"}
+
+
+def _valid_experts_impls() -> set[str]:
+    from axolotl.integrations.expert_parallel.plugin import (
+        DEPRECATED_EXPERTS_IMPLEMENTATIONS,
+    )
+
+    return (
+        _BUILTIN_EXPERTS_IMPLS
+        | _KERNEL_EXPERTS_IMPLS
+        | _EP_EXPERTS_IMPLS
+        | set(DEPRECATED_EXPERTS_IMPLEMENTATIONS)
+    )
+
+
+def _registered_experts_impls() -> set[str]:
+    try:
+        from transformers.integrations.moe import ALL_EXPERTS_FUNCTIONS
+    except ImportError:
+        return set()
+    return set(ALL_EXPERTS_FUNCTIONS.keys())
 
 
 class KernelsArgs(BaseModel):
@@ -42,9 +56,87 @@ class KernelsArgs(BaseModel):
     # False to force the chunked path (bounds the per-pass transient for large-expert MoEs / tiny GPUs).
     moe_bnb_fast: bool | None = None
 
+    # JSON file of Triton autotune winners (kernel, shape key, chosen tile). When it exists and
+    # was measured on this GPU model, the kernels' autotune caches are seeded from it before the
+    # first forward, so no training step benchmarks configs (and EP ranks stay in lockstep). It is
+    # rewritten at every checkpoint and at train end with the merged winners of all ranks, with
+    # each measured key's per-config timings. With use_sonicmoe, the quack winners are written
+    # next to it as <stem>.quack.json.
+    autotune_cache_path: str | None = None
+    # Pin or narrow autotune search spaces per kernel: a list of
+    # {kernel, backend?, gpu?, match?, configs | allow} entries; backend is triton (default) or
+    # quack (SonicMoE), and quack entries match on argument values, shapes and dims and can
+    # filter candidates by field value with allow (see the kernels README). One config = no
+    # benchmarking for a matched key; several = a short search.
+    autotune_profiles: list[dict] | None = None
+    # Narrow a kernel's autotune search for a new size bucket to configs within this many
+    # parameter changes of its winner for the same shape (1 = one of BLOCK_M/N/K, warps, stages;
+    # 2 = pairs). Only applies once that kernel has a measured or seeded winner.
+    autotune_neighborhood: int | None = None
+    # SonicMoE: round the routed row/pair dims of quack's autotune key for grouped GEMMs up to a
+    # power of two, so one sweep serves every count in a bucket ("pow2", the default with
+    # use_sonicmoe), drop them so one sweep per weight shape serves every token count ("shape"), or
+    # key on exact shapes ("none"). A reused winner is checked against quack's
+    # validity pruning for the actual call; a rejected one tunes that exact shape instead.
+    quack_autotune_key_buckets: Literal["pow2", "shape", "none"] | None = None
+    # SonicMoE: false = never benchmark quack configs; each GEMM key gets one config from a fixed
+    # per-kernel rule (by output width and reduction size; autotune_profiles still decide when they
+    # match), so a new shape costs at most a compile. Default true (sweep).
+    quack_autotune: bool | None = None
+    # SonicMoE on B200: sweep only the configs measured best for each grouped GEMM (1-5 instead
+    # of 74-76; quack_default_profiles.py) for every quack kernel autotune_profiles leaves
+    # unprofiled. Default true; false = full sweeps. No effect with quack_autotune: false.
+    quack_autotune_default_profiles: bool | None = None
+    # grouped-expert backward base-dX precision: True = fp8-read (fast, ~2% grad err; sm120-only
+    # default) | False = bf16-dequant (more accurate). None = arch default.
+    moe_fp8_dx: bool | None = None
+
+    # transposed-Marlin backward dX (marlin backend): run dX as a W4A16 grouped GEMM on a
+    # requantized W^T pack built once at load. ~3-6x faster dX (~2x the expert layer at
+    # DeepSeek-scale experts) at ~9% fixed weight-requant error. OPT-IN (None defaults to False):
+    # packs are GPU-resident, ~doubling expert weight residency — a VRAM cost that GROWS with
+    # model size.
+    moe_marlin_dx: bool | None = None
+
+    # opt-in full-grid Triton autotune for the scattermoe kernels: benchmarks each new shape on
+    # first hit (single-process runs only — benchmarking under collectives desyncs ranks) and
+    # reports winners to telemetry. Default off = deterministic pruned configs (zero overhead).
+    moe_kernel_autotune: bool | None = None
+
+    # fuse the gated activation (SwiGLU / GeGLU) into the gate_up LoRA-B GEMM epilogue,
+    # eliminating the separate activation pass's [Mt, 2I] read. OPT-IN; memory-neutral.
+    moe_swiglu_epilogue: bool | None = None
+
     # --- legacy / low-level flags (kept for backwards compatibility) -------------------------
     use_scattermoe: bool | None = None
     use_sonicmoe: bool | None = None
+    # SonicMoE under expert parallelism pads each rank's received tokens so quack's autotuner sees
+    # few distinct shapes. "pow2" (default): the next power of two. "highwater": the largest count
+    # seen so far times sonicmoe_ep_row_padding_headroom (default 1.03), rounded up to
+    # sonicmoe_ep_row_padding_granule tokens (default 4096), tracked separately for training and
+    # eval. pow2 can pad a rank's typical receive by half again (see the kernels README).
+    sonicmoe_ep_row_padding: Literal["pow2", "highwater"] | None = None
+    sonicmoe_ep_row_padding_granule: int | None = None
+    sonicmoe_ep_row_padding_headroom: float | None = None
+    # Hand the bf16 SonicMoE EP kernel only the (token, local expert) pairs instead of the
+    # tokens x top_k grid of mostly remote-slot sentinels, which shrinks its expert buffers about
+    # top_k / (local experts hit per token) times. The pair count is padded high-water style to
+    # sonicmoe_ep_pair_padding_granule pairs (default 32768) with the row-padding headroom.
+    sonicmoe_ep_compact_routing: bool | None = None
+    sonicmoe_ep_pair_padding_granule: int | None = None
+    # Start the training padding marks at the per-rank token cap (sequence_len x micro_batch_size x
+    # expert_parallel_size / context_parallel_size) instead of zero, so the first step pads every MoE layer to one size
+    # rather than producing a quack shape per layer. With sonicmoe_ep_compact_routing, also start
+    # the pair mark at sonicmoe_ep_pair_seed_factor x the average pairs per rank (cap x top_k /
+    # expert_parallel_size); routing imbalance puts the busiest rank well above the average (about
+    # 2.75x on Beam at EP=8). Unset factor: only the token mark is seeded. Marks still grow.
+    sonicmoe_ep_padding_seed: bool | None = None
+    sonicmoe_ep_pair_seed_factor: float | None = None
+    # bf16 SonicMoE expert LoRA without building W + scaling * B @ A: the frozen base stays in
+    # sonic-moe's fused GEMMs, the LoRA enters them as a low-rank addend, and the LoRA grads come
+    # from rank-r GEMMs (no full-rank expert weight gradient). Falls back to materializing, with
+    # a warning, for trainable base weights, expert bias, non-GLU activations or non-bf16 experts.
+    sonicmoe_lora_split: bool | None = None
     # Fused Triton training kernels for DeepSeek-V4 (attention / RoPE / mHC).
     use_dsv4_kernels: bool | None = None
     # GLM-5.2 (glm_moe_dsa) DSA fused attention: MLA-absorption head-batched sparse-gather attn
@@ -65,11 +157,29 @@ class KernelsArgs(BaseModel):
     # Fallback: cast ALL residual fp32 params (incl. keep_in_fp32 mHC/norms) to the compute
     # dtype for the fused kernels, instead of preserving keep_in_fp32 in fp32.
     dsv4_bf16_all: bool | None = None
-    # Grouped fp4 MoE experts path (variable-M contiguous-grouped, base-fp4 GEMM + LoRA): off by
-    # default (existing fused/chunked paths unchanged). "nvfp4" = fp4 act x fp4 weight (fastest,
-    # lossy acts); "fp8" = fp8 act x mxfp4 weight (accurate). Auto-dispatches the base GEMM:
-    # DeepGEMM (sm90/sm100) -> CUTLASS grouped (sm120) -> chunked-dequant fallback.
+    # Grouped MoE-expert path (variable-M contiguous-grouped base GEMM + LoRA) under use_scattermoe:
+    #   "auto" (default) — run the routed experts in the format they load in, read from the
+    #                 checkpoint's safetensors headers / quantization_config before load: NVFP4 ->
+    #                 "nvfp4", 128x128 block-FP8 -> "fp8_block", anything else -> no grouped mode.
+    #   "nvfp4"     — 4-bit NVFP4 experts. Base GEMM: Marlin / CUTLASS (sm120) / DeepGEMM (sm100).
+    #   "fp8_block" — native 128x128 block-fp8 experts, no requant. Base GEMM: DeepGEMM fp8xfp8
+    #                 (sm90/sm100) / blockfp8_triton (any CUDA) / Marlin W8A16 (opt-in).
+    #   "mxfp8"     — OCP-MX fp8 experts (e4m3 + e8m0 per-32-block scale), requantized at load.
+    #   "none"      — no grouped mode.
+    # An explicit mode is checked against the detected format: a lossy requant (block-FP8 ->
+    # nvfp4 / mxfp8, bf16 -> mxfp8) needs moe_grouped_requant: true; a mode the experts can't run
+    # in is an error. Model-agnostic (DSV4, GLM, Gemma4, Mistral-Large-4, ...).
+    moe_grouped_mode: str | None = None
+    # Accept the fidelity cost of an explicit moe_grouped_mode that requantizes the experts.
+    moe_grouped_requant: bool | None = None
+    # Deprecated alias for moe_grouped_mode (pre-dates the rename; canonicalized in
+    # check_moe_grouped_mode). The 'fp4' name is a misnomer now that 'fp8_block' is a valid mode.
     dsv4_fp4_grouped_mode: str | None = None
+    # Grouped-expert requant (mxfp8 / nvfp4): rank0-only for FSDP2 cpu_ram_efficient_loading. None
+    # (auto) = engage iff fsdp_config.cpu_ram_efficient_loading (non-rank-0 experts on meta -> emit
+    # meta placeholders, FSDP2 broadcasts rank-0's). Forced off under Expert Parallelism (each rank
+    # owns a different expert slice). True/False force it.
+    moe_rank0_requant: bool | None = None
     # Gemma-4 frankenstein: fp8-quantize non-expert linears in-place after loading (per-channel
     # e4m3, dequant-in-forward).  Experts remain NVFP4Tensor.  ~2 GB resident savings.
     gemma4_fp8_nonexpert: bool | None = None
@@ -89,38 +199,111 @@ class KernelsArgs(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
+    def check_quack_autotune(cls, data):
+        data = cls._canonicalize_expert_backend(data)
+        buckets = data.get("quack_autotune_key_buckets")
+        if buckets is not None and buckets not in ("pow2", "shape", "none"):
+            raise ValueError(
+                "quack_autotune_key_buckets must be 'pow2', 'shape' or 'none'"
+            )
+        tune = data.get("quack_autotune")
+        defaults = data.get("quack_autotune_default_profiles")
+        for name, value in (
+            ("quack_autotune", tune),
+            ("quack_autotune_default_profiles", defaults),
+        ):
+            if value is not None and not isinstance(value, bool):
+                raise ValueError(f"{name} must be true or false")
+        set_any = buckets is not None or tune is not None or defaults is not None
+        if set_any and not data.get("use_sonicmoe"):
+            raise ValueError(
+                "quack_autotune, quack_autotune_key_buckets and "
+                "quack_autotune_default_profiles only apply with use_sonicmoe"
+            )
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_sonicmoe_ep_row_padding(cls, data):
+        granule = data.get("sonicmoe_ep_row_padding_granule")
+        headroom = data.get("sonicmoe_ep_row_padding_headroom")
+        if granule is not None and granule < 1:
+            raise ValueError("sonicmoe_ep_row_padding_granule must be at least 1")
+        if headroom is not None and headroom < 1:
+            raise ValueError("sonicmoe_ep_row_padding_headroom must be at least 1.0")
+        highwater = data.get("sonicmoe_ep_row_padding") == "highwater"
+        compact = bool(data.get("sonicmoe_ep_compact_routing"))
+        if granule is not None and not highwater:
+            LOG.warning(
+                "sonicmoe_ep_row_padding_granule only applies with "
+                "sonicmoe_ep_row_padding: highwater"
+            )
+        if headroom is not None and not (highwater or compact):
+            LOG.warning(
+                "sonicmoe_ep_row_padding_headroom only applies with "
+                "sonicmoe_ep_row_padding: highwater or sonicmoe_ep_compact_routing"
+            )
+        pair_granule = data.get("sonicmoe_ep_pair_padding_granule")
+        if pair_granule is not None and pair_granule < 1:
+            raise ValueError("sonicmoe_ep_pair_padding_granule must be at least 1")
+        if pair_granule is not None and not compact:
+            LOG.warning(
+                "sonicmoe_ep_pair_padding_granule only applies with "
+                "sonicmoe_ep_compact_routing: true"
+            )
+        factor = data.get("sonicmoe_ep_pair_seed_factor")
+        if factor is not None and factor <= 0:
+            raise ValueError("sonicmoe_ep_pair_seed_factor must be positive")
+        if data.get("sonicmoe_ep_padding_seed") and not (highwater or compact):
+            LOG.warning(
+                "sonicmoe_ep_padding_seed only applies with "
+                "sonicmoe_ep_row_padding: highwater or sonicmoe_ep_compact_routing"
+            )
+        if factor is not None and not (
+            data.get("sonicmoe_ep_padding_seed") and compact
+        ):
+            LOG.warning(
+                "sonicmoe_ep_pair_seed_factor only applies with sonicmoe_ep_padding_seed "
+                "and sonicmoe_ep_compact_routing"
+            )
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
     def check_nvfp4_merge_aware(cls, data):
         data = cls._canonicalize_expert_backend(data)
         start = data.get("nvfp4_merge_aware_start_step")
-        if not data.get("nvfp4_merge_aware"):
-            if start is not None:
-                raise ValueError(
-                    "nvfp4_merge_aware_start_step requires nvfp4_merge_aware: true"
-                )
+        if data.get("nvfp4_merge_aware") is False and start is not None:
+            LOG.warning(
+                "NVFP4 MERGE WARNING: ignoring nvfp4_merge_aware_start_step because "
+                "merge-aware training is explicitly disabled. NVFP4 merging may "
+                "round away the learned adapter update."
+            )
+            data["nvfp4_merge_aware_start_step"] = None
             return data
-        if not data.get("use_sonicmoe"):
+        if data.get("use_sonicmoe") and data.get("quantize_moe_experts"):
             raise ValueError(
-                "nvfp4_merge_aware requires the sonicmoe expert backend "
-                "(expert_backend: sonicmoe)"
+                "use_sonicmoe has no bitsandbytes expert path: quantize_moe_experts "
+                "(NF4/int8 experts) needs the ScatterMoE backend (use_scattermoe: true)."
             )
-        if data.get("adapter") != "lora":
+        if data.get("nvfp4_merge_aware") and data.get("use_scattermoe"):
             raise ValueError(
-                "nvfp4_merge_aware requires a LoRA adapter (adapter: lora); it snaps "
-                "the LoRA delta to the NVFP4 grid of the frozen base"
+                "nvfp4_merge_aware requires the SonicMoE expert backend (use_sonicmoe: "
+                "true); ScatterMoE has no merge-aware forward and would silently train "
+                "ordinary LoRA that the NVFP4 merge then rounds away."
             )
-        fused = [
-            k
-            for k in ("lora_mlp_kernel", "lora_qkv_kernel", "lora_o_kernel")
-            if data.get(k) is True
-        ]
-        if fused:
-            raise ValueError(
-                f"nvfp4_merge_aware is incompatible with {', '.join(fused)}: the fused "
-                "LoRA kernels compute the projections without calling lora.Linear."
-                "forward, so NVFP4 non-expert linears train un-snapped and the merge "
-                "identity is silently void. Remove the lora_*_kernel flags (they are "
-                "not auto-enabled when nvfp4_merge_aware is on)."
+        if data.get("nvfp4_merge_aware") and data.get("adapter") not in (
+            "lora",
+            "multilora",
+        ):
+            LOG.warning(
+                "NVFP4 MERGE WARNING: merge-aware training requires a LoRA adapter; "
+                "disabling nvfp4_merge_aware for this configuration."
             )
+            data["nvfp4_merge_aware"] = False
+            data["nvfp4_merge_aware_start_step"] = None
+            return data
+        # Backend support is resolved after detecting the checkpoint's quantization format.
         if start is not None:
             bad = ValueError(
                 "nvfp4_merge_aware_start_step must be an int >= 0 (absolute step) or "
@@ -134,23 +317,74 @@ class KernelsArgs(BaseModel):
                 raise bad
         return data
 
+    # Mistral-Large-4 fused, quantization-dispatching LoRA for the MLA attention projections
+    # (q_proj/kv_a_proj_with_mqa/kv_b_proj/o_proj): bf16 / nf4 / fp8-dequant via the shared LoRA_O
+    # kernel, native blockwise-fp8 on the large projections, low-bit (nvfp4/mx) by transient
+    # dequant. None = on for a LoRA run on a block-FP8 / bf16 checkpoint, off on the modelopt
+    # NVFP4 checkpoint and under an activation_checkpointing.selective that saves matmul outputs.
+    mistral_large4_attn_lora_kernel: bool | None = None
+    # Use the native blockwise-fp8 GEMM (vs dequant) on q_proj/kv_b_proj/o_proj when the base is
+    # fp8. Default on (DeepGEMM sm90/sm100, Triton sm120).
+    mistral_large4_attn_native_fp8: bool | None = None
+    # Optionally quantize the frozen MLA attention bases (post-PEFT-wrap) to a low-bit format so the
+    # fused attention-LoRA kernel runs the 4-/8-bit path: none (default) | nvfp4 | mxfp4 | mxfp8.
+    mistral_large4_attn_quantization: (
+        Literal["none", "nvfp4", "mxfp4", "mxfp8"] | None
+    ) = None
+
     @model_validator(mode="before")
     @classmethod
-    def check_dsv4_fp4_grouped_mode(cls, data):
-        mode = data.get("dsv4_fp4_grouped_mode")
+    def check_mistral_large4_attn_quantization(cls, data):
+        quant = data.get("mistral_large4_attn_quantization")
+        if isinstance(quant, str):
+            data["mistral_large4_attn_quantization"] = quant.lower()
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_moe_grouped_mode(cls, data):
+        # Canonicalize the deprecated dsv4_fp4_grouped_mode -> moe_grouped_mode ('fp4' is a misnomer
+        # now that 'fp8_block' is a valid mode).
+        legacy = data.get("dsv4_fp4_grouped_mode")
+        if legacy is not None and data.get("moe_grouped_mode") is None:
+            data["moe_grouped_mode"] = legacy
+            LOG.warning(
+                "dsv4_fp4_grouped_mode is deprecated; use moe_grouped_mode (auto | nvfp4 | "
+                "fp8_block | mxfp8 | none)."
+            )
+        mode = data.get("moe_grouped_mode")
         if mode is None:
             return data
+        if mode is False:
+            data["moe_grouped_mode"] = mode = "none"
         m = str(mode).lower()
         if m == "fp8":
-            # Documented historically but never implemented in the training path
-            # (grouped_fp4_available/_train_backend only support 'nvfp4'). Reject loudly rather
-            # than silently no-op.
+            # 'fp8' (per-token fp8-act x mxfp4-weight) was documented historically but never
+            # implemented; use 'fp8_block' for native block-fp8 (weight kept fp8, no requant).
             raise ValueError(
-                "dsv4_fp4_grouped_mode='fp8' is not implemented for training (only 'nvfp4' is "
-                "supported). Use 'nvfp4' or omit dsv4_fp4_grouped_mode."
+                "moe_grouped_mode='fp8' is not implemented. Use 'nvfp4' (requant fp8->nvfp4), "
+                "'fp8_block' (native 128x128 block-fp8, no requant), or 'mxfp8' (OCP-MX fp8)."
             )
-        if m != "nvfp4":
-            raise ValueError(f"dsv4_fp4_grouped_mode must be 'nvfp4', got {mode!r}")
+        if m not in ("auto", "none", "nvfp4", "fp8_block", "mxfp8"):
+            raise ValueError(
+                "moe_grouped_mode must be 'auto', 'none', 'nvfp4', 'fp8_block', or 'mxfp8', "
+                f"got {mode!r}"
+            )
+        data["moe_grouped_mode"] = m
+        fsdp = data.get("fsdp_config") or {}
+        if (
+            m == "mxfp8"
+            and data.get("moe_rank0_requant") is False
+            and fsdp.get("cpu_ram_efficient_loading")
+            and int(data.get("expert_parallel_size") or 1) <= 1
+        ):
+            # non-rank-0 experts load on meta; their e8m0 scales are non-persistent buffers FSDP
+            # doesn't broadcast, so only the rank0-only requant (which broadcasts them) fills them
+            raise ValueError(
+                "moe_grouped_mode: mxfp8 with fsdp_config.cpu_ram_efficient_loading needs the "
+                "rank0-only requant to broadcast the e8m0 expert scales; drop "
+                "moe_rank0_requant: false."
+            )
         return data
 
     @model_validator(mode="before")
@@ -192,6 +426,7 @@ class KernelsArgs(BaseModel):
         regardless of validator ordering). Idempotent: every consumer below calls this first because
         pydantic runs same-mode validators in REVERSE definition order, so the before-validator alone
         would run AFTER its consumers and they'd never see its writes."""
+        data = KernelsArgs._flag_deprecated_kernel_composite(data)
         eb = data.get("expert_backend")
         if eb is None:
             return data
@@ -219,6 +454,27 @@ class KernelsArgs(BaseModel):
             data["use_sonicmoe"] = True
         return data
 
+    @staticmethod
+    def _flag_deprecated_kernel_composite(data):
+        """A deprecated ``*_scattermoe`` / ``*_sonicmoe`` EP composite selects its kernel through the
+        ``use_*`` flag, so the kernels plugin registers and configures it."""
+        from axolotl.integrations.expert_parallel.plugin import (
+            DEPRECATED_EXPERTS_IMPLEMENTATIONS,
+            KERNEL_IMPLEMENTATION_FLAGS,
+        )
+
+        local = DEPRECATED_EXPERTS_IMPLEMENTATIONS.get(
+            data.get("experts_implementation")
+        )
+        flag = KERNEL_IMPLEMENTATION_FLAGS.get(local)
+        if (
+            flag
+            and data.get("expert_backend") is None
+            and not any(data.get(f) for f in KERNEL_IMPLEMENTATION_FLAGS.values())
+        ):
+            data[flag] = True
+        return data
+
     @model_validator(mode="before")
     @classmethod
     def normalize_expert_backend(cls, data):
@@ -244,11 +500,14 @@ class KernelsArgs(BaseModel):
             raise ValueError(
                 f"moe_grouped_backend must be one of {sorted(valid)}, got {backend!r}"
             )
-        # The override only takes effect once the grouped NVFP4 MoE path is enabled.
-        if not data.get("dsv4_fp4_grouped_mode"):
+        # The override only takes effect on the scattermoe grouped expert path.
+        if not data.get("use_scattermoe") or data.get("moe_grouped_mode") in (
+            False,
+            "none",
+        ):
             LOG.warning(
-                "moe_grouped_backend=%r has no effect unless the grouped NVFP4 MoE path is enabled "
-                "(set dsv4_fp4_grouped_mode: nvfp4).",
+                "moe_grouped_backend=%r has no effect without the scattermoe grouped expert path "
+                "(use_scattermoe with moe_grouped_mode other than none).",
                 backend,
             )
         return data
@@ -285,7 +544,9 @@ class KernelsArgs(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def check_use_kernels(cls, data):
-        if data.get("use_kernels") is not True:
+        """Default `use_kernels` on, honoring an explicit opt-out: the experts backend is
+        registered independently of kernelize, whose hub-kernel swap can shadow it."""
+        if data.get("use_kernels") is None:
             LOG.warning(
                 "`use_kernels` must be set to True to use this. Automatically setting it to True."
             )
@@ -331,6 +592,10 @@ class KernelsArgs(BaseModel):
     def check_experts_implementation(cls, data):
         """Auto-select impl from kernel flags; reject mismatched/unknown values."""
         data = cls._canonicalize_expert_backend(data)
+        from axolotl.integrations.expert_parallel.plugin import (
+            NO_BACKWARD_EXPERTS_IMPLEMENTATIONS,
+        )
+
         experts_implementation = data.get("experts_implementation")
         use_scattermoe = bool(data.get("use_scattermoe"))
         use_sonicmoe = bool(data.get("use_sonicmoe"))
@@ -358,10 +623,22 @@ class KernelsArgs(BaseModel):
                 "Automatically setting to 'eager'."
             )
             data["experts_implementation"] = "eager"
-        elif experts_implementation not in _VALID_EXPERTS_IMPLS:
+        elif experts_implementation in NO_BACKWARD_EXPERTS_IMPLEMENTATIONS:
+            raise ValueError(
+                f"`experts_implementation={experts_implementation!r}` has no backward pass in "
+                "transformers (expert weights would silently not train). Use grouped_mm, "
+                "batched_mm, eager, use_scattermoe or use_sonicmoe."
+            )
+        elif (
+            data.get("expert_parallel_size") or 1
+        ) > 1 or experts_implementation in _registered_experts_impls():
+            # under EP the plugin checks the name against ALL_EXPERTS_FUNCTIONS at model load,
+            # after user registrations have run
+            pass
+        elif experts_implementation not in (valid := _valid_experts_impls()):
             LOG.warning(
                 f"`experts_implementation={experts_implementation!r}` is not recognized. "
-                f"Valid options: {sorted(_VALID_EXPERTS_IMPLS)}. "
+                f"Valid options: {sorted(valid)}. "
                 f"Automatically setting to 'eager'."
             )
             data["experts_implementation"] = "eager"

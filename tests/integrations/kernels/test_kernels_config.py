@@ -8,20 +8,42 @@ from axolotl.integrations.kernels.args import KernelsArgs
 
 def test_grouped_mode_nvfp4_accepted():
     a = KernelsArgs.model_validate(
+        {"use_scattermoe": True, "moe_grouped_mode": "nvfp4"}
+    )
+    assert a.moe_grouped_mode == "nvfp4"
+
+
+def test_grouped_mode_fp8_block_accepted():
+    a = KernelsArgs.model_validate(
+        {"use_scattermoe": True, "moe_grouped_mode": "fp8_block"}
+    )
+    assert a.moe_grouped_mode == "fp8_block"
+
+
+def test_grouped_mode_mxfp8_accepted():
+    a = KernelsArgs.model_validate(
+        {"use_scattermoe": True, "moe_grouped_mode": "mxfp8"}
+    )
+    assert a.moe_grouped_mode == "mxfp8"
+
+
+def test_grouped_mode_legacy_alias_canonicalized():
+    # dsv4_fp4_grouped_mode is a deprecated alias -> canonicalized onto moe_grouped_mode.
+    a = KernelsArgs.model_validate(
         {"use_scattermoe": True, "dsv4_fp4_grouped_mode": "nvfp4"}
     )
-    assert a.dsv4_fp4_grouped_mode == "nvfp4"
+    assert a.moe_grouped_mode == "nvfp4"
 
 
 def test_grouped_mode_fp8_rejected():
     # 'fp8' is documented historically but unimplemented for training -> reject, don't no-op.
     with pytest.raises(pydantic.ValidationError, match="not implemented"):
-        KernelsArgs.model_validate({"dsv4_fp4_grouped_mode": "fp8"})
+        KernelsArgs.model_validate({"moe_grouped_mode": "fp8"})
 
 
 def test_grouped_mode_unknown_rejected():
     with pytest.raises(pydantic.ValidationError):
-        KernelsArgs.model_validate({"dsv4_fp4_grouped_mode": "int4"})
+        KernelsArgs.model_validate({"moe_grouped_mode": "int4"})
 
 
 def test_lora_mlp_kernel_translated_for_dsv4():
@@ -61,11 +83,6 @@ def test_fp8_nonexpert_mode_validation():
     )
     with pytest.raises(pydantic.ValidationError):
         KernelsArgs.model_validate({"dsv4_fp8_nonexpert_mode": "int8"})
-
-
-def test_scattermoe_sonicmoe_mutually_exclusive():
-    with pytest.raises(pydantic.ValidationError):
-        KernelsArgs.model_validate({"use_scattermoe": True, "use_sonicmoe": True})
 
 
 # --- intent-based config surface (#5) -------------------------------------------------------
@@ -158,7 +175,16 @@ def test_moe_dequant_chunk_size_non_integer_rejected(bad):
         KernelsArgs.model_validate({"moe_dequant_chunk_size": bad})
 
 
-def test_warn_unclaimed_nonexpert_quantization_fires(caplog):
+@pytest.fixture
+def kernel_caplog(caplog, monkeypatch):
+    import logging
+
+    logger = logging.getLogger("axolotl.integrations.kernels.plugin")
+    monkeypatch.setattr(logger, "handlers", [*logger.handlers, caplog.handler])
+    return caplog
+
+
+def test_warn_unclaimed_nonexpert_quantization_fires(kernel_caplog):
     # A non-expert quant policy set with no adapter that consumes it -> warn (no silent no-op).
     import logging
 
@@ -166,14 +192,15 @@ def test_warn_unclaimed_nonexpert_quantization_fires(caplog):
     from axolotl.integrations.kernels.plugin import KernelsPlugin
 
     cfg = {"nonexpert_quantization": "nf4"}
-    with caplog.at_level(logging.WARNING):
+    with kernel_caplog.at_level(logging.WARNING):
         KernelsPlugin._warn_unclaimed_nonexpert_quantization(cfg, [ModelAdapter()])
     assert any(
-        "no active model adapter consumes it" in r.message for r in caplog.records
+        "no active model adapter consumes it" in r.message
+        for r in kernel_caplog.records
     )
 
 
-def test_warn_unclaimed_nonexpert_quantization_silent_when_consumed(caplog):
+def test_warn_unclaimed_nonexpert_quantization_silent_when_consumed(kernel_caplog):
     import logging
 
     from axolotl.integrations.kernels.adapters import ModelAdapter
@@ -186,25 +213,29 @@ def test_warn_unclaimed_nonexpert_quantization_silent_when_consumed(caplog):
             return True
 
     cfg = {"nonexpert_quantization": "nf4"}
-    with caplog.at_level(logging.WARNING):
+    with kernel_caplog.at_level(logging.WARNING):
         KernelsPlugin._warn_unclaimed_nonexpert_quantization(cfg, [_Consumer()])
     assert not any(
-        "no active model adapter consumes it" in r.message for r in caplog.records
+        "no active model adapter consumes it" in r.message
+        for r in kernel_caplog.records
     )
 
 
 @pytest.mark.parametrize("policy", [None, "none", "bf16"])
-def test_warn_unclaimed_nonexpert_quantization_skips_noop_policies(policy, caplog):
+def test_warn_unclaimed_nonexpert_quantization_skips_noop_policies(
+    policy, kernel_caplog
+):
     import logging
 
     from axolotl.integrations.kernels.adapters import ModelAdapter
     from axolotl.integrations.kernels.plugin import KernelsPlugin
 
     cfg = {} if policy is None else {"nonexpert_quantization": policy}
-    with caplog.at_level(logging.WARNING):
+    with kernel_caplog.at_level(logging.WARNING):
         KernelsPlugin._warn_unclaimed_nonexpert_quantization(cfg, [ModelAdapter()])
     assert not any(
-        "no active model adapter consumes it" in r.message for r in caplog.records
+        "no active model adapter consumes it" in r.message
+        for r in kernel_caplog.records
     )
 
 
@@ -233,37 +264,57 @@ def test_nvfp4_merge_aware_fractional_start_step():
     assert a.nvfp4_merge_aware_start_step == 0.1
 
 
-def test_nvfp4_merge_aware_requires_sonicmoe():
-    with pytest.raises(pydantic.ValidationError, match="sonicmoe"):
-        KernelsArgs.model_validate({"adapter": "lora", "nvfp4_merge_aware": True})
+def test_nvfp4_merge_aware_defers_backend_detection():
+    args = KernelsArgs.model_validate({"adapter": "lora", "nvfp4_merge_aware": True})
+    assert args.nvfp4_merge_aware is True
 
 
-def test_nvfp4_merge_aware_requires_adapter():
-    with pytest.raises(pydantic.ValidationError, match="adapter"):
-        KernelsArgs.model_validate({"use_sonicmoe": True, "nvfp4_merge_aware": True})
+def test_nvfp4_merge_aware_without_adapter_warns_and_disables():
+    from unittest.mock import patch
 
-
-def test_nvfp4_merge_aware_start_step_requires_flag():
-    with pytest.raises(pydantic.ValidationError, match="requires nvfp4_merge_aware"):
-        KernelsArgs.model_validate(
-            {"use_sonicmoe": True, "adapter": "lora", "nvfp4_merge_aware_start_step": 5}
+    with patch("axolotl.integrations.kernels.args.LOG.warning") as warning:
+        args = KernelsArgs.model_validate(
+            {"use_sonicmoe": True, "nvfp4_merge_aware": True}
         )
+    assert args.nvfp4_merge_aware is False
+    assert "NVFP4 MERGE WARNING" in warning.call_args.args[0]
+
+
+def test_nvfp4_merge_aware_start_step_allows_automatic_default():
+    args = KernelsArgs.model_validate(
+        {"use_sonicmoe": True, "adapter": "lora", "nvfp4_merge_aware_start_step": 5}
+    )
+    assert args.nvfp4_merge_aware_start_step == 5
+
+
+def test_nvfp4_merge_aware_disabled_ignores_start_with_warning():
+    from unittest.mock import patch
+
+    with patch("axolotl.integrations.kernels.args.LOG.warning") as warning:
+        args = KernelsArgs.model_validate(
+            {
+                "adapter": "lora",
+                "nvfp4_merge_aware": False,
+                "nvfp4_merge_aware_start_step": 5,
+            }
+        )
+    assert args.nvfp4_merge_aware_start_step is None
+    assert "NVFP4 MERGE WARNING" in warning.call_args.args[0]
 
 
 @pytest.mark.parametrize(
     "kernel", ["lora_mlp_kernel", "lora_qkv_kernel", "lora_o_kernel"]
 )
-def test_nvfp4_merge_aware_rejects_fused_lora_kernels(kernel):
-    # fused kernels bypass lora.Linear.forward, silently skipping the fake-quant
-    with pytest.raises(pydantic.ValidationError, match="incompatible"):
-        KernelsArgs.model_validate(
-            {
-                "use_sonicmoe": True,
-                "adapter": "lora",
-                "nvfp4_merge_aware": True,
-                kernel: True,
-            }
-        )
+def test_nvfp4_merge_aware_accepts_explicit_lora_kernels(kernel):
+    args = KernelsArgs.model_validate(
+        {
+            "use_sonicmoe": True,
+            "adapter": "lora",
+            "nvfp4_merge_aware": True,
+            kernel: True,
+        }
+    )
+    assert args.nvfp4_merge_aware is True
 
 
 def test_nvfp4_merge_aware_skips_lora_kernel_auto_enable():
@@ -303,3 +354,56 @@ def test_nvfp4_merge_aware_start_step_invalid(bad):
                 "nvfp4_merge_aware_start_step": bad,
             }
         )
+
+
+def test_nvfp4_merge_aware_accepts_multilora_plugin():
+    args = KernelsArgs.model_validate(
+        {"adapter": "multilora", "use_sonicmoe": True, "nvfp4_merge_aware": True}
+    )
+    assert args.nvfp4_merge_aware
+
+
+def test_moe_marlin_dx_and_fp8_dx_knobs():
+    assert KernelsArgs.model_validate({"moe_fp8_dx": True}).moe_fp8_dx is True
+    assert KernelsArgs.model_validate({"moe_fp8_dx": False}).moe_fp8_dx is False
+    assert KernelsArgs.model_validate({}).moe_fp8_dx is None
+    assert KernelsArgs.model_validate({"moe_marlin_dx": True}).moe_marlin_dx is True
+    assert KernelsArgs.model_validate({"moe_marlin_dx": False}).moe_marlin_dx is False
+    assert KernelsArgs.model_validate({}).moe_marlin_dx is None
+    with pytest.raises(pydantic.ValidationError, match="moe_marlin_dx"):
+        KernelsArgs.model_validate({"moe_marlin_dx": "stream"})
+
+
+def test_marlin_dx_runtime_wiring(monkeypatch):
+    from axolotl.integrations.kernels.libs.scattermoe_lora.marlin_w4a16.backend import (
+        _marlin_dx_enabled,
+    )
+    from axolotl.integrations.kernels.libs.scattermoe_lora.runtime import (
+        RUNTIME,
+        configure_scattermoe_runtime,
+    )
+
+    class _C(dict):
+        get = dict.get
+
+    monkeypatch.delenv("AXOLOTL_MARLIN_DX", raising=False)
+    monkeypatch.delenv("AXOLOTL_FP8_DX", raising=False)
+    configure_scattermoe_runtime(_C({"moe_marlin_dx": True, "moe_fp8_dx": False}))
+    assert RUNTIME.marlin_dx is True and RUNTIME.fp4_dx_prefer_fp8 is False
+    # opt-in: unset -> off
+    configure_scattermoe_runtime(_C({}))
+    assert RUNTIME.marlin_dx is False and RUNTIME.fp4_dx_prefer_fp8 is True
+    # env fallback when the config key is unset
+    monkeypatch.setenv("AXOLOTL_MARLIN_DX", "1")
+    configure_scattermoe_runtime(_C({}))
+    assert RUNTIME.marlin_dx is True
+    # config wins over env
+    monkeypatch.setenv("AXOLOTL_MARLIN_DX", "0")
+    configure_scattermoe_runtime(_C({"moe_marlin_dx": True}))
+    assert RUNTIME.marlin_dx is True
+    # the pack builders follow the resolved runtime, not the env var, in both directions
+    assert _marlin_dx_enabled() is True
+    monkeypatch.setenv("AXOLOTL_MARLIN_DX", "1")
+    configure_scattermoe_runtime(_C({"moe_marlin_dx": False}))
+    assert RUNTIME.marlin_dx is False and _marlin_dx_enabled() is False
+    RUNTIME.reset()

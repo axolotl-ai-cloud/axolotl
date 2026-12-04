@@ -1,5 +1,5 @@
 ---
-title: "RLHF (Beta)"
+title: "RLHF"
 description: "Reinforcement Learning from Human Feedback is a method whereby a language model is optimized from data using human feedback."
 back-to-top-navigation: true
 toc: true
@@ -20,15 +20,12 @@ feedback. Various methods include, but not limited to:
 - [Group Reward-Decoupled Policy Optimization (GDPO)](#gdpo)
 - [Energy-Based Fine-Tuning (EBFT)](#ebft) — see also the [EBFT guide](ebft.qmd) for detailed mode comparisons and configuration
 - [NeMo Gym Integration](#nemo-gym-integration)
+- [Multimodal (vision) datasets](#multimodal) for DPO, KTO and GRPO
 
 For help choosing between these methods, see [Choosing a Fine-Tuning Method](choosing_method.qmd).
 
 
 ## RLHF using Axolotl
-
-::: {.callout-important}
-This is a BETA feature and many features are not fully implemented. You are encouraged to open new PRs to improve the integration and functionality.
-:::
 
 We rely on the [TRL](https://github.com/huggingface/trl) library for implementations of various RL training methods, which we wrap around to expose in axolotl. Each method has their own supported ways of loading datasets and prompt formats.
 
@@ -50,6 +47,8 @@ datasets:
     split: train
     type: chatml
 ```
+
+DPO, IPO and KTO score tokens with TRL's fused LM head: per-token log-probabilities are computed in chunks straight from the hidden states, so the `[batch, seq, vocab]` logits are never built and every `dpo_loss_type` keeps it. Because the head bypasses the model's own forward, `cut_cross_entropy` and `liger_fused_linear_cross_entropy` are skipped for these trainers (they still apply to SFT), and a LoRA adapter on `lm_head` is rejected: list `lm_head` in `lora_modules_to_save` instead. `dpo_use_liger_kernel` is deprecated by TRL and now only applies Liger's layer kernels. Scoring needs Triton (Linux with CUDA, ROCm or XPU) for the fast path; other devices fall back to a PyTorch implementation.
 
 DPO supports the following types with the following dataset format:
 
@@ -376,9 +375,9 @@ datasets:
     type: llama3.ultra
     split: train
 
-gradient_checkpointing: true
-gradient_checkpointing_kwargs:
-  use_reentrant: true
+activation_checkpointing:
+  enabled: true
+  reentrant: true
 ```
 
 KTO supports the following types with the following dataset format:
@@ -525,7 +524,7 @@ Check out our [GRPO cookbook](https://github.com/axolotl-ai-cloud/grpo_code). Fo
 In the latest GRPO implementation, `vLLM` is used to significantly speedup trajectory generation during training. In this example, we're using 4 GPUs - 2 for training, and 2 for vLLM:
 
 ::: {.callout-important}
-Make sure you've installed the correct version of vLLM by including it as an extra when installing axolotl, e.g. `pip install axolotl[vllm]`.
+Make sure you've installed the correct version of vLLM by including it as an extra when installing axolotl, e.g. `pip install axolotl[vllm]`. This requires `vllm>=0.34.0`.
 :::
 
 ```yaml
@@ -729,24 +728,21 @@ For more information, see [GRPO docs](https://huggingface.co/docs/trl/v0.17.0/en
 
 #### Async GRPO
 
-Async GRPO overlaps vLLM generation with training by producing rollouts in a background thread. While the model trains on the current batch, the next batch is already being generated. This can significantly reduce wall-clock time per step.
+Async GRPO runs on TRL's `AsyncGRPOTrainer`: a rollout process generates and scores continuously against the vLLM server while the trainer consumes scored samples, dropping any more than `max_staleness` weight syncs old. Generation never waits for training, and the trainer never waits for the slowest completion of a batch.
 
 ```yaml
 trl:
-  use_data_producer: true     # Enable data producer protocol
   use_vllm: true
-  async_prefetch: true         # Generate rollouts in background thread
-  prefetch_depth: 1            # Number of rollouts to prefetch
-  vllm_sync_interval: 2        # Sync weights to vLLM every N steps
+  async_prefetch: true         # TRL's AsyncGRPOTrainer
+  weight_sync_steps: 1        # Sync weights to vLLM every N steps
+  max_staleness: 4             # Drop rollouts more than N syncs old
 ```
 
-::: {.callout-note}
-Because the background thread generates completions with slightly stale model weights, async GRPO uses importance sampling correction to account for the distribution shift. This is controlled by `vllm_importance_sampling_correction: true` (default when async is enabled).
-:::
+Axolotl adds zero-advantage filtering (`skip_zero_advantage_batches`), parallel reward processes (`reward_num_workers`), `reward_weights` / `multi_objective_aggregation` / `scale_rewards` / `mask_truncated_completions`, and a choice of loss: TRL's score centering (`loss_type: score_centering`, the default, as in TRL), TRL's clipped objective (`loss_type: dapo`), or per-token importance weights from the policy/sampler ratio, capped at `vllm_importance_sampling_cap` (`loss_type: cispo`), which learns faster than `dapo` and stays stable with LoRA or higher learning rates. Async GRPO needs a vLLM server, FSDP2 or DDP, conversational prompts, and no reference model (`beta: 0`). See [Async Training Features](grpo.qmd#sec-async) for details, and [Migrating from the data producer trainer](grpo.qmd#sec-data-producer-migration) for the options of axolotl's removed GRPO trainer.
 
 ##### vLLM LoRA Sync
 
-By default, weight sync to vLLM merges the LoRA adapter into the base model and broadcasts all parameters via NCCL. LoRA sync is a faster alternative that saves only the adapter weights to the filesystem and has vLLM load them natively using Punica kernels.
+By default, weight sync to vLLM merges the LoRA adapter into the base model and broadcasts all parameters via vLLM's native NCCL weight-transfer engine. LoRA sync is a faster alternative that saves only the adapter weights to the filesystem and has vLLM load them natively using Punica kernels. The adapter directory must be readable by the vLLM server; see [LoRA Sync](vllm_serving.qmd#sec-lora-sync).
 
 ```yaml
 adapter: lora
@@ -758,7 +754,7 @@ trl:
   vllm_lora_sync: true         # Enable native LoRA sync
 ```
 
-When `vllm_lora_sync: true` is set, axolotl automatically selects the LoRA-aware vLLM serve module. Start vLLM as usual:
+When `vllm_lora_sync: true` is set, `axolotl vllm-serve` starts vLLM with LoRA loading enabled (`--enable-lora`, `--max-lora-rank` from the largest of `lora_r` and `lora_rank_pattern`). Start vLLM as usual:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 axolotl vllm-serve config.yaml
@@ -773,72 +769,6 @@ CUDA_VISIBLE_DEVICES=1 axolotl train config.yaml
 ::: {.callout-tip}
 LoRA sync is especially beneficial with multi-GPU training (FSDP/DeepSpeed), where NCCL merge-sync can cause GPU contention with vLLM generation.
 :::
-
-##### Streaming Partial Batch
-
-Instead of scoring the entire batch at once, streaming mode scores one prompt group at a time. This enables finer-grained zero-advantage skipping and reduces peak memory usage during scoring.
-
-```yaml
-trl:
-  streaming_partial_batch: true
-```
-
-##### Importance Sampling Correction
-
-When using async prefetch, completions are generated from a slightly older version of the model. Importance sampling (IS) correction adjusts the policy gradient to account for this distribution shift.
-
-```yaml
-trl:
-  vllm_importance_sampling_correction: true   # Enable IS correction
-  importance_sampling_level: token             # 'token' or 'sequence'
-  off_policy_mask_threshold: 0.5              # Mask sequences with IS ratio below this
-```
-
-- `importance_sampling_level: token` applies per-token IS ratios (recommended with Liger kernel)
-- `importance_sampling_level: sequence` applies per-sequence IS ratios
-- `off_policy_mask_threshold` masks out sequences where the IS ratio indicates they are too far off-policy
-
-##### Replay Buffer
-
-The replay buffer caches rollout groups that had learning signal (non-zero reward variance) and uses them to replace zero-signal groups in later batches.
-
-```yaml
-trl:
-  replay_buffer_size: 100       # Max cached groups (0 = disabled)
-  replay_recompute_logps: true  # Recompute log-probs for replayed data (recommended)
-```
-
-::: {.callout-note}
-When `replay_recompute_logps: true` (default), old log-probabilities are recomputed using the current model weights. This fixes the IS mismatch that would otherwise occur when replaying stale data.
-:::
-
-##### Deferred Re-rolling
-
-Failed prompts (where the model produces zero reward for all generations) are buffered and re-injected into later batches when the model may be better equipped to solve them.
-
-```yaml
-trl:
-  reroll_start_fraction: 0.5    # Start re-rolling after 50% of training
-  reroll_max_groups: 1          # Max groups to replace per batch
-```
-
-##### Zero-Advantage Batch Skipping
-
-When all advantages in a micro-batch are zero (no learning signal), the forward/backward pass is skipped entirely. This is enabled by default and logged as `skipped_zero_adv_batches=1`.
-
-```yaml
-trl:
-  skip_zero_advantage_batches: true   # default
-```
-
-##### Parallel Reward Workers
-
-Reward functions that use `signal.alarm()` (e.g., `math_verify`) must run in the main thread. Parallel reward workers use subprocesses to work around this limitation while enabling concurrent reward computation.
-
-```yaml
-trl:
-  reward_num_workers: 4         # Number of subprocess workers (1 = no parallelism)
-```
 
 ##### Full Async GRPO Example
 
@@ -858,22 +788,15 @@ lora_target_linear: true
 
 rl: grpo
 trl:
-  use_data_producer: true
   use_vllm: true
   async_prefetch: true
-  prefetch_depth: 1
-  vllm_sync_interval: 2
+  weight_sync_steps: 1
   vllm_lora_sync: true
-  streaming_partial_batch: true
-  vllm_importance_sampling_correction: true
-  off_policy_mask_threshold: 0.5
-  importance_sampling_level: token
+  max_staleness: 4
   num_generations: 8
   max_completion_length: 512
   reward_funcs:
     - rewards.accuracy_reward
-  reroll_start_fraction: 0.5
-  replay_buffer_size: 100
   reward_num_workers: 4
   skip_zero_advantage_batches: true
 
@@ -887,7 +810,7 @@ micro_batch_size: 2
 max_steps: 500
 learning_rate: 1e-5
 bf16: true
-gradient_checkpointing: true
+activation_checkpointing: true
 ```
 
 ```bash
@@ -900,39 +823,25 @@ CUDA_VISIBLE_DEVICES=1 axolotl train config.yaml
 
 ##### Multi-GPU Async GRPO
 
-Async GRPO supports FSDP and DeepSpeed ZeRO-3 for multi-GPU training. vLLM runs on one GPU while training is distributed across the remaining GPUs.
-
-**FSDP:**
+Async GRPO trains with FSDP2 or DDP while vLLM runs on its own GPU. Rank 0 pulls samples from the rollout queue and the dataloader sends each rank one packed, attention-cost-balanced row.
 
 ```yaml
-fsdp:
-  - full_shard
-  - auto_wrap
+fsdp_version: 2
 fsdp_config:
-  fsdp_transformer_layer_cls_to_wrap: Qwen2DecoderLayer
-gradient_checkpointing_kwargs:
-  use_reentrant: false
-```
-
-**DeepSpeed ZeRO-3:**
-
-```yaml
-deepspeed: deepspeed_configs/zero3_bf16.json
-gradient_checkpointing_kwargs:
-  use_reentrant: true   # Required for ZeRO-3
+  auto_wrap_policy: TRANSFORMER_BASED_WRAP
+  transformer_layer_cls_to_wrap: Qwen2DecoderLayer
+  reshard_after_forward: true
+activation_checkpointing:
+  reentrant: false
 ```
 
 ```bash
 # Terminal 1: Start vLLM on GPU 0
 CUDA_VISIBLE_DEVICES=0 axolotl vllm-serve config.yaml
 
-# Terminal 2: Train on GPUs 0,1
-CUDA_VISIBLE_DEVICES=0,1 axolotl train config.yaml
+# Terminal 2: Train on GPUs 1,2
+CUDA_VISIBLE_DEVICES=1,2 axolotl train config.yaml
 ```
-
-::: {.callout-important}
-With multi-GPU async prefetch, only rank 0 generates completions in the background thread. Results are broadcast to all ranks on the main thread. This avoids FSDP/DeepSpeed collective deadlocks from unsynchronized background threads.
-:::
 
 ### GDPO
 
@@ -1021,9 +930,9 @@ def correctness_reward(completions, answers, **kwargs) -> list[float]:
     return rewards
 ```
 
-#### Sequence Parallelism
+#### Context Parallelism
 
-GDPO supports sequence parallelism for long-context training:
+GDPO supports context parallelism for long-context training:
 
 ```yaml
 rl: gdpo
@@ -1087,11 +996,9 @@ trl:
   vllm_server_host: 0.0.0.0
   vllm_server_port: 8000
   vllm_lora_sync: true                   # LoRA adapter sync (recommended)
-  vllm_sync_interval: 3
-  use_data_producer: true
+  weight_sync_steps: 3
   async_prefetch: true                   # Set false for sync mode
   scale_rewards: true
-  loss_type: grpo
   epsilon: 0.2
 
 vllm:
@@ -1148,9 +1055,9 @@ datasets:
     split: train[:1%]
 
 attn_implementation: flex_attention   # Strided mode uses flex_attention
-gradient_checkpointing: true
-gradient_checkpointing_kwargs:
-  use_reentrant: true    # Required for flex_attention
+activation_checkpointing:
+  enabled: true
+  reentrant: true    # Required for flex_attention
 ```
 
 ```bash
@@ -1184,7 +1091,7 @@ See `examples/ebft/` for complete example configs covering Llama 1B/3B/8B and Qw
 
 #### Single-Turn (Simplest)
 
-For environments that only need answer verification (math, coding challenges). No agent server needed — the reward function calls `/verify` directly on the resource server.
+For environments that only need answer verification (math, coding challenges). No agent server needed — the plugin adds a reward function that calls `/verify` on the resource servers. It works with standard GRPO and with async GRPO (`trl.async_prefetch: true`).
 
 ```yaml
 base_model: Qwen/Qwen2.5-0.5B-Instruct
@@ -1197,8 +1104,6 @@ trl:
   num_generations: 4
   max_completion_length: 128
   temperature: 0.9
-  reward_funcs:
-    - axolotl.integrations.nemo_gym.rewards.reward_nemo_gym_verify
 
 plugins:
   - axolotl.integrations.nemo_gym.NemoGymPlugin
@@ -1235,7 +1140,7 @@ CUDA_VISIBLE_DEVICES=0 axolotl train config.yaml
 
 #### Multi-Turn with Async GRPO (Recommended)
 
-For environments with tool-use (weather, search, databases). An agent server orchestrates multi-turn interactions: generate → parse tool calls → execute tools → feed results back → repeat until done.
+For environments with tool-use (weather, search, databases). An agent server orchestrates multi-turn interactions: generate → parse tool calls → execute tools → feed results back → repeat until done. Multi-turn runs on [async GRPO](grpo.qmd): its rollout process sends each rollout to an agent's `/run`, builds training rows from the token IDs and logprobs of every model call (tool results are context, not trained), and scores the agent's reward as the `nemo_gym` reward column.
 
 ```yaml
 base_model: Qwen/Qwen3-0.6B
@@ -1254,14 +1159,11 @@ trl:
   vllm_server_host: localhost
   vllm_server_port: 8000
   vllm_lora_sync: true
-  vllm_sync_interval: 5
-  use_data_producer: true
-  async_prefetch: true                     # 3x speedup
+  weight_sync_steps: 5
+  async_prefetch: true                     # required for multi-turn
   num_generations: 4
   max_completion_length: 512
   temperature: 0.8
-  reward_funcs:
-    - axolotl.integrations.nemo_gym.rewards.reward_env
 
 plugins:
   - axolotl.integrations.nemo_gym.NemoGymPlugin
@@ -1290,12 +1192,13 @@ vllm:
 Multi-turn requires three services running:
 
 ```bash
-# Terminal 1: vLLM with LoRA + tool calling
-VLLM_ALLOW_RUNTIME_LORA_UPDATING=1 CUDA_VISIBLE_DEVICES=0 \
-    python -m vllm.entrypoints.openai.api_server \
-    --model Qwen/Qwen3-0.6B --max-model-len 2048 \
+# Terminal 1: vLLM with weight sync routes, LoRA + tool calling
+VLLM_SERVER_DEV_MODE=1 VLLM_ALLOW_RUNTIME_LORA_UPDATING=True CUDA_VISIBLE_DEVICES=0 \
+    vllm serve Qwen/Qwen3-0.6B --max-model-len 2048 \
     --gpu-memory-utilization 0.85 \
-    --enable-lora --max-lora-rank 64 \
+    --enable-lora --max-lora-rank 16 --max-loras 7 \
+    --weight-transfer-config '{"backend":"nccl"}' \
+    --logprobs-mode processed_logprobs \
     --enable-auto-tool-choice --tool-call-parser hermes
 
 # Terminal 2: NeMo Gym servers (resource + model proxy + agent)
@@ -1308,7 +1211,9 @@ CUDA_VISIBLE_DEVICES=1 axolotl train config.yaml
 ```
 
 ::: {.callout-important}
-Multi-turn requires a NeMo Gym agent config YAML that defines three components: a resource server (tools + `/verify`), a model server proxy (forwards to your vLLM), and an agent server (orchestrates `/run`). See the [NeMo Gym README](https://github.com/NVIDIA-NeMo/Gym) for agent config format.
+Multi-turn requires a NeMo Gym agent config YAML that defines three components: a resource server (tools + `/verify`), a model server proxy (forwards to your vLLM, with `return_token_id_information: true`), and an agent server (orchestrates `/run`). See the [NeMo Gym README](https://github.com/NVIDIA-NeMo/Gym) for agent config format.
+
+The model proxy addresses vLLM by a fixed `model` name, which must equal `nemo_gym_model_name` (default: `base_model`). With a LoRA adapter, every weight sync also loads the adapter under that name, so vLLM needs `--max-loras` of at least `max_staleness + 3` (`axolotl vllm-serve` sizes this itself, but has no tool-call parser option yet).
 :::
 
 #### NeMo Gym Prerequisites
@@ -1331,16 +1236,185 @@ CFLAGS="" uv pip install pycosat --python .venv/bin/python --no-build-isolation
 | `nemo_gym_dir` | str | `~/Gym` | Path to NeMo Gym repo |
 | `nemo_gym_auto_start` | bool | `true` | Auto-start resource servers |
 | `nemo_gym_head_port` | int | `11000` | Head server port |
-| `nemo_gym_multi_turn` | bool | `false` | Enable multi-turn via agent `/run` |
-| `nemo_gym_verify_timeout` | int | `30` | Per-request timeout (seconds) |
+| `nemo_gym_multi_turn` | bool | `false` | Enable multi-turn via agent `/run` (needs `trl.async_prefetch: true`) |
+| `nemo_gym_verify_timeout` | int | `30` | Per `/verify` request timeout (seconds) |
+| `nemo_gym_run_timeout` | int | `300` | Seconds an agent `/run` may go without sending data |
+| `nemo_gym_model_name` | str | `base_model` | Model name the agents' model proxy sends to vLLM |
 | `nemo_gym_datasets` | list | required | Dataset configs with `path` and `server_name` |
 
-#### Reward Functions
+#### Rewards
 
-| Function | Mode | Description |
-|----------|------|-------------|
-| `axolotl.integrations.nemo_gym.rewards.reward_nemo_gym_verify` | Single-turn | Calls `/verify`, returns binary reward |
-| `axolotl.integrations.nemo_gym.rewards.reward_env` | Multi-turn | Passthrough reward from agent `/run` |
+The plugin adds the NeMo Gym reward as the last reward column, `nemo_gym`: the `/verify` result in single-turn mode, the agent's `/run` reward in multi-turn mode. Rewards listed in `trl.reward_funcs` are scored alongside it, so `trl.reward_weights` takes one more entry. Configs that still list `reward_nemo_gym_verify` or `reward_env` have them dropped with a warning.
+
+### Multimodal (vision) datasets {#multimodal}
+
+DPO, IPO, KTO, GRPO and GDPO can train vision-language models (VLMs) on image datasets.
+
+#### Model setup
+
+Load the model the same way as for [multimodal SFT](multimodal.qmd#usage):
+
+```yaml
+base_model: Qwen/Qwen2.5-VL-3B-Instruct
+processor_type: AutoProcessor
+image_size: 448  # optional: resize images (int or [width, height])
+```
+
+#### Dataset format
+
+A dataset counts as multimodal when it has an `images` column (a list per row) or an `image` column (one per row). Each image can be a Hugging Face `Image` feature, a local path, a URL, or a base64 string (see [image keys](multimodal.qmd#image)). Images are loaded as each batch is built, so nothing is decoded ahead of time.
+
+Prompts must be lists of `role`/`content` messages. You don't need image placeholders: each image goes at the start of the first user turn. To place images yourself, add `{"type": "image"}` blocks to the message content; they are filled with the row's images in order.
+
+DPO / IPO row:
+
+```json
+{
+  "prompt": [{"role": "user", "content": "What is in this picture?"}],
+  "chosen": [{"role": "assistant", "content": "A cat on a red sofa."}],
+  "rejected": [{"role": "assistant", "content": "A dog in a park."}],
+  "images": ["images/cat.jpg"]
+}
+```
+
+KTO row (`label` marks the completion as desirable or not; KTO needs `micro_batch_size` of at least 2):
+
+```json
+{
+  "prompt": [{"role": "user", "content": "What is in this picture?"}],
+  "completion": [{"role": "assistant", "content": "A cat on a red sofa."}],
+  "label": true,
+  "images": ["images/cat.jpg"]
+}
+```
+
+GRPO / GDPO row (extra columns such as `answer` are passed to your reward functions):
+
+```json
+{
+  "prompt": [{"role": "user", "content": "What color is the cube?"}],
+  "image": "images/cube.jpg",
+  "answer": "red"
+}
+```
+
+Datasets already in these shapes need no `type`. DPO/IPO also accept `type: chat_template` with a `messages` conversation plus `chosen`/`rejected` messages. For GRPO, a dataset transform can build `prompt` and leave the image column in place, as in the example below.
+
+#### DPO example
+
+Using [HuggingFaceH4/rlaif-v_formatted](https://huggingface.co/datasets/HuggingFaceH4/rlaif-v_formatted), which is already in the DPO shape:
+
+```yaml
+base_model: Qwen/Qwen2.5-VL-3B-Instruct
+processor_type: AutoProcessor
+image_size: 448
+
+rl: dpo
+datasets:
+  - path: HuggingFaceH4/rlaif-v_formatted
+    split: train
+
+adapter: lora
+lora_r: 16
+lora_alpha: 32
+# Adapt only the language model; the vision encoder stays frozen.
+lora_target_modules: 'model.language_model.layers.[\d]+.(mlp|self_attn).(up|down|gate|q|k|v|o)_proj'
+
+sequence_len: 2048
+micro_batch_size: 1
+gradient_accumulation_steps: 4
+learning_rate: 5.0e-6
+num_epochs: 1
+bf16: true
+activation_checkpointing: true
+output_dir: ./outputs/qwen2.5-vl-dpo
+```
+
+#### GRPO example
+
+Reward functions receive the loaded images as `images`: one list of PIL images per sample, whether the dataset column is `image` or `images`. This example uses [lmms-lab/multimodal-open-r1-8k-verified](https://huggingface.co/datasets/lmms-lab/multimodal-open-r1-8k-verified), which has `image`, `problem` and `solution` columns:
+
+```python
+# mm_rewards.py
+import re
+
+SYSTEM = (
+    "Answer the question about the image. Think inside <think></think>, "
+    "then give the final answer inside <answer></answer>."
+)
+
+
+def transform(cfg, *args, **kwargs):
+    def transform_fn(example, tokenizer=None):
+        return {
+            "prompt": [
+                {"role": "system", "content": SYSTEM},
+                {"role": "user", "content": example["problem"]},
+            ],
+            "answer": example["solution"],
+        }
+
+    # The `image` column is kept, so the prompt gets its image automatically.
+    return transform_fn, {"remove_columns": ["problem", "solution"]}
+
+
+def _final_answer(text):
+    match = re.search(r"<answer>(.*?)</answer>", text, re.S)
+    return (match.group(1) if match else text).strip().lower()
+
+
+def answer_reward(completions, answer, images, **kwargs) -> list[float]:
+    # images[i] holds sample i's PIL images, for rewards that look at the image.
+    return [
+        float(_final_answer(c[0]["content"]) == _final_answer(a))
+        for c, a in zip(completions, answer)
+    ]
+```
+
+```yaml
+base_model: Qwen/Qwen2.5-VL-3B-Instruct
+processor_type: AutoProcessor
+image_size: 448
+
+rl: grpo
+trl:
+  num_generations: 4
+  max_completion_length: 256
+  reward_funcs: ["mm_rewards.answer_reward"]
+  use_vllm: true
+  vllm_mode: colocate  # vLLM shares the training GPU
+vllm:
+  max_model_len: 4096
+datasets:
+  - path: lmms-lab/multimodal-open-r1-8k-verified
+    type: mm_rewards.transform
+    split: train
+
+adapter: lora
+lora_r: 16
+lora_alpha: 32
+lora_target_modules: 'model.language_model.layers.[\d]+.(mlp|self_attn).(up|down|gate|q|k|v|o)_proj'
+
+sequence_len: 2048
+micro_batch_size: 4
+gradient_accumulation_steps: 1
+learning_rate: 5.0e-6
+num_epochs: 1
+bf16: true
+activation_checkpointing: true
+output_dir: ./outputs/qwen2.5-vl-grpo
+```
+
+Run `axolotl train` from the directory containing `mm_rewards.py`. To generate on a separate GPU instead, set `vllm_mode: server` and start the server with `axolotl vllm-serve` as in the [GRPO](#grpo) section.
+
+#### Limitations
+
+- **Sequence length**: rows are not filtered by length ahead of time. For DPO/KTO, `sequence_len` (image tokens included) truncates each batch, and a cut through image tokens fails in the model forward, so leave headroom. GRPO prompts are not truncated.
+- **Chat template**: every row is rendered with one template (the processor's, or the top-level `chat_template`); per-dataset `chat_template` is ignored.
+- **One kind of data per run**: image and text-only datasets cannot be mixed. Exact deduplication is skipped for image datasets.
+- **Tiled-image models (SmolVLM, Idefics3)**: GRPO with `vllm_mode: server` fails because these split each image into tiles; use `vllm_mode: colocate` or no vLLM.
+- **Async GRPO** (`async_prefetch` with `rl: grpo`) is text-only.
+- **Not supported**: ORPO, SimPO, EBFT, `tokenizer_use_mistral_common`, and GRPO with `context_parallel_size` > 1. `pad_to_multiple_of` is ignored for DPO/KTO.
 
 ### Using local dataset files
 

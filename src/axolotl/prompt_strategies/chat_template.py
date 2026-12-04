@@ -3,26 +3,49 @@ HF Chat Templates prompt strategy
 """
 
 import json
+import re
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Dict, List, Set, Union
 
+from jinja2.exceptions import TemplateError
 from pydantic import BaseModel
-from transformers import ProcessorMixin
 
 from axolotl.prompt_strategies.jinja_template_analyzer import JinjaTemplateAnalyzer
 from axolotl.prompt_tokenizers import PromptTokenizingStrategy
 from axolotl.prompters import IGNORE_TOKEN_ID, Prompter
 from axolotl.utils.chat_templates import get_chat_template_from_config
-from axolotl.utils.dict import remove_none_values
+from axolotl.utils.dict import DictDefault, remove_none_values
 from axolotl.utils.logging import get_logger
 from axolotl.utils.schemas.datasets import DatasetConfig
 
 if TYPE_CHECKING:
+    # processing_utils imports modeling_utils, whose torchao quantizer initializes CUDA
+    from transformers import ProcessorMixin
+
     from axolotl.utils.mistral import HFMistralTokenizer
 
 # Configure the logger
 LOG = get_logger(__name__)
 LOG.setLevel("INFO")
+
+_GENERATION_MARKER = re.compile(r"\{%[-+]?\s*generation\s*[-+]?%\}")
+_JINJA_COMMENT = re.compile(r"\{#.*?#\}", re.DOTALL)
+
+
+def _true_runs(mask: list[int]) -> list[tuple[int, int]]:
+    """``[start, end)`` of each run of truthy values."""
+    runs: list[tuple[int, int]] = []
+    start = None
+    for idx, flag in enumerate(mask):
+        if flag and start is None:
+            start = idx
+        elif not flag and start is not None:
+            runs.append((start, idx))
+            start = None
+    if start is not None:
+        runs.append((start, len(mask)))
+    return runs
 
 
 def _extract_input_ids(result):
@@ -89,7 +112,7 @@ class ChatTemplatePrompter(Prompter):
         self.field_tools = field_tools
         self.field_thinking = field_thinking
         self.tokenizer = tokenizer
-        self.processor: ProcessorMixin | None = processor
+        self.processor: "ProcessorMixin | None" = processor
         self.chat_template = chat_template
         self.chat_template_kwargs = chat_template_kwargs or {}
         self.template_thinking_key: str = template_thinking_key or "reasoning_content"
@@ -103,10 +126,10 @@ class ChatTemplatePrompter(Prompter):
     def build_prompt(
         self,
         conversation: list[dict],
-        add_generation_prompt=False,
-        images=None,
-        tools=None,
-        real_last_index=None,
+        add_generation_prompt: bool = False,
+        images: list | None = None,
+        tools: list[dict] | None = None,
+        real_last_index: int | None = None,
     ):
         """
         Build a prompt from a conversation.
@@ -116,6 +139,8 @@ class ChatTemplatePrompter(Prompter):
             add_generation_prompt: Whether to add a generation prompt.
             images: A list of images. (optional)
             tools: A list of tools. (optional)
+            real_last_index: Index of the conversation's last turn when rendering a
+                prefix of it. (optional)
         """
         chat_template_kwargs = {
             "chat_template": self.chat_template,
@@ -165,6 +190,55 @@ class ChatTemplatePrompter(Prompter):
             return_dict=False,
             **chat_template_kwargs,
         )
+
+    def build_prompt_with_assistant_mask(
+        self, conversation: list[dict], tools=None
+    ) -> dict:
+        """Tokenize with HF's ``assistant_masks`` from the ``{% generation %}`` markers."""
+        chat_template_kwargs = {
+            "chat_template": self.chat_template,
+            "add_generation_prompt": False,
+            **self.chat_template_kwargs,
+        }
+        if tools:
+            chat_template_kwargs["tools"] = tools
+        result = self.tokenizer.apply_chat_template(
+            conversation,
+            tokenize=True,
+            return_dict=True,
+            return_assistant_tokens_mask=True,
+            **chat_template_kwargs,
+        )
+        return dict(result)
+
+    def build_prompt_text(
+        self,
+        conversation: list[dict],
+        tools=None,
+    ) -> str | None:
+        """Render a conversation to text without tokenizing.
+
+        Returns ``None`` under a processor, whose spliced-in image/audio tokens have
+        no text counterpart to map offsets back from.
+        """
+        if self.processor:
+            return None
+
+        chat_template_kwargs = {
+            "chat_template": self.chat_template,
+            "add_generation_prompt": False,
+            **self.chat_template_kwargs,
+        }
+
+        if tools:
+            chat_template_kwargs["tools"] = tools
+
+        text = self.tokenizer.apply_chat_template(
+            conversation,
+            tokenize=False,
+            **chat_template_kwargs,
+        )
+        return text if isinstance(text, str) else None
 
     def get_offsets_for_train_detail(
         self, text: str, train_details: List[Dict], mask_untrainable: bool = True
@@ -291,6 +365,7 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
         train_on_eot: str | None = None,
         eot_tokens: list[str] | None = None,
         split_thinking: bool | None = False,
+        generation_tags: bool | None = None,
     ):
         super().__init__(prompter, tokenizer, train_on_inputs, sequence_len)
         self.prompter: ChatTemplatePrompter = prompter
@@ -301,6 +376,7 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
             self.roles_to_train = [
                 prompter.roles.get(role, role) for role in roles_to_train
             ]
+        self.generation_tags = self._use_generation_tags(generation_tags)
 
         self.train_on_eos = train_on_eos
         # Backward compatibility, load from train_on_eos
@@ -417,10 +493,8 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
         Public method that can handle either a single prompt or a batch of prompts.
         """
 
-        prompt = remove_none_values(prompt)
-
         if not self.is_prompt_batched(prompt) or not self.supports_batched:
-            return self._tokenize_single_prompt(prompt)
+            return self._tokenize_single_prompt(remove_none_values(prompt))
 
         res = defaultdict(lambda: [])
         feature_names = list(prompt.keys())
@@ -428,7 +502,7 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
         # Process each prompt individually
         for row in zip(*prompt.values(), strict=False):
             tokenized_prompt = self._tokenize_single_prompt(
-                dict(zip(feature_names, row, strict=False))
+                remove_none_values(dict(zip(feature_names, row, strict=False)))
             )
             for key, val in tokenized_prompt.items():
                 res[key].append(val)
@@ -438,6 +512,123 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
             return {}
 
         return dict(res)
+
+    def _use_generation_tags(self, requested: bool | None) -> bool:
+        if not requested:
+            return False
+        template = _JINJA_COMMENT.sub("", self.prompter.chat_template or "")
+        if not _GENERATION_MARKER.search(template):
+            raise ValueError(
+                "generation_tags requires a chat template with {% generation %} markers"
+            )
+        if self.prompter.processor is not None:
+            raise ValueError("generation_tags is not supported with a processor")
+        if not getattr(self.tokenizer, "is_fast", False):
+            raise ValueError("generation_tags requires a fast tokenizer")
+        if self.train_on_inputs or any(
+            role != "assistant" for role in self.roles_to_train
+        ):
+            LOG.warning(
+                "generation_tags only labels assistant turns; using the turn locator "
+                "because train_on_inputs is set or roles_to_train has other roles"
+            )
+            return False
+        return True
+
+    def _tokenize_with_generation_tags(
+        self, turns: list[dict], tools: list[dict] | None
+    ) -> Dict[str, List[int]] | None:
+        """Label each assistant turn's ``{% generation %}`` block, matched to turns in
+        order; ``None`` means the row needs the turn locator."""
+        if any(
+            turn.get("training_detail") is not None
+            or turn.get("reasoning_training_detail") is not None
+            or (turn.get("role") != "assistant" and turn.get("training"))
+            for turn in turns
+        ):
+            LOG.warning_once(
+                "generation_tags: rows with training_detail or a trainable non-assistant "
+                "turn use the turn locator"
+            )
+            return None
+
+        result = self.prompter.build_prompt_with_assistant_mask(turns, tools=tools)
+        input_ids = result["input_ids"]
+        blocks = _true_runs(result.get("assistant_masks") or [])
+        assistant_turns = [turn for turn in turns if turn.get("role") == "assistant"]
+        if len(blocks) != len(assistant_turns):
+            LOG.warning_once(
+                "generation_tags: generation blocks don't match the assistant turns "
+                "one to one; those rows use the turn locator"
+            )
+            return None
+
+        labels = [IGNORE_TOKEN_ID] * len(input_ids)
+        trained_blocks = []
+        for (block_start, block_end), turn in zip(blocks, assistant_turns, strict=True):
+            training = turn.get("training")
+            if training is None:
+                training = "assistant" in self.roles_to_train
+            if not training:
+                continue
+            labels[block_start:block_end] = input_ids[block_start:block_end]
+            trained_blocks.append((block_start, block_end))
+        self._label_terminators(input_ids, labels, trained_blocks)
+
+        return {
+            "input_ids": input_ids,
+            "attention_mask": result.get("attention_mask") or [1] * len(input_ids),
+            "labels": labels,
+        }
+
+    def _label_terminators(
+        self,
+        input_ids: list[int],
+        labels: list[int],
+        trained_blocks: list[tuple[int, int]],
+    ):
+        eos_token_ids = set()
+        if self.tokenizer.eos_token_id is not None:
+            eos_token_ids.add(self.tokenizer.eos_token_id)
+
+        for token_ids, train_option in (
+            (self._eot_token_ids, self.train_on_eot),
+            (eos_token_ids, self.train_on_eos),
+        ):
+            if train_option == "all":
+                for idx, token in enumerate(input_ids):
+                    if token in token_ids:
+                        labels[idx] = token
+                continue
+            if train_option not in ("turn", "last", "none"):
+                continue
+
+            terminators = []
+            for _, block_end in trained_blocks:
+                idx = self._find_block_terminator(input_ids, block_end, token_ids)
+                if idx != -1:
+                    terminators.append(idx)
+            if train_option == "turn":
+                kept = terminators
+            elif train_option == "last":
+                kept = terminators[-1:]
+            else:
+                kept = []
+            for idx in terminators:
+                labels[idx] = input_ids[idx] if idx in kept else IGNORE_TOKEN_ID
+
+    @staticmethod
+    def _find_block_terminator(
+        input_ids: list[int], block_end: int, token_ids: set[int]
+    ) -> int:
+        """Index of the token ending a generation block: its last token, or one up to
+        3 tokens after it (same slack as the locator); ``-1`` if neither."""
+        if input_ids[block_end - 1] in token_ids:
+            return block_end - 1
+        for idx in range(block_end, min(block_end + 4, len(input_ids))):
+            if input_ids[idx] in token_ids:
+                return idx
+        return -1
 
     def _tokenize_single_prompt(self, prompt: dict) -> Dict[str, List[int]]:
         # Old simple legacy behavior that works reliably.
@@ -480,11 +671,17 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
 
         turns = self.get_conversation_thread(prompt)
         tools = self._get_tools(prompt)
+        if self.generation_tags:
+            tokenized = self._tokenize_with_generation_tags(turns, tools)
+            if tokenized is not None:
+                return tokenized
         result = self.prompter.build_prompt(turns, tools=tools)  # type: ignore
         if not isinstance(result, dict):
             result = {"input_ids": result}
         input_ids = result["input_ids"]
         labels = [IGNORE_TOKEN_ID] * len(input_ids)
+
+        locator = self._build_turn_locator(turns, tools, input_ids)
 
         last_eos_idx = -1
         last_eot_idx = -1
@@ -537,6 +734,7 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
                 turn_idx=index,
                 tools=tools,
                 content_only=use_content_only,
+                locator=locator,
             )
 
             LOG.debug(f"Turn indices: start={turn_start_idx}, end={turn_end_idx}")
@@ -582,6 +780,7 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
                     turn_idx=index,
                     tools=tools,
                     reasoning_only=True,
+                    locator=locator,
                 )
 
                 if reasoning_start != -1 and reasoning_end != -1:
@@ -660,6 +859,240 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
                 return i
         return -1
 
+    def _log_fallback_once(self, reason: str):
+        """Log why the char-space path is unavailable, once per ``num_proc`` worker."""
+        seen = self.__dict__.setdefault("_logged_fallbacks", set())
+        if reason not in seen:
+            seen.add(reason)
+            LOG.info(
+                "chat_template: locating turns via the slower token-diff fallback (%s).",
+                reason,
+            )
+
+    def _build_turn_locator(
+        self, turns: list[dict], tools: list[dict] | None, input_ids: list[int]
+    ) -> tuple[str, list[int], list[int]] | None:
+        """Render and tokenize the conversation once so turns can be located in char space.
+
+        Returns ``(rendered_text, token_starts, token_ends)``, or ``None`` when the
+        render can't be trusted to line up with ``input_ids``.
+        """
+        if not getattr(self.tokenizer, "is_fast", False):
+            self._log_fallback_once("tokenizer is not a fast tokenizer")
+            return None
+
+        full_text = self.prompter.build_prompt_text(turns, tools=tools)  # type: ignore
+        if not full_text:
+            self._log_fallback_once("no plain-text render (processor or empty)")
+            return None
+
+        encoded = self.tokenizer(
+            full_text, add_special_tokens=False, return_offsets_mapping=True
+        )
+        # Spans index into input_ids, so the render must re-tokenize to it exactly.
+        if list(encoded["input_ids"]) != list(input_ids):
+            self._log_fallback_once("re-tokenized render does not match input_ids")
+            return None
+
+        offsets = encoded["offset_mapping"]
+        return full_text, [s for s, _ in offsets], [e for _, e in offsets]
+
+    # Block compares keep the diff scan in C; a per-char Python loop would cost more
+    # than the tokenization it saves.
+    _DIFF_BLOCK = 4096
+
+    # Two placeholders with disjoint first/last chars: a template can glue a shared
+    # edge char onto one placeholder, hiding it in the diff's common prefix/suffix,
+    # but the other then exposes it. The union of both spans is the true span.
+    _SENTINELS = ("[[dummy_message]]", "zzdummymessagezz")
+
+    @classmethod
+    def _diff_char_span(cls, full_text: str, dummy_text: str) -> tuple[int, int]:
+        """Char span of ``full_text`` that differs from ``dummy_text``.
+
+        The suffix scan is bounded by the prefix match so the two can't overlap when
+        the surrounding template repeats itself.
+        """
+
+        def prefix_len(left: str, right: str, limit: int) -> int:
+            block, i = cls._DIFF_BLOCK, 0
+            while i + block <= limit and left[i : i + block] == right[i : i + block]:
+                i += block
+            while i < limit and left[i] == right[i]:
+                i += 1
+            return i
+
+        limit = min(len(full_text), len(dummy_text))
+        start = prefix_len(full_text, dummy_text, limit)
+        suffix = prefix_len(full_text[::-1], dummy_text[::-1], limit - start)
+        return start, len(full_text) - suffix
+
+    def _find_turn_from_text(
+        self,
+        turns: list[dict],
+        turn_idx: int,
+        content_only: bool,
+        reasoning_only: bool,
+        tools: list[dict] | None,
+        locator: tuple[str, list[int], list[int]],
+    ) -> tuple[int, int] | None:
+        """Locate a turn by diffing the real render against placeholder renders.
+
+        Every render keeps the turn at its original index, so position-dependent
+        template logic (thinking stripped from non-final turns, tool-call collapsing)
+        cancels out in the diff.
+
+        Returns ``None`` to fall back to the token diff, ``(-1, -1)`` when the field
+        is absent from the render, otherwise the token span.
+        """
+        full_text, token_starts, token_ends = locator
+
+        spans = []
+        for sentinel in self._SENTINELS:
+            dummy_text = self._render_dummy(
+                lambda dummy_turn: self.prompter.build_prompt_text(  # type: ignore
+                    turns[:turn_idx] + [dummy_turn] + turns[turn_idx + 1 :],
+                    tools=tools,
+                ),
+                turns[turn_idx],
+                content_only,
+                reasoning_only,
+                sentinel,
+            )
+            if not dummy_text:
+                return None
+            spans.append(self._diff_char_span(full_text, dummy_text))
+
+        # The template is identical on both sides, so a span can only come out too
+        # small; the widest across edge-disjoint sentinels is the true one.
+        char_start = min(start for start, _ in spans)
+        char_end = max(end for _, end in spans)
+        if char_end <= char_start:
+            return -1, -1
+
+        # BPE can split one char across tokens sharing an offset, so the exclusive
+        # end bisects starts: bisecting ends would drop the char's trailing piece.
+        start_idx = bisect_right(token_ends, char_start)
+        end_idx = bisect_left(token_starts, char_end)
+        if start_idx >= len(token_ends) or end_idx > len(token_ends):
+            return None
+
+        return start_idx, end_idx
+
+    def _find_turn_from_tokens(
+        self,
+        turns: list[dict],
+        turn_idx: int,
+        dummy_turn: dict,
+        tools: list[dict] | None,
+    ) -> tuple[int, int] | None:
+        """Locate a turn by re-tokenizing the conversation prefix twice.
+
+        Fallback for renders with no char offsets (processors, slow tokenizers). Costs
+        a tokenization per turn and, rendering only a prefix, misses position-dependent
+        template logic.
+        """
+        real_last_index = len(turns) - 1
+
+        dummy_ids = _extract_input_ids(
+            self.prompter.build_prompt(  # type: ignore
+                turns[:turn_idx] + [dummy_turn],
+                tools=tools,
+                real_last_index=real_last_index,
+            )
+        )
+        full_ids = _extract_input_ids(
+            self.prompter.build_prompt(  # type: ignore
+                turns[: turn_idx + 1], tools=tools, real_last_index=real_last_index
+            )
+        )
+
+        if not full_ids or not dummy_ids:
+            LOG.warning(f"Empty template generated for turn {turn_idx}")
+            return None
+
+        start_idx = None
+        min_len = min(len(dummy_ids), len(full_ids))
+        for i in range(min_len):
+            if dummy_ids[i] != full_ids[i]:
+                start_idx = i
+                break
+
+        if start_idx is None:
+            LOG.warning(f"Could not find content start boundary for turn {turn_idx}")
+            return None
+
+        end_idx = None
+        for i in range(min_len):
+            dummy_pos = len(dummy_ids) - 1 - i
+            full_pos = len(full_ids) - 1 - i
+            if dummy_ids[dummy_pos] != full_ids[full_pos]:
+                end_idx = full_pos + 1  # Add one to include the last token when slice
+                break
+
+        if end_idx is None:
+            LOG.warning(f"Could not find content end boundary for turn {turn_idx}")
+            return None
+
+        return start_idx, end_idx
+
+    def _render_dummy(
+        self,
+        render,
+        turn: dict,
+        content_only: bool,
+        reasoning_only: bool,
+        sentinel: str,
+    ):
+        """Render with a placeholder turn. Templates that raise on an assistant turn
+        without reasoning get the reasoning swapped too, for every later row as well."""
+        swap = getattr(self, "_dummy_swaps_thinking", False)
+        try:
+            return render(
+                self._build_dummy_turn(
+                    turn, content_only, reasoning_only, sentinel, swap
+                )
+            )
+        except TemplateError:
+            thinking_key = self.prompter.template_thinking_key
+            if swap or not (thinking_key and thinking_key in turn):
+                raise
+        result = render(
+            self._build_dummy_turn(turn, content_only, reasoning_only, sentinel, True)
+        )
+        self._dummy_swaps_thinking = True
+        return result
+
+    def _build_dummy_turn(
+        self,
+        turn: dict,
+        content_only: bool,
+        reasoning_only: bool,
+        sentinel: str,
+        swap_thinking: bool = False,
+    ) -> dict:
+        thinking_key = self.prompter.template_thinking_key
+
+        if reasoning_only:
+            dummy_turn = {"role": turn.get("role"), "content": turn.get("content", "")}
+            if thinking_key and thinking_key in turn:
+                dummy_turn[thinking_key] = sentinel
+        else:
+            dummy_turn = {"role": turn.get("role"), "content": sentinel}
+            # Keep reasoning under content_only so the diff excludes it.
+            if thinking_key and thinking_key in turn:
+                if content_only:
+                    dummy_turn[thinking_key] = turn[thinking_key]
+                elif swap_thinking:
+                    dummy_turn[thinking_key] = sentinel
+
+        # Registry templates resolve a tool result's sender from these and raise without them.
+        if turn.get("role") == "tool":
+            for key in ("name", "tool_call_id"):
+                if key in turn:
+                    dummy_turn[key] = turn[key]
+        return dummy_turn
+
     def find_turn(
         self,
         turns: list[dict],
@@ -667,6 +1100,7 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
         tools: list[dict] | None = None,
         content_only: bool = False,
         reasoning_only: bool = False,
+        locator: tuple[str, list[int], list[int]] | None = None,
     ):
         """
         Locate the starting and ending indices of the specified turn in a conversation.
@@ -679,6 +1113,8 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
             reasoning_only: If True, preserve content in the dummy turn and replace
                 reasoning_content with a dummy, so the diff only captures the
                 reasoning_content field boundaries.
+            locator: Prepared render from ``_build_turn_locator``. When supplied,
+                boundaries are diffed in char space instead of by re-tokenizing.
         """
 
         if turn_idx >= len(turns):
@@ -692,74 +1128,26 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
         ):
             return -1, -1
 
-        thinking_key = self.prompter.template_thinking_key
-
-        if reasoning_only:
-            # Keep content as-is, replace reasoning with dummy
-            empty_turn = {
-                "role": turns[turn_idx].get("role"),
-                "content": turns[turn_idx].get("content", ""),
-            }
-            if thinking_key and thinking_key in turns[turn_idx]:
-                empty_turn[thinking_key] = "[[dummy_reasoning]]"
-        else:
-            empty_turn = {
-                "role": turns[turn_idx].get("role"),
-                "content": "[[dummy_message]]",
-            }
-
-            # When content_only is True, copy reasoning_content to the dummy turn so
-            # the diff only captures the content field (not reasoning + separator).
-            if content_only and thinking_key and thinking_key in turns[turn_idx]:
-                empty_turn[thinking_key] = turns[turn_idx][thinking_key]
-
-        # Create conversation versions
-        turns_with_empty = turns[:turn_idx] + [empty_turn]
-        turns_with_content = turns[: turn_idx + 1]
-
-        real_last_index = len(turns) - 1
-
-        # Generate the conversation up to the turn, with final turn replaced with dummy content
-        dummy_ids = _extract_input_ids(
-            self.prompter.build_prompt(  # type: ignore
-                turns_with_empty, tools=tools, real_last_index=real_last_index
+        span = None
+        if locator is not None:
+            span = self._find_turn_from_text(
+                turns, turn_idx, content_only, reasoning_only, tools, locator
             )
-        )
-
-        # Generate the conversation up to the turn, with final turn included
-        full_ids = _extract_input_ids(
-            self.prompter.build_prompt(  # type: ignore
-                turns_with_content, tools=tools, real_last_index=real_last_index
+        if span is None:
+            span = self._render_dummy(
+                lambda dummy_turn: self._find_turn_from_tokens(
+                    turns, turn_idx, dummy_turn, tools
+                ),
+                turns[turn_idx],
+                content_only,
+                reasoning_only,
+                self._SENTINELS[0],
             )
-        )
-
-        if not full_ids or not dummy_ids:
-            LOG.warning(f"Empty template generated for turn {turn_idx}")
+        if span is None:
             return -1, -1
 
-        # Find first difference (start of content)
-        start_idx = None
-        min_len = min(len(dummy_ids), len(full_ids))
-        for i in range(min_len):
-            if dummy_ids[i] != full_ids[i]:
-                start_idx = i
-                break
-
-        if start_idx is None:
-            LOG.warning(f"Could not find content start boundary for turn {turn_idx}")
-            return -1, -1
-
-        # Find last difference (end of content)
-        end_idx = None
-        for i in range(min_len):
-            dummy_pos = len(dummy_ids) - 1 - i
-            full_pos = len(full_ids) - 1 - i
-            if dummy_ids[dummy_pos] != full_ids[full_pos]:
-                end_idx = full_pos + 1  # Add one to include the last token when slice
-                break
-
-        if end_idx is None:
-            LOG.warning(f"Could not find content end boundary for turn {turn_idx}")
+        start_idx, end_idx = span
+        if start_idx == -1 or end_idx == -1:
             return -1, -1
 
         if end_idx < start_idx:
@@ -775,9 +1163,6 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
             return -1, -1
 
         LOG.debug(f"Content boundaries: {start_idx}, {end_idx}")
-        LOG.debug(
-            f"Content tokens: {self.tokenizer.convert_ids_to_tokens(full_ids[start_idx:end_idx])}"
-        )
 
         return start_idx, end_idx
 
@@ -914,10 +1299,32 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
 
             turns.append(turn)
 
+        self._name_tool_results(turns)
+
         if self.prompter.drop_system_message and turns[0]["role"] == "system":
             turns = turns[1:]
 
         return turns
+
+    @staticmethod
+    def _name_tool_results(turns: list[dict]) -> None:
+        """Give every tool result the name of the call it answers.
+
+        Templates that resolve a tool result's sender from a registry of earlier
+        ``tool_calls`` ids see an empty registry when a turn is located by rendering
+        with a placeholder assistant turn, so the name has to travel on the message.
+        """
+        call_names: dict[str, str] = {}
+        for turn in turns:
+            for call in turn.get("tool_calls") or []:
+                function = call.get("function") or {}
+                name = function.get("name") or call.get("name")
+                if call.get("id") and name:
+                    call_names[call["id"]] = name
+            if turn.get("role") == "tool" and not turn.get("name"):
+                tool_call_id = turn.get("tool_call_id")
+                if tool_call_id and tool_call_id in call_names:
+                    turn["name"] = call_names[tool_call_id]
 
     def transform_message(self, message: dict) -> dict:
         # Build the initial transformed message from the mappings
@@ -1101,6 +1508,7 @@ class MistralStrategy(ChatTemplateStrategy):
         train_on_eot: str | None = None,
         eot_tokens: list[str] | None = None,
         split_thinking: bool | None = False,
+        generation_tags: bool | None = None,
     ):
         # Call the parent's parent __init__ (PromptTokenizingStrategy) to skip ChatTemplateStrategy's validation
 
@@ -1108,6 +1516,11 @@ class MistralStrategy(ChatTemplateStrategy):
             self, prompter, tokenizer, train_on_inputs, sequence_len
         )
         self.prompter: ChatTemplatePrompter = prompter
+        if generation_tags:
+            raise ValueError(
+                "generation_tags is not supported with mistral-common tokenizers"
+            )
+        self.generation_tags = False
 
         self.roles_to_train = []
         if roles_to_train:
@@ -1183,6 +1596,7 @@ class StrategyLoader:
             "train_on_eot": ds_cfg.get("train_on_eot", None),
             "eot_tokens": cfg.get("eot_tokens", None),  # loads from cfg, not ds_cfg
             "split_thinking": ds_cfg.get("split_thinking", False),
+            "generation_tags": ds_cfg.get("generation_tags", None),
         }
 
     def __call__(
@@ -1212,7 +1626,10 @@ class StrategyLoader:
         prompter_params = {
             "tokenizer": tokenizer,
             "chat_template": chat_template_string,
-            "chat_template_kwargs": cfg.get("chat_template_kwargs", {}),
+            # nested DictDefault breaks pydantic in mistral-common
+            "chat_template_kwargs": DictDefault(
+                cfg.get("chat_template_kwargs") or {}
+            ).to_dict(),
             "message_property_mappings": dataset_config.get(
                 "message_property_mappings", {}
             ),
@@ -1224,6 +1641,7 @@ class StrategyLoader:
                 None,
             ),
             "field_messages": dataset_config.get("field_messages", "messages"),
+            "field_tools": dataset_config.get("field_tools") or "tools",
             "field_thinking": dataset_config.get("field_thinking", "reasoning_content"),
             "template_thinking_key": dataset_config.get(
                 "template_thinking_key", "reasoning_content"

@@ -322,6 +322,24 @@ class TestValidationCheckDatasetConfig(BaseValidation):
 
         validate_config(cfg)
 
+    def test_generation_tags_rejects_skip_prepare_dataset(self, minimal_cfg):
+        cfg = DictDefault(
+            minimal_cfg
+            | {
+                "skip_prepare_dataset": True,
+                "datasets": [
+                    {
+                        "path": "mhenrichsen/alpaca_2k_test",
+                        "type": "chat_template",
+                        "generation_tags": True,
+                    }
+                ],
+            }
+        )
+
+        with pytest.raises(ValueError, match="skip_prepare_dataset"):
+            validate_config(cfg)
+
 
 class TestOptimizerValidation(BaseValidation):
     """
@@ -357,12 +375,14 @@ class TestOptimizerValidation(BaseValidation):
                     }
                 ],
                 "optimizer": "muon",
-                "fsdp": ["full_shard"],
                 "fsdp_config": {
-                    "fsdp_auto_wrap_policy": "TRANSFORMER_BASED_WRAP",
+                    "auto_wrap_policy": "TRANSFORMER_BASED_WRAP",
+                    "transformer_layer_cls_to_wrap": "LlamaDecoderLayer",
+                    "reshard_after_forward": True,
                 },
             }
         )
 
-        with pytest.raises(ValueError, match=r".*only compatible with FSDP2.*"):
-            validate_config(cfg)
+        validated_cfg = validate_config(cfg)
+        assert validated_cfg.optimizer == "muon"
+        assert validated_cfg.fsdp_version == 2

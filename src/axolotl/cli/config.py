@@ -22,6 +22,8 @@ from axolotl.utils.config import (
     validate_config,
 )
 from axolotl.utils.dict import DictDefault
+from axolotl.utils.distributed import log_mesh_spelling, resolve_cfg_mesh
+from axolotl.utils.forkserver import preload_forkserver_modules
 from axolotl.utils.logging import get_logger
 from axolotl.utils.mlflow_ import setup_mlflow_env_vars
 from axolotl.utils.tee import prepare_debug_log
@@ -211,27 +213,21 @@ def prepare_plugins(cfg: DictDefault):
     Args:
         cfg: Dictionary mapping `axolotl` config keys to values.
     """
-    if cfg.get("plugins"):
-        from axolotl.integrations.base import PluginManager
+    from axolotl.utils.config import prepare_plugins as prepare_config_plugins
 
-        plugin_manager = PluginManager.get_instance()
-        for plugin_name in cfg["plugins"]:
-            plugin_manager.register(plugin_name)
-        for plugin in plugin_manager.plugins.values():
-            plugin.register(cfg)
+    prepare_config_plugins(cfg)
 
 
 def plugin_set_cfg(cfg: DictDefault):
-    if cfg.get("plugins"):
-        from axolotl.integrations.base import PluginManager
+    from axolotl.integrations.base import PluginManager, get_builtin_plugins
 
-        plugin_manager = PluginManager.get_instance()
-        plugin_manager.cfg = cfg
+    if cfg.get("plugins") or get_builtin_plugins():
+        PluginManager.get_instance().cfg = cfg
 
 
 @send_errors
 def load_cfg(
-    config: str | Path | DictDefault = Path("examples/"), **kwargs
+    config: str | Path | DictDefault = Path("examples/"), **kwargs: Any
 ) -> DictDefault:
     """
     Loads the `axolotl` configuration stored at `config`, validates it, and performs
@@ -244,6 +240,9 @@ def load_cfg(
     Returns:
         `DictDefault` mapping configuration keys to values.
     """
+    # before dataset packing or a DataLoader can start the forkserver
+    preload_forkserver_modules()
+
     if isinstance(config, (str, Path)):
         config = check_remote_config(config)
         if Path(config).is_dir():
@@ -270,12 +269,11 @@ def load_cfg(
     cfg_keys = cfg.keys()
 
     # Separate nested (dot-notation) kwargs from flat kwargs
-    nested_kwargs: dict[str, dict[str, Any]] = {}
+    nested_kwargs: dict[tuple[str, ...], Any] = {}
     flat_kwargs: dict[str, Any] = {}
     for key, value in kwargs.items():
         if "__" in key:
-            parent, child = key.split("__", 1)
-            nested_kwargs.setdefault(parent, {})[child] = value
+            nested_kwargs[tuple(key.split("__"))] = value
         else:
             flat_kwargs[key] = value
 
@@ -286,19 +284,21 @@ def load_cfg(
             cfg[key] = _coerce_value(value, cfg.get(key))
 
     # Apply nested kwargs (e.g., trl__beta -> cfg.trl.beta)
-    for parent, children in nested_kwargs.items():
-        if parent not in cfg_keys and cfg.strict:
+    for path, value in nested_kwargs.items():
+        if path[0] not in cfg_keys and cfg.strict:
             continue
-        if cfg[parent] is None:
-            cfg[parent] = {}
-        if not isinstance(cfg[parent], dict):
-            LOG.warning(
-                "Overwriting non-dict value for '%s' with nested CLI overrides", parent
-            )
-            cfg[parent] = {}
-        for child_key, child_value in children.items():
-            existing_child = cfg[parent].get(child_key)
-            cfg[parent][child_key] = _coerce_value(child_value, existing_child)
+        node = cfg
+        for depth, part in enumerate(path[:-1]):
+            if node.get(part) is None:
+                node[part] = {}
+            if not isinstance(node[part], dict):
+                LOG.warning(
+                    "Overwriting non-dict value for '%s' with nested CLI overrides",
+                    ".".join(path[: depth + 1]),
+                )
+                node[part] = {}
+            node = node[part]
+        node[path[-1]] = _coerce_value(value, node.get(path[-1]))
 
     prepare_plugins(cfg)
 
@@ -308,16 +308,33 @@ def load_cfg(
     else:
         capabilities, env_capabilities = gpu_capabilities()
 
-    cfg = validate_config(
-        cfg,
-        capabilities=capabilities,
-        env_capabilities=env_capabilities,
-    )
+    try:
+        cfg = validate_config(
+            cfg,
+            capabilities=capabilities,
+            env_capabilities=env_capabilities,
+        )
+        # Ray workers resolve the layout for their own world size
+        mesh = (
+            None
+            if capabilities is None
+            else resolve_cfg_mesh(cfg, world_size=capabilities.get("n_gpu"))
+        )
+    except Exception:
+        # a rejected config must not leave register()-time side effects (e.g.
+        # LIGER_KERNEL_IMPL) behind for the next config in this process
+        from axolotl.integrations.base import PluginManager, get_builtin_plugins
+
+        if cfg.get("plugins") or get_builtin_plugins():
+            PluginManager.get_instance().on_config_validation_error(cfg)
+        raise
 
     # NOTE(djsaunde): We start outputting to output_dir/debug.log at this point since we
     # have to wait for cfg.output to be resolved. We could call this earlier if we write
     # to a temporary file, and then move it later.
     prepare_debug_log(cfg)
+    if mesh is not None:
+        log_mesh_spelling(cfg, mesh)
     prepare_optim_env(cfg)
     normalize_config(cfg)
     normalize_cfg_datasets(cfg)

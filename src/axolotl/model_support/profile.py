@@ -6,19 +6,22 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Callable, Mapping, overload
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence, overload
 from weakref import WeakKeyDictionary
 
 from .base import Capability, ModelSupport
+from .diffusion import DiffusionSpec
 
 if TYPE_CHECKING:
     from peft import PeftModel
+    from torch import nn
     from transformers import (
         PretrainedConfig,
         PreTrainedModel,
         PreTrainedTokenizerBase,
         ProcessorMixin,
     )
+    from transformers.core_model_loading import WeightTransform
 
     from axolotl.processing_strategies import ProcessingStrategy
     from axolotl.utils.dict import DictDefault
@@ -58,8 +61,16 @@ class ModelHookContext:
 ModelHook = Callable[[ModelHookContext], None]
 AutoModelClassProvider = Callable[[], type | None]
 ProcessingStrategyClassProvider = Callable[[], type["ProcessingStrategy"] | None]
+TrainerClassProvider = Callable[["DictDefault"], type | None]
+CollatorFactory = Callable[["DictDefault", "PreTrainedTokenizerBase", bool], Any]
+LoraAttentionClassProvider = Callable[[Any], type]
+
 ConfigMatcher = Callable[["DictDefault"], bool]
 ProcessorMatcher = Callable[["ProcessorMixin"], bool]
+WeightConversionsProvider = Callable[
+    [], "Mapping[str, Sequence[WeightTransform]] | None"
+]
+PatchMappingsProvider = Callable[[], "Mapping[str, type[nn.Module]] | None"]
 
 
 class _InheritStrategy:
@@ -81,12 +92,19 @@ _ACTIVE_LEGACY_HOOK: ContextVar[tuple[int, ModelHookPhase, int] | None] = Contex
 class ModelStrategies:
     """Lazy component providers supplied by a model family.
 
-    Each field is a zero-argument callable that returns a component class or ``None``.
-    Providers should import optional or heavyweight implementations only when called.
+    ``auto_model_cls`` and ``processing_strategy_cls`` are zero-argument callables
+    returning a component class or ``None``. ``trainer_cls`` receives the run config
+    and returns a trainer class or ``None``. ``collator_factory`` receives the run
+    config, tokenizer, and an ``is_eval`` flag and returns a built collator or
+    ``None``. ``None`` from any provider selects the generic fallback. Providers
+    should import optional or heavyweight implementations only when called.
     """
 
     auto_model_cls: AutoModelClassProvider | None = None
     processing_strategy_cls: ProcessingStrategyClassProvider | None = None
+    trainer_cls: TrainerClassProvider | None = None
+    collator_factory: CollatorFactory | None = None
+    lora_attention_cls: LoraAttentionClassProvider | None = None
 
     def with_overrides(self, overrides: ModelStrategyOverrides) -> ModelStrategies:
         return ModelStrategies(
@@ -99,6 +117,21 @@ class ModelStrategies:
                 self.processing_strategy_cls
                 if isinstance(overrides.processing_strategy_cls, _InheritStrategy)
                 else overrides.processing_strategy_cls
+            ),
+            trainer_cls=(
+                self.trainer_cls
+                if isinstance(overrides.trainer_cls, _InheritStrategy)
+                else overrides.trainer_cls
+            ),
+            collator_factory=(
+                self.collator_factory
+                if isinstance(overrides.collator_factory, _InheritStrategy)
+                else overrides.collator_factory
+            ),
+            lora_attention_cls=(
+                self.lora_attention_cls
+                if isinstance(overrides.lora_attention_cls, _InheritStrategy)
+                else overrides.lora_attention_cls
             ),
         )
 
@@ -115,6 +148,60 @@ class ModelStrategyOverrides:
     processing_strategy_cls: (
         ProcessingStrategyClassProvider | None | _InheritStrategy
     ) = _INHERIT_STRATEGY
+    trainer_cls: TrainerClassProvider | None | _InheritStrategy = _INHERIT_STRATEGY
+    collator_factory: CollatorFactory | None | _InheritStrategy = _INHERIT_STRATEGY
+    lora_attention_cls: LoraAttentionClassProvider | None | _InheritStrategy = (
+        _INHERIT_STRATEGY
+    )
+
+
+@dataclass(frozen=True)
+class ModelRegistrations:
+    """Lazy payloads for transformers' own extension registries.
+
+    ``weight_conversions`` maps a ``model_type`` or model class name to
+    ``WeightTransform`` entries registered via
+    ``transformers.conversion_mapping.register_checkpoint_conversion_mapping``;
+    ``patch_mappings`` maps class names (or regex patterns) to replacement
+    modules registered via
+    ``transformers.monkey_patching.register_patch_mapping``. Both are applied
+    idempotently before model build. A patch mapping that changes a module's
+    checkpoint layout must ship matching weight conversions, or loading and
+    saving break.
+    """
+
+    weight_conversions: WeightConversionsProvider | None = None
+    patch_mappings: PatchMappingsProvider | None = None
+
+    def with_overrides(
+        self, overrides: ModelRegistrationOverrides
+    ) -> ModelRegistrations:
+        return ModelRegistrations(
+            weight_conversions=(
+                self.weight_conversions
+                if isinstance(overrides.weight_conversions, _InheritStrategy)
+                else overrides.weight_conversions
+            ),
+            patch_mappings=(
+                self.patch_mappings
+                if isinstance(overrides.patch_mappings, _InheritStrategy)
+                else overrides.patch_mappings
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class ModelRegistrationOverrides:
+    """Per-model registration overrides layered over family registrations.
+
+    An omitted field inherits its family provider. Explicit ``None`` removes
+    the inherited provider.
+    """
+
+    weight_conversions: WeightConversionsProvider | None | _InheritStrategy = (
+        _INHERIT_STRATEGY
+    )
+    patch_mappings: PatchMappingsProvider | None | _InheritStrategy = _INHERIT_STRATEGY
 
 
 @dataclass(frozen=True)
@@ -197,6 +284,7 @@ class ModelFamilyTemplate:
     is_multimodal: bool = False
     capabilities: Mapping[str, Capability] = field(default_factory=dict)
     strategies: ModelStrategies = field(default_factory=ModelStrategies)
+    registrations: ModelRegistrations = field(default_factory=ModelRegistrations)
     matchers: ModelMatchers = field(default_factory=ModelMatchers)
     hooks: ModelHooks = field(default_factory=ModelHooks)
 
@@ -213,7 +301,11 @@ class ModelProfile:
     family: ModelFamilyTemplate
     is_multimodal: bool | None = None
     capabilities: Mapping[str, Capability | None] = field(default_factory=dict)
+    diffusion: DiffusionSpec | None = None
     strategies: ModelStrategyOverrides = field(default_factory=ModelStrategyOverrides)
+    registrations: ModelRegistrationOverrides = field(
+        default_factory=ModelRegistrationOverrides
+    )
     matchers: ModelMatchers = field(default_factory=ModelMatchers)
     hooks: ModelHooks = field(default_factory=ModelHooks)
 
@@ -231,7 +323,9 @@ class ResolvedModelProfile:
     family: str | None
     is_multimodal: bool
     capabilities: Mapping[str, Capability]
+    diffusion: DiffusionSpec | None
     strategies: ModelStrategies
+    registrations: ModelRegistrations
     matchers: ModelMatchers
     hooks: ModelHooks
 
@@ -319,7 +413,9 @@ def _build_declarative_model_support(
             family=None,
             is_multimodal=False,
             capabilities={},
+            diffusion=None,
             strategies=ModelStrategies(),
+            registrations=ModelRegistrations(),
             matchers=ModelMatchers(),
             hooks=ModelHooks(),
         )
@@ -342,7 +438,9 @@ def _build_declarative_model_support(
         family=family.name,
         is_multimodal=is_multimodal,
         capabilities=capabilities,
+        diffusion=profile.diffusion,
         strategies=family.strategies.with_overrides(profile.strategies),
+        registrations=family.registrations.with_overrides(profile.registrations),
         matchers=family.matchers.with_overrides(profile.matchers),
         hooks=family.hooks.with_additions(profile.hooks),
     )
@@ -363,6 +461,7 @@ def _run_model_profile_hooks(
 _LEGACY_DECLARATION_NAMES = (
     "is_multimodal",
     "capabilities",
+    "diffusion",
     "get_auto_model_cls",
     "get_processing_strategy_cls",
     "matches_cfg",
@@ -410,6 +509,7 @@ def resolve_model_support(
 
     is_multimodal = declarative.is_multimodal
     capabilities = dict(declarative.capabilities)
+    diffusion = declarative.diffusion
     strategies = declarative.strategies
     matchers = declarative.matchers
     hooks = declarative.hooks
@@ -420,6 +520,9 @@ def resolve_model_support(
     declares_capabilities, _ = _declared_value(support, "capabilities")
     if declares_capabilities:
         capabilities.update(support.capabilities)
+    declares_diffusion, _ = _declared_value(support, "diffusion")
+    if declares_diffusion:
+        diffusion = support.diffusion
     declares_auto_model, _ = _declared_value(support, "get_auto_model_cls")
     if declares_auto_model:
         strategies = strategies.with_overrides(
@@ -466,7 +569,9 @@ def resolve_model_support(
         family=declarative.family,
         is_multimodal=is_multimodal,
         capabilities=capabilities,
+        diffusion=diffusion,
         strategies=strategies,
+        registrations=declarative.registrations,
         matchers=matchers,
         hooks=hooks,
     )

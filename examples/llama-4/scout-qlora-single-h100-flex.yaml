@@ -61,7 +61,7 @@ lr_scheduler: cosine
 learning_rate: 1e-4
 
 bf16: true
-tf32: true
+tf32: auto
 
 torch_compile: true
 attn_implementation: flex_attention
@@ -69,9 +69,11 @@ flex_attn_compile_kwargs:
   dynamic: false
   mode: max-autotune-no-cudagraphs
 
-gradient_checkpointing: offload
-gradient_checkpointing_kwargs:
-  use_reentrant: false
+activation_checkpointing:
+  enabled: true
+  reentrant: false
+  offload:
+    all: cpu
 
 logging_steps: 1
 warmup_ratio: 0.1

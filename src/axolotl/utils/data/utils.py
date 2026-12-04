@@ -5,17 +5,17 @@ import functools
 import hashlib
 import time
 from enum import Enum
-from typing import Callable
+from typing import Callable, Collection
 
 import huggingface_hub
 import numpy as np
 import requests
 from datasets import Dataset, IterableDataset
 
+from axolotl.utils.data.packing import filter_sequences_by_length
 from axolotl.utils.dict import DictDefault
 from axolotl.utils.logging import get_logger
 from axolotl.utils.samplers.utils import get_dataset_lengths
-from axolotl.utils.trainer import filter_sequences_by_length
 
 LOG = get_logger(__name__)
 
@@ -29,7 +29,9 @@ class RetryStrategy(Enum):
 
 
 def retry_on_request_exceptions(
-    max_retries=3, delay=1, retry_strategy: RetryStrategy = RetryStrategy.LINEAR
+    max_retries: int = 3,
+    delay: float = 1,
+    retry_strategy: RetryStrategy = RetryStrategy.LINEAR,
 ) -> Callable:
     """Decorator that retries function calls on specific request exceptions.
 
@@ -68,6 +70,12 @@ def retry_on_request_exceptions(
         return wrapper
 
     return decorator
+
+
+def is_vision_dataset(column_names: Collection[str] | None) -> bool:
+    """Mirror TRL: an ``image``/``images`` column routes RL trainers to the vision path."""
+    column_names = column_names or []
+    return "image" in column_names or "images" in column_names
 
 
 def md5(to_hash: str, encoding: str = "utf-8") -> str:
@@ -126,6 +134,13 @@ def deduplicate_and_log_datasets(
     Returns:
         Tuple of (deduplicated_dataset, deduplicated_other_dataset).
     """
+    if is_vision_dataset(dataset.column_names) or (
+        other_dataset is not None and is_vision_dataset(other_dataset.column_names)
+    ):
+        # Rows are hashed via str(), and decoded images stringify to memory addresses.
+        LOG.warning("Skipping exact deduplication for multimodal (image) datasets.")
+        return dataset, other_dataset
+
     # Deduplicate primary dataset
     LOG.info(
         f"Starting deduplication for {dataset_name} dataset. Original size: {len(dataset)}"

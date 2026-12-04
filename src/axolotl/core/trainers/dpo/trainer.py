@@ -1,16 +1,13 @@
 """DPO trainer for axolotl"""
 
-import gc
 import inspect
 from functools import wraps
-from typing import Any, Dict, Union
 
-import torch
-from torch import nn
 from transformers import PreTrainedTokenizerBase, ProcessorMixin
 from trl import DPOTrainer
 
 from axolotl.core.trainers.mixins import (
+    CheckpointWriteRetryMixin,
     DistributedParallelMixin,
     RngLoaderMixin,
     SchedulerMixin,
@@ -24,6 +21,7 @@ from axolotl.utils.data.utils import remove_double_bos_token
 
 
 class AxolotlDPOTrainer(
+    CheckpointWriteRetryMixin,
     RngLoaderMixin,
     SchedulerMixin,
     OptimizerMixin,
@@ -89,14 +87,3 @@ class AxolotlDPOTrainer(
             result = remove_double_bos_token(result, bos_token_id)
 
         return result
-
-    def training_step(
-        self,
-        model: nn.Module,
-        inputs: Dict[str, Union[torch.Tensor, Any]],
-        num_items_in_batch=None,
-    ) -> torch.Tensor:
-        loss: torch.Tensor = super().training_step(model, inputs, num_items_in_batch)
-        gc.collect()
-        torch.cuda.empty_cache()
-        return loss

@@ -1,9 +1,9 @@
 """Utilities for axolotl.loaders module"""
 
 import contextlib
-from typing import Type
+import importlib
+from typing import Callable, Type
 
-import addict
 import torch
 import transformers
 from transformers import AutoConfig, PretrainedConfig, PreTrainedModel
@@ -148,7 +148,79 @@ def check_model_config(cfg: DictDefault, model_config: PretrainedConfig):
         )
 
 
-def load_model_config(cfg: DictDefault) -> PretrainedConfig | addict.Dict:
+def _resolve_config_class(name: str) -> type:
+    """A transformers config class name, or a dotted ``module.Class`` import path."""
+    if "." not in name:
+        return getattr(transformers, name)
+    module_name, _, class_name = name.rpartition(".")
+    return getattr(importlib.import_module(module_name), class_name)
+
+
+def modelopt_hf_quant_config(model_name: str, config_kwargs: dict) -> dict | None:
+    """The ``quantization_config`` a modelopt export records only in ``hf_quant_config.json``.
+
+    Older modelopt exports (e.g. ``nvidia/Qwen3-235B-A22B-NVFP4``, modelopt 0.33) leave
+    ``config.json`` without ``quantization_config``; newer ones write the same metadata in
+    both files. Without it the checkpoint's packed weights load against an unquantized skeleton
+    and fail with size mismatches."""
+    import json
+
+    from transformers.utils import cached_file
+
+    try:
+        path = cached_file(
+            model_name,
+            "hf_quant_config.json",
+            revision=config_kwargs.get("revision"),
+            _raise_exceptions_for_missing_entries=False,
+            _raise_exceptions_for_connection_errors=False,
+        )
+    except (OSError, ValueError):
+        return None
+    if not path:
+        return None
+    with open(path, encoding="utf-8") as handle:
+        exported = json.load(handle)
+    quantization = exported.get("quantization") or {}
+    producer = exported.get("producer") or {}
+    if producer.get("name") != "modelopt" or not quantization.get("quant_algo"):
+        return None
+    group_size = quantization.get("group_size", 16)
+    if quantization["quant_algo"] == "NVFP4":
+        spec = {
+            "dynamic": False,
+            "num_bits": 4,
+            "type": "float",
+            "group_size": group_size,
+        }
+        groups = {
+            "group_0": {
+                "input_activations": dict(spec),
+                "weights": dict(spec),
+                "targets": ["Linear"],
+            }
+        }
+    else:
+        groups = {}
+    config = {
+        "config_groups": groups,
+        "ignore": list(quantization.get("exclude_modules") or []),
+        "quant_algo": quantization["quant_algo"],
+        "producer": producer,
+        "quant_method": "modelopt",
+    }
+    if quantization.get("kv_cache_quant_algo") == "FP8":
+        config["kv_cache_scheme"] = {"dynamic": False, "num_bits": 8, "type": "float"}
+    LOG.info(
+        "%s: config.json has no quantization_config; using modelopt %s metadata from "
+        "hf_quant_config.json",
+        model_name,
+        quantization["quant_algo"],
+    )
+    return config
+
+
+def load_model_config(cfg: DictDefault) -> PretrainedConfig:
     """Loads and configures a model configuration from HuggingFace or local sources.
 
     This function determines the appropriate model config source, loads it, applies any
@@ -181,22 +253,43 @@ def load_model_config(cfg: DictDefault) -> PretrainedConfig | addict.Dict:
 
     config_cls = AutoConfig
     if cfg.cls_model_config:
-        config_cls = getattr(transformers, cfg.cls_model_config)
+        config_cls = _resolve_config_class(cfg.cls_model_config)
 
-    try:
-        model_config = config_cls.from_pretrained(
+    model_config = config_cls.from_pretrained(
+        model_config_name,
+        trust_remote_code=trust_remote_code,
+        **config_kwargs,
+    )
+
+    # FLA registers colliding model types when imported for its attention kernels.
+    native_mamba_configs = {
+        "mamba": "MambaConfig",
+        "mamba2": "Mamba2Config",
+        "falcon_mamba": "FalconMambaConfig",
+    }
+    if (
+        config_cls is AutoConfig
+        and type(model_config).__module__.startswith("fla.")
+        and model_config.model_type in native_mamba_configs
+    ):
+        native_config = getattr(
+            transformers, native_mamba_configs[model_config.model_type]
+        )
+        model_config = native_config.from_pretrained(
             model_config_name,
             trust_remote_code=trust_remote_code,
             **config_kwargs,
         )
-    except ValueError as error:
-        if "mamba" in model_config_name:
-            return addict.Dict(
-                {
-                    "model_type": "mamba",
-                }
-            )
-        raise error
+
+    if getattr(model_config, "quantization_config", None) is None:
+        # the sidecar describes the weights, which base_model_config may not ship
+        for source in dict.fromkeys((cfg.base_model, model_config_name)):
+            if not source:
+                continue
+            quantization_config = modelopt_hf_quant_config(source, config_kwargs)
+            if quantization_config is not None:
+                model_config.quantization_config = quantization_config
+                break
 
     if cfg.overrides_of_model_config:
         for key, val in cfg.overrides_of_model_config.items():
@@ -207,9 +300,16 @@ def load_model_config(cfg: DictDefault) -> PretrainedConfig | addict.Dict:
     return model_config
 
 
-def ensure_dtype(model: PreTrainedModel, dtype: torch.dtype = torch.bfloat16):
-    """Ensures all modules in the model are converted to the specified data type."""
+def ensure_dtype(
+    model: PreTrainedModel,
+    dtype: torch.dtype = torch.bfloat16,
+    keep: Callable[[str], bool] | None = None,
+):
+    """Ensures all modules in the model, except those named by ``keep``, are converted to
+    the specified data type."""
     for name, module in model.named_modules():
+        if keep is not None and keep(name):
+            continue
         weight_mismatch = False
         with contextlib.suppress(AttributeError):
             weight_mismatch = module.weight.dtype != dtype
@@ -225,15 +325,113 @@ def ensure_dtype(model: PreTrainedModel, dtype: torch.dtype = torch.bfloat16):
         if bias_mismatch:
             LOG.debug(f"Converting module {name}.bias: {module.bias.dtype} -> {dtype}")
         if weight_mismatch or bias_mismatch:
-            module.to(dtype)
+            if keep is None:
+                module.to(dtype)
+            else:
+                _to_dtype_except(module, name, dtype, keep)
+
+
+def _to_dtype_except(
+    module: torch.nn.Module,
+    prefix: str,
+    dtype: torch.dtype,
+    keep: Callable[[str], bool],
+):
+    # module.to() would recurse into kept children, e.g. a LoRA wrapper's lora_A/lora_B
+    for name, submodule in module.named_modules(prefix=prefix):
+        if keep(name):
+            continue
+        for param in submodule.parameters(recurse=False):
+            if param.is_floating_point():
+                param.data = param.data.to(dtype)
+        for buffer_name, buffer in submodule.named_buffers(recurse=False):
+            if buffer.is_floating_point():
+                setattr(submodule, buffer_name, buffer.to(dtype))
+
+
+def _cpu_storage_like(tensor: torch.Tensor) -> torch.Tensor | None:
+    """Real CPU storage matching a plain tensor's shape/dtype, or ``None`` for an opaque subclass."""
+    if type(tensor) not in (torch.Tensor, torch.nn.Parameter):
+        return None
+    try:
+        return torch.zeros_like(tensor, device="cpu")
+    except (NotImplementedError, RuntimeError):
+        # some dtypes (e.g. float4_e2m1fn_x2) have no CPU fill kernel
+        return torch.empty_like(tensor, device="cpu")
+
+
+def materialize_trainable_meta_params(model: torch.nn.Module) -> list[str]:
+    """Gives meta-device trainable params real CPU storage, because accelerate's FSDP2 prepare keys
+    its optimizer parameter remap on `data_ptr()` and every meta tensor reports 0."""
+    from torch.distributed.tensor import DTensor
+
+    replacements: dict[int, torch.nn.Parameter] = {}
+    materialized: list[str] = []
+    skipped: list[str] = []
+
+    for name, param in model.named_parameters():
+        if not (param.requires_grad and param.is_meta):
+            continue
+
+        if isinstance(param, DTensor):
+            cpu_local = _cpu_storage_like(param._local_tensor)
+            storage = (
+                None
+                if cpu_local is None
+                else DTensor.from_local(
+                    cpu_local,
+                    param.device_mesh,
+                    param.placements,
+                    run_check=False,
+                    shape=param.shape,
+                    stride=param.stride(),
+                )
+            )
+            kind = f"DTensor over {type(param._local_tensor).__name__}"
+        else:
+            storage = _cpu_storage_like(param)
+            kind = type(param).__name__
+
+        if storage is None:
+            skipped.append(f"{name} ({kind})")
+            continue
+        replacements[id(param)] = torch.nn.Parameter(storage)
+        materialized.append(name)
+
+    # only non-rank-0 has anything to do here, where LOG's main-process default drops every line
+    if skipped:
+        LOG.warning(
+            f"{len(skipped)} trainable params are on meta and cannot be materialized on "
+            f"CPU; accelerate's FSDP2 optimizer remap may not reach them: {skipped[:5]}",
+            main_process_only=False,
+        )
+
+    if not materialized:
+        return materialized
+
+    # meta -> cpu is not a compatible shallow copy, so `.data =` raises and the object is swapped
+    for module in model.modules():
+        for attr, param in module._parameters.items():
+            if param is not None and id(param) in replacements:
+                module._parameters[attr] = replacements[id(param)]
+
+    LOG.info(
+        f"materialized {len(materialized)} trainable meta params on CPU "
+        "for FSDP2 optimizer mapping",
+        main_process_only=False,
+    )
+
+    return materialized
 
 
 def get_linear_embedding_layers(model_type: str) -> list[str]:
     """Returns layer names of linear embeddings needed for LoRA based on model type."""
     if model_type == "gpt_neox":
-        return ["embed_in", "embed_out"]
+        return ["embed_in", "lm_head"]
     if model_type == "falcon":
         return ["word_embeddings", "lm_head"]
     if model_type == "nemotron_h":
         return ["embeddings", "lm_head"]
+    if model_type == "bailing_hybrid":
+        return ["word_embeddings", "lm_head"]
     return ["embed_tokens", "lm_head"]

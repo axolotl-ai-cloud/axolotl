@@ -3,18 +3,22 @@
 import importlib
 import inspect
 import os
-from typing import Any
+import warnings
+from typing import Any, Callable
 
 from huggingface_hub import snapshot_download
-from requests import HTTPError
+from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
 from trl.trainer.grpo_trainer import RewardFunc
 
-from axolotl.core.trainers.grpo.args import AxolotlAsyncGRPOConfig, AxolotlGRPOConfig
+from axolotl.core.trainers.async_grpo.config import AxolotlAsyncGRPOConfig
+from axolotl.core.trainers.async_grpo.trainer import AxolotlAsyncGRPOTrainer
+from axolotl.core.trainers.grpo.args import AxolotlGRPOConfig
 from axolotl.core.trainers.grpo.trainer import (
-    AxolotlAsyncGRPOTrainer,
-    AxolotlGRPOSequenceParallelTrainer,
+    AxolotlGRPOContextParallelTrainer,
+    AxolotlGRPOSequenceParallelTrainer,  # noqa: F401  deprecated alias, kept importable
     AxolotlGRPOTrainer,
 )
+from axolotl.integrations.base import PluginManager
 from axolotl.utils.dict import DictDefault
 from axolotl.utils.logging import get_logger
 from axolotl.utils.schemas.trl import TRLConfig
@@ -26,23 +30,36 @@ LOG = get_logger(__name__)
 class GRPOStrategy:
     """Strategy for GRPO training"""
 
+    @staticmethod
+    def is_async(cfg: DictDefault) -> bool:
+        """`trl.async_prefetch` runs on TRL's AsyncGRPOTrainer."""
+        return bool(cfg.trl and cfg.trl.async_prefetch)
+
     @classmethod
     def get_trainer_class(
         cls,
-        sequence_parallel: bool = False,
+        context_parallel: bool = False,
         async_grpo: bool = False,
+        sequence_parallel: bool | None = None,
     ) -> (
         type[AxolotlGRPOTrainer]
-        | type[AxolotlGRPOSequenceParallelTrainer]
+        | type[AxolotlGRPOContextParallelTrainer]
         | type[AxolotlAsyncGRPOTrainer]
     ):
-        if sequence_parallel and async_grpo:
-            raise ValueError(
-                "sequence_parallel and async_grpo cannot both be enabled. "
-                "Disable one of context_parallel_size > 1 or async_prefetch/use_data_producer."
+        if sequence_parallel is not None:
+            warnings.warn(
+                "`sequence_parallel` is deprecated; use `context_parallel`",
+                DeprecationWarning,
+                stacklevel=2,
             )
-        if sequence_parallel:
-            return AxolotlGRPOSequenceParallelTrainer
+            context_parallel = context_parallel or sequence_parallel
+        if context_parallel and async_grpo:
+            raise ValueError(
+                "context_parallel and async_grpo cannot both be enabled. "
+                "Disable one of context_parallel_size > 1 or async_prefetch."
+            )
+        if context_parallel:
+            return AxolotlGRPOContextParallelTrainer
         if async_grpo:
             return AxolotlAsyncGRPOTrainer
         return AxolotlGRPOTrainer
@@ -55,6 +72,36 @@ class GRPOStrategy:
             return AxolotlAsyncGRPOConfig
         return AxolotlGRPOConfig
 
+    @staticmethod
+    def get_vllm_kwargs(trl: TRLConfig, vllm_cfg: VllmConfig | None) -> dict[str, Any]:
+        """Map `trl.vllm_*` and the `vllm:` block onto TRL's vLLM training args.
+
+        Unset values are omitted so TRL's defaults apply (notably colocate's 0.3 GPU
+        memory utilization, which leaves room for training on the shared GPU).
+        """
+        kwargs: dict[str, Any] = {"use_vllm": True}
+        if trl.vllm_mode:
+            kwargs["vllm_mode"] = trl.vllm_mode
+        if trl.vllm_mode == "colocate":
+            if trl.vllm_enable_sleep_mode is not None:
+                kwargs["vllm_enable_sleep_mode"] = trl.vllm_enable_sleep_mode
+            if vllm_cfg:
+                engine_kwargs = {
+                    "vllm_gpu_memory_utilization": vllm_cfg.gpu_memory_utilization,
+                    "vllm_tensor_parallel_size": vllm_cfg.tensor_parallel_size,
+                    "vllm_max_model_length": vllm_cfg.max_model_len,
+                }
+                kwargs.update({k: v for k, v in engine_kwargs.items() if v is not None})
+        server_host = trl.vllm_server_host or (vllm_cfg.host if vllm_cfg else None)
+        if server_host:
+            kwargs["vllm_server_host"] = server_host
+        server_port = trl.vllm_server_port or (vllm_cfg.port if vllm_cfg else None)
+        if server_port:
+            kwargs["vllm_server_port"] = server_port
+        if trl.vllm_server_timeout:
+            kwargs["vllm_server_timeout"] = trl.vllm_server_timeout
+        return kwargs
+
     @classmethod
     def set_training_args_kwargs(cls, cfg: DictDefault) -> dict[str, Any]:
         grpo_args_kwargs: dict[str, Any] = {}
@@ -63,26 +110,12 @@ class GRPOStrategy:
             return grpo_args_kwargs
 
         trl: TRLConfig = cfg.trl  # type: ignore
-        vllm_cfg: VllmConfig = cfg.vllm  # type: ignore
 
         if trl.use_vllm:
-            grpo_args_kwargs["use_vllm"] = trl.use_vllm
-            if trl.vllm_mode:
-                grpo_args_kwargs["vllm_mode"] = trl.vllm_mode
-            if trl.vllm_mode == "colocate":
-                grpo_args_kwargs["vllm_enable_sleep_mode"] = trl.vllm_enable_sleep_mode  # type: ignore[attr-defined]
-                grpo_args_kwargs["vllm_gpu_memory_utilization"] = (
-                    vllm_cfg.gpu_memory_utilization
-                )
-                grpo_args_kwargs["vllm_tensor_parallel_size"] = (
-                    vllm_cfg.tensor_parallel_size
-                )
-            grpo_args_kwargs["vllm_server_host"] = trl.vllm_server_host or trl.vllm.host  # type: ignore[attr-defined]
-            grpo_args_kwargs["vllm_server_port"] = trl.vllm_server_port or trl.vllm.port  # type: ignore[attr-defined]
-            if trl.vllm_server_timeout:
-                grpo_args_kwargs["vllm_server_timeout"] = trl.vllm_server_timeout
+            grpo_args_kwargs.update(cls.get_vllm_kwargs(trl, cfg.vllm))
             if trl.vllm_guided_decoding_regex:
-                grpo_args_kwargs["vllm_guided_decoding_regex"] = (
+                # TRL >=1.7 renamed guided decoding to structured outputs.
+                grpo_args_kwargs["vllm_structured_outputs_regex"] = (
                     trl.vllm_guided_decoding_regex
                 )
 
@@ -144,6 +177,12 @@ class GRPOStrategy:
             grpo_args_kwargs["epsilon_high"] = trl.epsilon_high
 
         if trl.use_liger_loss is not None:
+            if trl.use_liger_loss:
+                LOG.warning(
+                    "`trl.use_liger_loss` is deprecated by TRL and no longer selects "
+                    "Liger's fused GRPO loss: GRPO scores tokens with TRL's fused LM "
+                    "head, so only Liger's layer kernels apply."
+                )
             grpo_args_kwargs["use_liger_kernel"] = trl.use_liger_loss
 
         if trl.multi_objective_aggregation is not None:
@@ -151,69 +190,128 @@ class GRPOStrategy:
                 trl.multi_objective_aggregation
             )
 
-        # Async GRPO fields
-        if getattr(trl, "use_data_producer", None) is not None:
-            grpo_args_kwargs["use_data_producer"] = trl.use_data_producer
-        if getattr(trl, "async_prefetch", None) is not None:
-            grpo_args_kwargs["async_prefetch"] = trl.async_prefetch
-        if getattr(trl, "prefetch_depth", None) is not None:
-            grpo_args_kwargs["prefetch_depth"] = trl.prefetch_depth
-        if getattr(trl, "vllm_sync_interval", None) is not None:
-            grpo_args_kwargs["vllm_sync_interval"] = trl.vllm_sync_interval
-        if getattr(trl, "streaming_partial_batch", None) is not None:
-            grpo_args_kwargs["streaming_partial_batch"] = trl.streaming_partial_batch
-        if getattr(trl, "streaming_min_groups", None) is not None:
-            grpo_args_kwargs["streaming_min_groups"] = trl.streaming_min_groups
-        if getattr(trl, "vllm_importance_sampling_correction", None) is not None:
+        # Entropy regularization (TRL >= 1.8)
+        if trl.entropy_coef is not None:
+            grpo_args_kwargs["entropy_coef"] = trl.entropy_coef
+        if trl.use_adaptive_entropy is not None:
+            grpo_args_kwargs["use_adaptive_entropy"] = trl.use_adaptive_entropy
+        if trl.entropy_target is not None:
+            grpo_args_kwargs["entropy_target"] = trl.entropy_target
+        if trl.entropy_coef_delta is not None:
+            grpo_args_kwargs["entropy_coef_delta"] = trl.entropy_coef_delta
+        if trl.entropy_coef_min is not None:
+            grpo_args_kwargs["entropy_coef_min"] = trl.entropy_coef_min
+        if trl.entropy_coef_max is not None:
+            grpo_args_kwargs["entropy_coef_max"] = trl.entropy_coef_max
+
+        # Bidirectional vLLM importance-sampling clip (TRL >= 1.6)
+        if trl.vllm_importance_sampling_clip_min is not None:
+            grpo_args_kwargs["vllm_importance_sampling_clip_min"] = (
+                trl.vllm_importance_sampling_clip_min
+            )
+        if trl.vllm_importance_sampling_clip_max is not None:
+            grpo_args_kwargs["vllm_importance_sampling_clip_max"] = (
+                trl.vllm_importance_sampling_clip_max
+            )
+
+        if trl.log_multimodal is not None:
+            grpo_args_kwargs["log_multimodal"] = trl.log_multimodal
+
+        if trl.vllm_importance_sampling_correction is not None:
             grpo_args_kwargs["vllm_importance_sampling_correction"] = (
                 trl.vllm_importance_sampling_correction
             )
-        if getattr(trl, "vllm_importance_sampling_mode", None) is not None:
+        if trl.vllm_importance_sampling_mode is not None:
             grpo_args_kwargs["vllm_importance_sampling_mode"] = (
                 trl.vllm_importance_sampling_mode
             )
-        if getattr(trl, "vllm_importance_sampling_cap", None) is not None:
+        if trl.vllm_importance_sampling_cap is not None:
             grpo_args_kwargs["vllm_importance_sampling_cap"] = (
                 trl.vllm_importance_sampling_cap
             )
-        if getattr(trl, "off_policy_mask_threshold", None) is not None:
+        if trl.off_policy_mask_threshold is not None:
             grpo_args_kwargs["off_policy_mask_threshold"] = (
                 trl.off_policy_mask_threshold
             )
-        if getattr(trl, "use_bias_correction_kl", None) is not None:
+        if trl.use_bias_correction_kl is not None:
             grpo_args_kwargs["use_bias_correction_kl"] = trl.use_bias_correction_kl
 
-        # Fast Async GRPO fields
-        if getattr(trl, "reward_num_workers", None) is not None:
-            grpo_args_kwargs["reward_num_workers"] = trl.reward_num_workers
-        if getattr(trl, "replay_buffer_size", None) is not None:
-            grpo_args_kwargs["replay_buffer_size"] = trl.replay_buffer_size
-        if getattr(trl, "replay_recompute_logps", None) is not None:
-            grpo_args_kwargs["replay_recompute_logps"] = trl.replay_recompute_logps
-        if getattr(trl, "reroll_start_fraction", None) is not None:
-            grpo_args_kwargs["reroll_start_fraction"] = trl.reroll_start_fraction
-        if getattr(trl, "reroll_max_groups", None) is not None:
-            grpo_args_kwargs["reroll_max_groups"] = trl.reroll_max_groups
-        if getattr(trl, "skip_zero_advantage_batches", None) is not None:
-            grpo_args_kwargs["skip_zero_advantage_batches"] = (
-                trl.skip_zero_advantage_batches
+        if trl.vllm_merge_check_interval is not None:
+            grpo_args_kwargs["vllm_merge_check_interval"] = (
+                trl.vllm_merge_check_interval
             )
-        if getattr(trl, "vllm_lora_sync", None) is not None:
-            grpo_args_kwargs["vllm_lora_sync"] = trl.vllm_lora_sync
-
-        # Batch flattening (top-level config, not under trl)
-        if getattr(cfg, "batch_flattening", None):
-            grpo_args_kwargs["batch_flattening"] = cfg.batch_flattening
 
         return grpo_args_kwargs
 
     @classmethod
+    def set_async_training_args_kwargs(cls, cfg: DictDefault) -> dict[str, Any]:
+        """Map the `trl:` block onto AxolotlAsyncGRPOConfig (TRL's AsyncGRPOConfig)."""
+        trl: TRLConfig = cfg.trl  # type: ignore
+        vllm_cfg: VllmConfig | None = cfg.vllm
+        host = trl.vllm_server_host or (vllm_cfg.host if vllm_cfg else None)
+        if not host or host in ("0.0.0.0", "::"):  # nosec B104
+            # A bind-all address is where the server listens, not where to reach it.
+            host = "localhost"
+        port = trl.vllm_server_port or (vllm_cfg.port if vllm_cfg else None) or 8000
+        kwargs: dict[str, Any] = {"vllm_server_base_url": f"http://{host}:{port}"}
+
+        scale_rewards = trl.scale_rewards
+        if isinstance(scale_rewards, bool):
+            scale_rewards = "group" if scale_rewards else "none"
+        optional = {
+            "vllm_server_timeout": trl.vllm_server_timeout,
+            "num_generations": trl.num_generations,
+            "max_completion_length": trl.max_completion_length,
+            "temperature": trl.temperature,
+            "top_p": trl.top_p,
+            "top_k": trl.top_k,
+            "min_p": trl.min_p,
+            "repetition_penalty": trl.repetition_penalty,
+            "chat_template_kwargs": trl.chat_template_kwargs,
+            "loss_type": trl.loss_type,
+            "epsilon": trl.epsilon,
+            "epsilon_high": trl.epsilon_high,
+            "log_completions": trl.log_completions,
+            "num_completions_to_print": trl.num_completions_to_print,
+            "weight_sync_steps": trl.weight_sync_steps,
+            "max_staleness": trl.max_staleness,
+            "queue_maxsize": trl.queue_maxsize,
+            "request_timeout": trl.request_timeout,
+            "weight_sync_timeout": trl.weight_sync_timeout,
+            "heartbeat_stale_after_s": trl.heartbeat_stale_after_s,
+            "fork_threshold_tokens": trl.fork_threshold_tokens,
+            "max_tool_calling_iterations": trl.max_tool_calling_iterations,
+            "router_aux_loss_coef": trl.router_aux_loss_coef,
+            "max_inflight_tasks": trl.max_inflight_tasks,
+            "token_budget": trl.token_budget,
+            "scoring_token_budget": trl.scoring_token_budget,
+            "reward_weights": trl.reward_weights,
+            "multi_objective_aggregation": trl.multi_objective_aggregation,
+            "scale_rewards": scale_rewards,
+            "mask_truncated_completions": trl.mask_truncated_completions,
+            "skip_zero_advantage_batches": trl.skip_zero_advantage_batches,
+            "reward_num_workers": trl.reward_num_workers,
+            "vllm_importance_sampling_mode": trl.vllm_importance_sampling_mode,
+            "vllm_importance_sampling_cap": trl.vllm_importance_sampling_cap,
+            "vllm_importance_sampling_clip_min": trl.vllm_importance_sampling_clip_min,
+            "vllm_importance_sampling_clip_max": trl.vllm_importance_sampling_clip_max,
+            "num_sampler_logprobs": trl.num_sampler_logprobs,
+            "vllm_merge_check_interval": trl.vllm_merge_check_interval,
+        }
+        kwargs.update(
+            {key: value for key, value in optional.items() if value is not None}
+        )
+        return kwargs
+
+    @classmethod
     def set_trainer_args(cls, cfg: DictDefault) -> list[Any]:
         trainer_args = []
-        if cfg.trl and cfg.trl.reward_funcs:
-            reward_funcs = []
-            for reward_func_fqn in cfg.trl.reward_funcs:
-                reward_funcs.append(cls.get_reward_func(reward_func_fqn))
+        reward_funcs = [
+            cls.get_reward_func(reward_func_fqn)
+            for reward_func_fqn in (cfg.trl.reward_funcs if cfg.trl else None) or []
+        ]
+        reward_funcs.extend(PluginManager.get_instance().get_reward_funcs(cfg))
+        if reward_funcs:
             trainer_args.append(reward_funcs)
 
         return trainer_args
@@ -254,8 +352,8 @@ class GRPOStrategy:
                 or a HF hub path to the reward model.
 
         Returns:
-            RewardFunc: A callable that accepts prompts and completions and returns rewards,
-                or a path to a reward model.
+            A callable that accepts prompts and completions and returns rewards, or a
+                path to a reward model.
 
         Raises:
             ValueError: If the reward function does not accept at least two arguments.
@@ -283,13 +381,13 @@ class GRPOStrategy:
                 snapshot_download(reward_func_fqn, repo_type="model")
                 LOG.info(pretrained_log_msg)
                 return reward_func_fqn
-            except HTTPError:
+            except (HfHubHTTPError, LocalEntryNotFoundError):
                 raise ValueError(
                     f"Reward function {reward_func_fqn} not found."
                 ) from exc
 
     @classmethod
-    def get_rollout_func(cls, rollout_func_fqn: str):
+    def get_rollout_func(cls, rollout_func_fqn: str) -> Callable[..., Any]:
         """
         Returns the rollout function from the given fully qualified name.
 
@@ -298,7 +396,7 @@ class GRPOStrategy:
                                     (e.g. my_module.my_rollout_func)
 
         Returns:
-            Callable rollout function
+            The rollout function.
         """
         try:
             rollout_func_module_name = rollout_func_fqn.split(".")[-1]

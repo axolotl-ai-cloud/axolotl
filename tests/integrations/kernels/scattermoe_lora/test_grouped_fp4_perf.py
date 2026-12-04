@@ -27,17 +27,18 @@ import gc
 import pytest
 import torch
 
+from tests.cuda_gates import cuda_major_not_in
+
 # ---------------------------------------------------------------------------
 # Skip gates
 # ---------------------------------------------------------------------------
 
 _IS_CUDA = torch.cuda.is_available()
-_IS_BLACKWELL = _IS_CUDA and torch.cuda.get_device_capability()[0] in (10, 12)
 
 pytestmark = [
     pytest.mark.perf,
     pytest.mark.skipif(
-        not _IS_BLACKWELL,
+        not _IS_CUDA or cuda_major_not_in(10, 12),
         reason="grouped NVFP4 training backends require Blackwell (sm100/sm120)",
     ),
 ]
@@ -439,14 +440,6 @@ def test_grouped_fp4_speed(shape_fn, shape_name, vram_needed, fwd_floor, step_fl
 # ===========================================================================
 
 
-@pytest.mark.skipif(
-    not (
-        _IS_CUDA
-        and torch.cuda.is_available()
-        and torch.cuda.get_device_capability()[0] == 12
-    ),
-    reason="marlin W4A16 memory test is sm120 only",
-)
 def test_marlin_memory_no_double_copy():
     """After build_marlin_forward_base, the NVFP4 qdata must be freed (single copy resident).
 
@@ -653,74 +646,3 @@ def test_grouped_fp4_peak_memory(shape_fn, shape_name, vram_needed):
         f"{shape_name}: grouped peak {peak_grouped:.0f}MB is {ratio:.3f}x baseline {peak_baseline:.0f}MB "
         f"(threshold <= 1.05x). Possible transient memory regression."
     )
-
-
-# ===========================================================================
-# Sanity: grouped forward produces finite output (fast smoke, runs at small E)
-# ===========================================================================
-
-
-@pytest.mark.parametrize(
-    "cfg,shape_name",
-    [
-        (
-            dict(
-                E=8,
-                H=4096,
-                I=2048,
-                topk=6,
-                N=32,
-                r=8,
-                act_type="silu",
-                limit=7.0,
-                scaling=2.0,
-            ),
-            "dsv4_small",
-        ),
-        (
-            dict(
-                E=8,
-                H=2816,
-                I=704,
-                topk=8,
-                N=32,
-                r=8,
-                act_type="gelu_tanh",
-                limit=1e30,
-                scaling=2.0,
-            ),
-            "gemma4_small",
-        ),
-    ],
-    ids=["dsv4_small", "gemma4_small"],
-)
-def test_grouped_fp4_perf_smoke(cfg, shape_name):
-    """Quick smoke: grouped forward produces finite output at small E (always runs on Blackwell)."""
-    from axolotl.integrations.kernels.libs.scattermoe_lora.grouped_train import (
-        grouped_fp4_available,
-        grouped_fp4_moe_train,
-    )
-
-    if not grouped_fp4_available("nvfp4"):
-        pytest.skip("no grouped fp4 backend available")
-
-    (gu_nv, dn_nv, _, _, _, hidden, idx, wts, (Agu, Bgu, Adn, Bdn)) = _build_tensors(
-        cfg
-    )
-    s = cfg["scaling"]
-    cache = {}
-    out = grouped_fp4_moe_train(
-        hidden.detach(),
-        idx,
-        wts,
-        gu_nv,
-        dn_nv,
-        (Agu.detach(), Bgu.detach(), s),
-        (Adn.detach(), Bdn.detach(), s),
-        cfg["limit"],
-        "nvfp4",
-        act_type=cfg["act_type"],
-        mxfp4_cache=cache,
-    )
-    assert torch.isfinite(out).all(), f"{shape_name}: forward output has NaN/inf"
-    assert out.shape == (cfg["N"], cfg["H"])

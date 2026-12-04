@@ -13,7 +13,7 @@ from transformers.utils import is_torch_bf16_gpu_available
 
 from axolotl.utils.dict import DictDefault
 
-from tests.e2e.utils import check_tensorboard, require_torch_2_6_0
+from tests.e2e.utils import check_tensorboard
 
 AXOLOTL_ROOT = Path(__file__).parent.parent.parent.parent
 
@@ -29,7 +29,6 @@ class TestPackedFlex:
     Test case for Packed training of llama models
     """
 
-    @require_torch_2_6_0
     def test_loss_llama(self, temp_dir):
         cfg = DictDefault(
             {
@@ -51,7 +50,7 @@ class TestPackedFlex:
                 "num_epochs": 1,
                 "micro_batch_size": 2,
                 "gradient_accumulation_steps": 2,
-                "gradient_checkpointing": True,
+                "activation_checkpointing": True,
                 "output_dir": temp_dir,
                 "dataset_prepared_path": temp_dir + "/last_run_prepared",
                 "learning_rate": 0.00001,

@@ -2,17 +2,24 @@
 Simple end-to-end test for Cut Cross Entropy integration
 """
 
+from pathlib import Path
+
 import pytest
+from safetensors.torch import load_file
 
 from axolotl.common.datasets import load_datasets
 from axolotl.train import train
-from axolotl.utils import get_pytorch_version
 from axolotl.utils.config import normalize_config, prepare_plugins, validate_config
 from axolotl.utils.dict import DictDefault
 
 from tests.e2e.utils import (
     check_model_output_exists,
     check_tensorboard_loss_decreased,
+    requires_flash_attn,
+)
+
+pytestmark = pytest.mark.skip_xpu(
+    reason="CUDA-only: Cut Cross Entropy requires an Ampere-or-newer CUDA GPU"
 )
 
 
@@ -56,27 +63,36 @@ class TestCutCrossEntropyIntegration:
     e2e tests for cut_cross_entropy integration with Axolotl
     """
 
-    def test_llama_w_cce(self, min_cfg, temp_dir):
-        cfg = DictDefault(min_cfg)
-        cfg = validate_config(cfg)
+    @pytest.mark.parametrize(
+        "cce_overrides",
+        [
+            {},
+            {"cut_cross_entropy_accum_c_fp32": True},
+            {
+                "cut_cross_entropy_accum_c_fp32": True,
+                "cut_cross_entropy_c_grad_chunk_size": "auto",
+            },
+        ],
+        ids=["default", "accum_c_fp32", "chunked_auto"],
+    )
+    def test_llama_w_cce(self, min_cfg, temp_dir, cce_overrides):
+        cfg = DictDefault(min_cfg | cce_overrides)
+        # plugin args only merge into the schema once the plugin is registered
         prepare_plugins(cfg)
+        cfg = validate_config(cfg)
+        assert cfg.cut_cross_entropy
         normalize_config(cfg)
         dataset_meta = load_datasets(cfg=cfg)
 
-        major, minor, _ = get_pytorch_version()
-        if (major, minor) < (2, 4):
-            with pytest.raises(ImportError):
-                train(cfg=cfg, dataset_meta=dataset_meta)
-        else:
-            train(cfg=cfg, dataset_meta=dataset_meta)
-            check_model_output_exists(temp_dir, cfg)
-            check_tensorboard_loss_decreased(
-                temp_dir + "/runs",
-                initial_window=5,
-                final_window=5,
-                max_initial=2.2,
-                max_final=2.0,
-            )
+        train(cfg=cfg, dataset_meta=dataset_meta)
+        check_model_output_exists(temp_dir, cfg)
+        check_tensorboard_loss_decreased(
+            temp_dir + "/runs",
+            initial_window=5,
+            final_window=5,
+            max_initial=2.2,
+            max_final=2.0,
+        )
 
     def test_qwen2_w_cce(self, temp_dir):
         cfg = DictDefault(
@@ -111,30 +127,26 @@ class TestCutCrossEntropyIntegration:
                 "seed": 42,
             }
         )
-        cfg = validate_config(cfg)
         prepare_plugins(cfg)
+        cfg = validate_config(cfg)
+        assert cfg.cut_cross_entropy
         normalize_config(cfg)
         dataset_meta = load_datasets(cfg=cfg)
 
-        major, minor, _ = get_pytorch_version()
-        if (major, minor) < (2, 4):
-            with pytest.raises(ImportError):
-                train(cfg=cfg, dataset_meta=dataset_meta)
-        else:
-            train(cfg=cfg, dataset_meta=dataset_meta)
-            check_model_output_exists(temp_dir, cfg)
-            check_tensorboard_loss_decreased(
-                temp_dir + "/runs",
-                initial_window=5,
-                final_window=5,
-                max_initial=5.0,
-                max_final=4.7,
-            )
+        train(cfg=cfg, dataset_meta=dataset_meta)
+        check_model_output_exists(temp_dir, cfg)
+        check_tensorboard_loss_decreased(
+            temp_dir + "/runs",
+            initial_window=5,
+            final_window=5,
+            max_initial=5.0,
+            max_final=4.7,
+        )
 
     @pytest.mark.parametrize(
         "attention_type",
         [
-            "flash_attention",
+            pytest.param("flash_attention", marks=requires_flash_attn),
             "sdp_attention",
             # "xformers_attention",
         ],
@@ -146,22 +158,45 @@ class TestCutCrossEntropyIntegration:
                 attention_type: True,
             }
         )
-        cfg = validate_config(cfg)
         prepare_plugins(cfg)
+        cfg = validate_config(cfg)
+        assert cfg.cut_cross_entropy
         normalize_config(cfg)
         dataset_meta = load_datasets(cfg=cfg)
 
-        major, minor, _ = get_pytorch_version()
-        if (major, minor) < (2, 4):
-            with pytest.raises(ImportError):
-                train(cfg=cfg, dataset_meta=dataset_meta)
-        else:
-            train(cfg=cfg, dataset_meta=dataset_meta)
-            check_model_output_exists(temp_dir, cfg)
-            check_tensorboard_loss_decreased(
-                temp_dir + "/runs",
-                initial_window=5,
-                final_window=5,
-                max_initial=2.2,
-                max_final=2.0,
-            )
+        train(cfg=cfg, dataset_meta=dataset_meta)
+        check_model_output_exists(temp_dir, cfg)
+        check_tensorboard_loss_decreased(
+            temp_dir + "/runs",
+            initial_window=5,
+            final_window=5,
+            max_initial=2.2,
+            max_final=2.0,
+        )
+
+    def test_llama_lora_lm_head_w_cce(self, min_cfg, temp_dir):
+        cfg = DictDefault(
+            min_cfg
+            | {
+                "adapter": "lora",
+                "lora_r": 8,
+                "lora_alpha": 16,
+                "lora_dropout": 0.0,
+                "lora_target_modules": ["q_proj", "v_proj", "lm_head"],
+                "max_steps": 5,
+            }
+        )
+        prepare_plugins(cfg)
+        cfg = validate_config(cfg)
+        assert cfg.cut_cross_entropy
+        normalize_config(cfg)
+        dataset_meta = load_datasets(cfg=cfg)
+
+        train(cfg=cfg, dataset_meta=dataset_meta)
+        check_model_output_exists(temp_dir, cfg)
+
+        # lora_B starts at zero, so a head adapter CCE never saw would be saved as all zeros.
+        adapter = load_file(str(Path(temp_dir) / "adapter_model.safetensors"))
+        lm_head_b = [v for k, v in adapter.items() if "lm_head" in k and "lora_B" in k]
+        assert lm_head_b, list(adapter)
+        assert all(t.float().abs().sum() > 0 for t in lm_head_b)

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 import addict
 import torch
-import transformers
+from accelerate.utils.memory import clear_device_cache
 from transformers import (
     PretrainedConfig,
     PreTrainedModel,
@@ -20,18 +20,28 @@ from transformers import (
 )
 from transformers.modeling_flash_attention_utils import is_flash_attn_available
 
-from axolotl.integrations.base import PluginManager
 from axolotl.model_support import (
     ModelHookContext,
     ModelHookPhase,
+    Unsupported,
     check_capability,
     get_model_support,
     get_model_support_for_cfg,
+    resolve_model_support,
     run_model_support_hooks,
+)
+from axolotl.monkeypatch.models.recurrent_support import (
+    packs_async_grpo_rollouts,
+    trains_on_packed_rows,
 )
 from axolotl.monkeypatch.multipack import (
     SUPPORTED_MULTIPACK_MODEL_TYPES,
     patch_for_multipack,
+)
+from axolotl.utils.activation_checkpointing import (
+    checkpointing_config,
+    fsdp_checkpointing_enabled,
+    offload_placement,
 )
 from axolotl.utils.dict import DictDefault
 from axolotl.utils.logging import get_logger
@@ -40,7 +50,13 @@ if TYPE_CHECKING:
     from transformers import ProcessorMixin
 
 LOG = get_logger(__name__)
-PLUGIN_MANAGER = PluginManager.get_instance()
+
+
+def rl_trainer_builds_adapter(cfg) -> bool:
+    """DPO, IPO and KTO hand TRL the LoRA config and TRL builds the PeftModel in the trainer."""
+    from axolotl.utils.schemas.enums import RLType
+
+    return bool(cfg.adapter) and cfg.rl in (RLType.DPO, RLType.IPO, RLType.KTO)
 
 
 class PatchManager:
@@ -122,23 +138,24 @@ class PatchManager:
     def apply_pre_model_load_patches(self):
         """Apply pre-model load patches based on config."""
         self._deactivate_hf_async_load()
+        self._apply_parallel_weight_conversion()
         self._apply_torchao_patches()
         self._apply_transformers_patches()
         # self._apply_flex_attention_patches()
         self._apply_flash_attention_patches()
         self._apply_chunked_cross_entropy_patch()
         self._apply_sageattn_patches()
-        self._apply_flash_attn_4_patches()
         self._apply_fsdp_patches()
         self._apply_adapter_patches()
         # Must precede fused-RoPE patches: re-parses ``Attention.forward``
         # via ``inspect.getsource``; the QKV regex misses on a patched body.
         self._apply_self_attention_lora_patch()
+        self._apply_model_support_registrations()
         self._apply_model_support_pre_load_hook()
+        self._apply_causal_conv1d_hub_patch()
         self._apply_model_specific_patches()
         self._apply_fp8_patches()
         self._apply_flash_attention_peft_patches()
-        self._apply_gradient_checkpointing_patches()
         self._patch_attention()
         self._apply_multipack_patches()
         self._apply_sdpa_varlen_patch()
@@ -148,10 +165,8 @@ class PatchManager:
         self._apply_mistral_cross_entropy_patch()
         self._apply_fsdp2_bnb_patches()
         self._apply_patch_deepspeed_zero3()
-        self._apply_voxtral_patches()
         self._apply_apertus_patches()
         self._apply_trl_vllm_patches()
-        self._apply_trl_trainer_utils_patches()
 
     def apply_post_plugin_pre_model_load_patches(self):
         """Apply post plugin-pre_model_load load patches based on config."""
@@ -169,9 +184,13 @@ class PatchManager:
             patch_evaluation_loop,
             patch_maybe_log_save_evaluate,
         )
+        from axolotl.monkeypatch.transformers_num_parameters import (
+            patch_num_parameters,
+        )
 
         patch_evaluation_loop()
         patch_maybe_log_save_evaluate()
+        patch_num_parameters()
 
     def apply_post_model_build_patches(self, model: PreTrainedModel):
         """Apply patches right after model build, before post-load setup."""
@@ -183,9 +202,8 @@ class PatchManager:
         )
 
         if self.cfg.model_config_type == "nemotron_h":
-            # Must run after model build because NemotronHForCausalLM.__init__
-            # calls register_nemotron_h_conversion_mapping() with overwrite=True,
-            # which would clobber any earlier fix.
+            # Runs after model build so a re-registration during checkpoint
+            # construction cannot clobber the fix.
             self._fix_nemotron_h_conversion_mapping()
 
         # Gemma 4 hybrid attention runs here in post-build (NOT post-load):
@@ -200,8 +218,58 @@ class PatchManager:
         self._apply_gemma4_loss_kwargs()
         self._finalize_moe_expert_quantization(model)
 
+    def _apply_model_support_registrations(self):
+        support = get_model_support(self.cfg.model_config_type)
+        if support is None:
+            return
+        registrations = resolve_model_support(support).registrations
+
+        conversions_provider = registrations.weight_conversions
+        conversions = (
+            conversions_provider() if conversions_provider is not None else None
+        )
+        if conversions:
+            from axolotl.utils.weight_conversions import register_weight_conversions
+
+            for key, entries in conversions.items():
+                entries = list(entries)
+                register_weight_conversions(key, entries)
+                self._warn_irreversible_weight_transforms(key, entries)
+
+        patch_provider = registrations.patch_mappings
+        patch_mapping = patch_provider() if patch_provider is not None else None
+        if patch_mapping:
+            from transformers.monkey_patching import register_patch_mapping
+
+            register_patch_mapping(dict(patch_mapping), overwrite=True)
+
+    @staticmethod
+    def _warn_irreversible_weight_transforms(key: str, transforms: list) -> None:
+        """``save_pretrained(save_original_format=True)`` reverses registered
+        conversions; surface irreversible entries at registration instead of at
+        save time."""
+        for transform in transforms:
+            problems = []
+            if getattr(transform, "quantization_operation", None) is not None:
+                problems.append("a quantization operation")
+            for operation in getattr(transform, "operations", None) or ():
+                try:
+                    _ = operation.reverse_op
+                except Exception:  # pylint: disable=broad-exception-caught
+                    problems.append(f"no reverse for {type(operation).__name__}")
+            if problems:
+                LOG.warning(
+                    "Weight conversion registered for %s cannot be reversed at save "
+                    "time (%s); saving will fail or emit the converted (non-original) "
+                    "checkpoint layout.",
+                    key,
+                    "; ".join(problems),
+                )
+
     def _apply_model_support_pre_load_hook(self):
         support = get_model_support(self.cfg.model_config_type)
+        if self.cfg.fused_attn_kernel:
+            check_capability(support, "fused_attn_kernel", self.cfg.model_config_type)
         run_model_support_hooks(
             support,
             ModelHookPhase.BEFORE_MODEL_BUILD,
@@ -221,6 +289,16 @@ class PatchManager:
         self._apply_scaling_softmax_patch(model)
         self._apply_fp8_attention_patches(model)
         self._apply_tiled_mlp_post_load(model)
+        self._apply_tree_packing(model)
+
+    def _apply_tree_packing(self, model: PreTrainedModel):
+        """Make a recurrent model's mixers follow async GRPO's prefix trie."""
+        if not packs_async_grpo_rollouts(self.cfg):
+            return
+        from axolotl.monkeypatch.models.tree_packing import packing_support
+
+        support = packing_support(model)
+        LOG.info(f"Async GRPO packs {support.mode}: {support.reason}")
 
     def _apply_gemma4_loss_kwargs(self):
         # Flip accepts_loss_kwargs True so the Trainer normalizes loss by
@@ -382,15 +460,23 @@ class PatchManager:
 
                 patch_move_missing_keys_meta_for_fsdp()
 
-        if self.cfg.context_parallel_size > 1 or (
-            self.cfg.fsdp_config and str(self.cfg.fsdp_version) == "2"
-        ):
+        if self.cfg.context_parallel_size > 1 or self.cfg.fsdp_config:
             from axolotl.monkeypatch.accelerate.parallelism_config import (
                 patch_parallelism_config,
             )
 
             patch_parallelism_config()
-        if self.cfg.fsdp_config and str(self.cfg.fsdp_version) == "2":
+        if (
+            self.cfg.fsdp_config
+            and self.cfg.adapter
+            and fsdp_checkpointing_enabled(self.cfg)
+        ):
+            from axolotl.monkeypatch.peft.state_dict import (
+                patch_peft_checkpoint_wrapper_prefixes,
+            )
+
+            patch_peft_checkpoint_wrapper_prefixes()
+        if self.cfg.fsdp_config:
             from axolotl.monkeypatch.accelerate.float8_fsdp import patch_float8_fsdp
             from axolotl.monkeypatch.accelerate.fsdp2 import (
                 patch_accelerate_fsdp2,
@@ -398,6 +484,13 @@ class PatchManager:
             )
 
             patch_accelerate_fsdp2()
+            from axolotl.monkeypatch.accelerate.fsdp2_checkpoint import (
+                patch_fsdp2_full_checkpoint,
+                patch_sharded_adapter_state,
+            )
+
+            patch_fsdp2_full_checkpoint()
+            patch_sharded_adapter_state()
             # FSDP2 sharding for any torchao Float8Tensor weights (no-op without torchao)
             patch_float8_fsdp()
             if self.cfg.fsdp_config.cpu_ram_efficient_loading:
@@ -409,10 +502,15 @@ class PatchManager:
 
     def _apply_adapter_patches(self):
         """Apply patches for adapter configurations."""
-        if self.cfg.adapter and self.cfg.embeddings_skip_upcast:
+        from axolotl.loaders.model import should_skip_peft_embedding_upcast
+
+        if should_skip_peft_embedding_upcast(self.cfg):
+            from axolotl.loaders.utils import get_linear_embedding_layers
             from axolotl.monkeypatch.peft.utils import patch_peft_prep_code
 
-            patch_peft_prep_code()
+            patch_peft_prep_code(
+                get_linear_embedding_layers(self.cfg.model_config_type)
+            )
 
     def _apply_flex_attention_patches(self):
         """Apply patches for flexible attention."""
@@ -430,15 +528,6 @@ class PatchManager:
             from axolotl.monkeypatch.attention.sage_attn import patch_sageattn
 
             patch_sageattn()
-
-    def _apply_flash_attn_4_patches(self):
-        """Auto-apply FA4 when flash_attention is enabled and FA4 is available on SM90+."""
-        if not self.cfg.attn_uses_flash_lib:
-            return
-
-        from axolotl.monkeypatch.attention.flash_attn_4 import patch_flash_attn_4
-
-        patch_flash_attn_4(self.model_config)
 
     _FUSED_ATTN_KERNEL_SUPPORTED = (
         "qwen3",
@@ -462,6 +551,11 @@ class PatchManager:
         if not getattr(cfg, "fused_attn_kernel", False):
             return
         mct = getattr(cfg, "model_config_type", None)
+        support = get_model_support(mct)
+        check_capability(support, "fused_attn_kernel", mct)
+        resolved = resolve_model_support(support)
+        if resolved is not None and "fused_attn_kernel" in resolved.capabilities:
+            return
         if mct and mct not in PatchManager._FUSED_ATTN_KERNEL_SUPPORTED:
             LOG.warning(
                 "`fused_attn_kernel: true` is set but model_config_type=%r is not "
@@ -470,6 +564,15 @@ class PatchManager:
                 mct,
                 sorted(PatchManager._FUSED_ATTN_KERNEL_SUPPORTED),
             )
+
+    def _apply_causal_conv1d_hub_patch(self):
+        """Short causal convs on the hub kernel when the package is missing."""
+        if getattr(self.cfg, "use_kernels", None):
+            # kernelize maps these through transformers' own hub mapping
+            return
+        from axolotl.monkeypatch.models.causal_conv1d_hub import patch_causal_conv1d
+
+        patch_causal_conv1d(self.cfg.model_config_type)
 
     def _apply_model_specific_patches(self):
         """Apply patches specific to model architectures."""
@@ -490,63 +593,56 @@ class PatchManager:
 
             patch_llama4_linearized_modeling()
 
-        ssm_hybrid_patch_needed = (
-            self.cfg.sample_packing or self.cfg.context_parallel_size > 1
-        )
+        # packed rows (multipack, async GRPO) and flattened batches mark document
+        # boundaries with position_ids restarting at 0; recurrent mixers need
+        # that threaded into their kernels as seq_idx / cu_seqlens.
+        packed_boundaries_needed = trains_on_packed_rows(self.cfg)
+        if packs_async_grpo_rollouts(self.cfg):
+            from axolotl.monkeypatch.models.tree_packing import hooked_model_types
 
-        if self.cfg.model_config_type == "nemotron_h" and ssm_hybrid_patch_needed:
-            from transformers.models.nemotron_h.modeling_nemotron_h import (
-                NemotronHPreTrainedModel,
-            )
+            # tree-recurrence's hooks follow async GRPO's trie through the stock
+            # forwards, which the packing patches would replace
+            if self.cfg.model_config_type in hooked_model_types():
+                packed_boundaries_needed = False
 
+        if self.cfg.model_config_type == "nemotron_h":
             from axolotl.monkeypatch.models.nemotron_h.modeling import (
+                guard_nemotron_h_fused_scan,
                 patch_nemotron_h_modeling_packing,
             )
 
-            patch_nemotron_h_modeling_packing()
-            # supports_gradient_checkpointing is only enabled after
-            # patch_nemotron_h_modeling_packing() installs the GC-compatible
-            # NemotronHBlock.forward. Without the patch, upstream marks this
-            # False because the original block forward is not GC-safe.
-            NemotronHPreTrainedModel.supports_gradient_checkpointing = True
+            # The fused Mamba2 kernel applies out_proj itself, which a
+            # quantized weight cannot serve; guard it for every run.
+            guard_nemotron_h_fused_scan()
 
-        if self.cfg.model_config_type == "falcon_h1" and ssm_hybrid_patch_needed:
+            if packed_boundaries_needed:
+                patch_nemotron_h_modeling_packing(
+                    kernels_enabled=bool(getattr(self.cfg, "use_kernels", False))
+                )
+
+        if self.cfg.model_config_type == "falcon_h1" and packed_boundaries_needed:
             from axolotl.monkeypatch.models.falcon_h1.modeling import (
                 patch_falcon_h1_modeling_packing,
             )
 
             patch_falcon_h1_modeling_packing()
 
-        if self.cfg.model_config_type == "granitemoehybrid" and ssm_hybrid_patch_needed:
+        if (
+            self.cfg.model_config_type == "granitemoehybrid"
+            and packed_boundaries_needed
+        ):
             from axolotl.monkeypatch.models.granitemoehybrid.modeling import (
                 patch_granitemoehybrid_modeling_packing,
             )
 
             patch_granitemoehybrid_modeling_packing()
 
+        if packed_boundaries_needed:
+            self._apply_linear_attention_packing_patches()
+            self._apply_ssm_packing_patches()
+
         # Patches requiring CUDA
         if torch.cuda.is_available():
-            if self.cfg.model_config_type == "qwen3_next" and self.cfg.sample_packing:
-                from axolotl.monkeypatch.models.qwen3_next.modeling import (
-                    patch_qwen3_next_modeling_packing,
-                )
-
-                patch_qwen3_next_modeling_packing()
-
-            if self.cfg.model_config_type == "qwen3_5" and self.cfg.sample_packing:
-                from axolotl.monkeypatch.models.qwen3_5.modeling import (
-                    patch_qwen3_5_modeling_packing,
-                )
-
-                patch_qwen3_5_modeling_packing()
-
-            if self.cfg.model_config_type == "qwen3_5_moe" and self.cfg.sample_packing:
-                from axolotl.monkeypatch.models.qwen3_5.modeling import (
-                    patch_qwen3_5_moe_modeling_packing,
-                )
-
-                patch_qwen3_5_moe_modeling_packing()
-
             if (
                 self.cfg.model_config_type in ["qwen3_5", "qwen3_5_moe"]
                 and self.cfg.is_multimodal
@@ -565,11 +661,9 @@ class PatchManager:
                 "gemma4_unified_text",
             ):
                 # Shared-KV side channel when activation checkpointing (PR #3611).
-                fsdp_cfg = self.cfg.fsdp_config
                 needs_shared_kv_workaround = (not self.inference) and bool(
-                    self.cfg.gradient_checkpointing
-                    or self.cfg.activation_offloading
-                    or (fsdp_cfg is not None and fsdp_cfg.activation_checkpointing)
+                    checkpointing_config(self.cfg).enabled
+                    or offload_placement(self.cfg, "all") != "none"
                 )
                 if self.cfg.model_config_type in (
                     "gemma4_unified",
@@ -630,17 +724,108 @@ class PatchManager:
 
                 patch_qwen3_5_moe_fused_attn()
 
+    # model types whose mixers accept seq_idx through kwargs but whose model
+    # forward never derives it from position_ids
+    _SEQ_IDX_INJECTED_MODELS = {
+        "lfm2": ("transformers.models.lfm2.modeling_lfm2", "Lfm2Model"),
+        "lfm2_moe": ("transformers.models.lfm2_moe.modeling_lfm2_moe", "Lfm2MoeModel"),
+        "bamba": ("transformers.models.bamba.modeling_bamba", "BambaModel"),
+    }
+
+    _SSM_PACKING_PATCHES = {
+        "mamba": "patch_mamba_modeling_packing",
+        "mamba2": "patch_mamba2_modeling_packing",
+        "falcon_mamba": "patch_falcon_mamba_modeling_packing",
+    }
+
+    def _apply_ssm_packing_patches(self):
+        """Thread packed-document boundaries into the pure-SSM Mamba family."""
+        if getattr(self.model_config, "mamba_backend", None) == "fla":
+            return
+        patch_name = self._SSM_PACKING_PATCHES.get(self.cfg.model_config_type)
+        if patch_name is None:
+            return
+
+        from axolotl.monkeypatch.models.mamba import modeling as mamba_modeling
+
+        getattr(mamba_modeling, patch_name)(
+            kernels_enabled=bool(getattr(self.cfg, "use_kernels", False))
+        )
+
+    # hub-wrapped kernels that must take seq_idx for the injection to mean anything
+    _SEQ_IDX_KERNELS = (
+        "causal_conv1d_fn",
+        "mamba2_split_conv1d_scan_combined",
+        "mamba2_chunk_scan",
+    )
+
+    def _apply_linear_attention_packing_patches(self):
+        """Thread packed-document boundaries into GatedDeltaNet / short-conv mixers.
+
+        Applied whenever position_ids carry document boundaries (sample packing
+        or batch flattening), and regardless of CUDA availability: the patched
+        forwards raise if the varlen kernels are missing, which beats the stock
+        forwards silently mixing state across documents.
+        """
+        model_type = self.cfg.model_config_type
+
+        if model_type == "qwen3_next":
+            from axolotl.monkeypatch.models.qwen3_next.modeling import (
+                patch_qwen3_next_modeling_packing,
+            )
+
+            patch_qwen3_next_modeling_packing(
+                torch_compile=bool(self.cfg.torch_compile),
+            )
+
+        if model_type in ("qwen3_5", "qwen3_5_text"):
+            from axolotl.monkeypatch.models.qwen3_5.modeling import (
+                patch_qwen3_5_modeling_packing,
+            )
+
+            patch_qwen3_5_modeling_packing(
+                torch_compile=bool(self.cfg.torch_compile),
+            )
+
+        if model_type in ("qwen3_5_moe", "qwen3_5_moe_text"):
+            from axolotl.monkeypatch.models.qwen3_5.modeling import (
+                patch_qwen3_5_moe_modeling_packing,
+            )
+
+            patch_qwen3_5_moe_modeling_packing(
+                torch_compile=bool(self.cfg.torch_compile),
+            )
+
+        if model_type in self._SEQ_IDX_INJECTED_MODELS:
+            import importlib
+
+            from axolotl.monkeypatch.models.mamba_utils import (
+                patch_model_forward_seq_idx,
+                require_seq_idx_kernels,
+            )
+
+            module_name, cls_name = self._SEQ_IDX_INJECTED_MODELS[model_type]
+            module = importlib.import_module(module_name)
+            require_seq_idx_kernels(
+                module,
+                self._SEQ_IDX_KERNELS,
+                model_type,
+                bool(getattr(self.cfg, "use_kernels", False)),
+            )
+            patch_model_forward_seq_idx(getattr(module, cls_name))
+            LOG.info("Applied %s sample packing patch (seq_idx injection)", model_type)
+
     @staticmethod
     def _fix_nemotron_h_conversion_mapping():
         """Remove the spurious embedding→embeddings WeightRenaming from the
         nemotron_h checkpoint conversion mapping.
 
-        The nvidia Hub model registers:
+        transformers registers:
             WeightRenaming("embedding.weight", "embeddings.weight")
-        to handle a legacy checkpoint variant. Its reverse (applied on save)
-        converts ``embeddings`` back to ``embedding``, which silently renames
-        ``backbone.embeddings.weight`` → ``backbone.embedding.weight`` when
-        merging LoRA adapters back into the base model.
+        to handle a legacy checkpoint variant. Released checkpoints already use
+        ``backbone.embeddings.weight``, and the rename's reverse (applied on
+        save) turns it back into ``backbone.embedding.weight`` when merging
+        LoRA adapters into the base model.
         """
         try:
             from transformers.conversion_mapping import (
@@ -682,9 +867,12 @@ class PatchManager:
             from axolotl.monkeypatch.trainer_accelerator_args import (
                 patch_create_accelerate_code_for_fp8,
             )
+            from axolotl.utils.schemas.fp8 import resolve_fp8_recipe
 
+            fp8_recipe = resolve_fp8_recipe(self.cfg.get("fp8_config"))
             patch_create_accelerate_code_for_fp8(
-                self.cfg.fp8_enable_fsdp_float8_all_gather
+                enable_fsdp_float8_all_gather=self.cfg.fp8_enable_fsdp_float8_all_gather,
+                fp8_recipe=fp8_recipe,
             )
             patch_fp8_exclude_moe_router()
 
@@ -696,29 +884,6 @@ class PatchManager:
             )
 
             patch_fa_peft_integration()
-
-    def _apply_gradient_checkpointing_patches(self):
-        """Apply patches for gradient checkpointing."""
-        if (
-            self.cfg.gradient_checkpointing
-            and self.cfg.activation_offloading == "legacy"
-        ):
-            from axolotl.monkeypatch.gradient_checkpointing import (
-                hf_grad_checkpoint_offload_wrapper,
-            )
-
-            transformers.modeling_utils.checkpoint = hf_grad_checkpoint_offload_wrapper
-        elif (
-            self.cfg.gradient_checkpointing
-            and self.cfg.activation_offloading == "offload_disk"
-        ):
-            from axolotl.monkeypatch.gradient_checkpointing import (
-                hf_grad_checkpoint_disk_offload_wrapper,
-            )
-
-            transformers.modeling_utils.checkpoint = (
-                hf_grad_checkpoint_disk_offload_wrapper
-            )
 
     def _apply_mistral_cross_entropy_patch(self):
         """Apply Mistral cross entropy patch if configured."""
@@ -761,6 +926,17 @@ class PatchManager:
         # inherit a previous run's stale auto/triton_flash policy on an sdpa run.
         set_large_head_policy(policy)
         set_large_head_packed(bool(self.cfg.sample_packing))
+        from axolotl.monkeypatch.attention.large_head import (
+            patch_flex_large_head,
+            unpatch_flex_large_head,
+        )
+
+        # FlexAttention: only BlockMasks carrying segment metadata (packed encoder/canvas global
+        # layers) are routed; everything else stays on flex.
+        if policy != "sdpa" and self.cfg.attn_implementation == "flex_attention":
+            patch_flex_large_head()
+        else:
+            unpatch_flex_large_head()
         if policy == "sdpa" or self.cfg.gemma4_hybrid_attn_impl:
             unpatch_sdpa_large_head()
             return
@@ -788,6 +964,18 @@ class PatchManager:
         if not (explicit or auto):
             return
 
+        support = get_model_support(self.cfg.model_config_type)
+        resolved = resolve_model_support(support) if support is not None else None
+        capability = resolved.capabilities.get("sdpa_varlen") if resolved else None
+        if isinstance(capability, Unsupported):
+            if explicit:
+                LOG.warning(
+                    "sdpa_varlen is not supported for model_type=%s.%s Keeping stock SDPA.",
+                    self.cfg.model_config_type,
+                    f" {capability.reason}" if capability.reason else "",
+                )
+            return
+
         from axolotl.monkeypatch.attention.sdpa_varlen import (
             _VARLEN_MAX_HEAD_DIM,
             patch_sdpa_varlen,
@@ -797,6 +985,16 @@ class PatchManager:
         if not varlen_available():
             return  # torch < 2.10; block-diagonal packing path is correct
 
+        # Every call would fall back anyway, and patching drops the shared 4D mask.
+        half = self.cfg.torch_dtype in (torch.float16, torch.bfloat16)
+        if not (half and torch.cuda.is_available()):
+            if explicit:
+                LOG.info(
+                    "sdpa_varlen: varlen_attn needs CUDA fp16/bf16; keeping stock SDPA "
+                    "(packing still isolated via the block-diagonal mask)."
+                )
+            return
+
         def _attr(name):
             mc = self.model_config
             return mc.get(name) if isinstance(mc, dict) else getattr(mc, name, None)
@@ -804,6 +1002,15 @@ class PatchManager:
         head_dim = _attr("head_dim")
         if not head_dim and _attr("hidden_size") and _attr("num_attention_heads"):
             head_dim = _attr("hidden_size") // _attr("num_attention_heads")
+        # MLA (DeepSeek-V3, Ling 3.0, ...) pairs wider query/key heads with a
+        # shorter value head, which the single-head_dim varlen layout cannot express.
+        qk_head_dim = _attr("qk_head_dim") or (
+            (_attr("qk_nope_head_dim") or 0) + (_attr("qk_rope_head_dim") or 0)
+        )
+        v_head_dim = _attr("v_head_dim")
+        mismatched_head_dims = bool(
+            qk_head_dim and v_head_dim and qk_head_dim != v_head_dim
+        )
         sliding = _attr("sliding_window")
         layer_types = _attr("layer_types")
         uses_sliding = bool(sliding) and (
@@ -812,11 +1019,16 @@ class PatchManager:
             else True
         )
 
-        if (head_dim and head_dim > _VARLEN_MAX_HEAD_DIM) or uses_sliding:
+        if (
+            (head_dim and head_dim > _VARLEN_MAX_HEAD_DIM)
+            or uses_sliding
+            or mismatched_head_dims
+        ):
             if explicit:
                 LOG.info(
-                    "sdpa_varlen: model has head_dim > %d or a sliding window; keeping "
-                    "stock SDPA (packing still isolated via the block-diagonal mask).",
+                    "sdpa_varlen: model has head_dim > %d, a sliding window, or "
+                    "query/value heads of different width; keeping stock SDPA "
+                    "(packing still isolated via the block-diagonal mask).",
                     _VARLEN_MAX_HEAD_DIM,
                 )
             return
@@ -862,11 +1074,7 @@ class PatchManager:
 
     def _apply_fsdp2_bnb_patches(self):
         """Apply FSDP2 BNB patches."""
-        if (
-            self.cfg.fsdp_config
-            and str(self.cfg.fsdp_version) == "2"
-            and (self.cfg.load_in_4bit or self.cfg.load_in_8bit)
-        ):
+        if self.cfg.fsdp_config and (self.cfg.load_in_4bit or self.cfg.load_in_8bit):
             from axolotl.monkeypatch.fsdp2_qlora import (
                 apply_init_dtype_attrs_patch,
                 apply_init_sharded_param_patch,
@@ -892,11 +1100,12 @@ class PatchManager:
         if not self.cfg.quantize_moe_experts and not has_target_params:
             return
 
+        from axolotl.loaders.nf4 import uses_staged_nf4
         from axolotl.monkeypatch.moe_quant import (
             patch_peft_target_parameters_matching,
         )
 
-        if self.cfg.quantize_moe_experts:
+        if self.cfg.quantize_moe_experts and not uses_staged_nf4(self.cfg):
             from axolotl.monkeypatch.moe_quant import patch_moe_quantization_on_load
 
             patch_moe_quantization_on_load(self.cfg)
@@ -905,24 +1114,19 @@ class PatchManager:
 
     def _finalize_moe_expert_quantization(self, model: PreTrainedModel):
         """Log quantization results and set model flag for downstream use."""
-        import torch
-
         model._moe_experts_quantized = False
         if self.cfg.quantize_moe_experts:
             from axolotl.monkeypatch.moe_quant import get_moe_quantized_count
 
             count = get_moe_quantized_count()
             if count > 0:
-                import gc
-
                 model._moe_experts_quantized = True
                 LOG.info(
                     "Quantized %d MoE expert parameter(s) to %s during model loading",
                     count,
                     "4-bit" if self.cfg.load_in_4bit else "8-bit",
                 )
-                gc.collect()
-                torch.cuda.empty_cache()
+                clear_device_cache(garbage_collection=True)
 
     def _apply_tiled_mlp(self, model_type: str):
         if self.cfg.tiled_mlp:
@@ -955,14 +1159,15 @@ class PatchManager:
             cfg_num_shards=self.cfg.tiled_mlp_num_shards,
         )
 
-    def _apply_voxtral_patches(self):
-        """Apply patches for Voxtral model."""
-        if self.cfg.model_config_type == "voxtral":
-            from axolotl.monkeypatch.models.voxtral.modeling import (
-                patch_voxtral_conditional_generation_forward,
-            )
+    def _apply_parallel_weight_conversion(self):
+        """Parallel stack/cat in transformers' expert-fusing converters; off with AXOLOTL_PARALLEL_CONVERT=0."""
+        if os.environ.get("AXOLOTL_PARALLEL_CONVERT", "1") == "0":
+            return
+        from axolotl.monkeypatch.parallel_weight_conversion import (
+            patch_parallel_weight_conversion,
+        )
 
-            patch_voxtral_conditional_generation_forward()
+        patch_parallel_weight_conversion()
 
     def _patch_attention(self):
         """Apply attention-specific patches based on model type."""
@@ -1058,8 +1263,16 @@ class PatchManager:
             or self.cfg.lora_qkv_kernel
             or self.cfg.lora_o_kernel
         ):
+            from peft import PeftModel
+
             from axolotl.monkeypatch.lora_kernels import apply_lora_kernel_patches
 
+            if not isinstance(model, PeftModel) and rl_trainer_builds_adapter(self.cfg):
+                # TRL wraps the adapter inside the trainer; the builder patches it then
+                LOG.info(
+                    "Deferring the fused LoRA kernel patch to the RL trainer build"
+                )
+                return
             apply_lora_kernel_patches(model=model, cfg=self.cfg)
 
     def _apply_patch_deepspeed_zero3(self):
@@ -1068,7 +1281,7 @@ class PatchManager:
 
             from axolotl.monkeypatch.deepspeed_utils import apply_deepspeed_patches
 
-            if self.cfg.activation_offloading is True and (
+            if offload_placement(self.cfg, "all") == "cpu" and (
                 is_deepspeed_zero3_enabled()
                 or os.getenv("ACCELERATE_DEEPSPEED_ZERO_STAGE") == "3"
             ):
@@ -1086,48 +1299,24 @@ class PatchManager:
             patch_apertus_xielu_activation()
 
     def _apply_trl_vllm_patches(self):
-        """Apply TRL vLLM patches for batched weight sync, NaN logprobs fix, and scalar handling."""
+        """Apply TRL vLLM patches: batched weight sync, NaN logprobs fix, scalar
+        handling, and colocate engine kwargs."""
         if (
             self.cfg.rl
             and getattr(self.cfg, "trl", None)
             and getattr(self.cfg.trl, "use_vllm", False)
         ):
-            from axolotl.monkeypatch.trainer.trl_vllm import patch_trl_vllm
+            from axolotl.monkeypatch.trainer.trl_vllm import (
+                colocate_vllm_engine_kwargs,
+                patch_trl_vllm,
+                patch_vllm_colocate_engine_kwargs,
+            )
 
             patch_trl_vllm()
-
-    def _apply_trl_trainer_utils_patches(self):
-        """Replace trl.trainer.utils.{selective_log_softmax, entropy_from_logits} with Triton kernels."""
-        if not self.cfg.rl:
-            return
-
-        try:
-            from axolotl.monkeypatch.trainer.utils import (
-                entropy_from_logits,
-                selective_log_softmax,
-            )
-        except (ImportError, ModuleNotFoundError):
-            LOG.warning("Triton not available — skipping trl.trainer.utils patches")
-            return
-
-        import trl.trainer.utils
-
-        # Guard against repeated calls: only stash the original if trl still
-        # points at its own implementation (not our wrapper).
-        if trl.trainer.utils.selective_log_softmax is not selective_log_softmax:
-            from axolotl.monkeypatch.trainer import utils as _axolotl_trainer_utils
-
-            _axolotl_trainer_utils.selective_log_softmax_original = (
-                trl.trainer.utils.selective_log_softmax
-            )
-            trl.trainer.utils.selective_log_softmax = selective_log_softmax
-
-        if trl.trainer.utils.entropy_from_logits is not entropy_from_logits:
-            trl.trainer.utils.entropy_from_logits = entropy_from_logits
-
-        LOG.info(
-            "Patched trl.trainer.utils with Triton selective_log_softmax and entropy_from_logits"
-        )
+            if getattr(self.cfg.trl, "vllm_mode", None) == "colocate":
+                patch_vllm_colocate_engine_kwargs(
+                    colocate_vllm_engine_kwargs(getattr(self.cfg, "vllm", None))
+                )
 
     def _apply_scaling_softmax_patch(self, model: PreTrainedModel):
         """Apply Scaling Softmax (SSMax) patch.  Ref: https://arxiv.org/abs/2501.19399"""

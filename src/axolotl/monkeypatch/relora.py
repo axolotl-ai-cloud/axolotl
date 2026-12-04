@@ -11,6 +11,7 @@ from typing import Dict, List, Literal, Union
 import peft
 import safetensors.torch as st
 import torch
+from accelerate.utils.memory import clear_device_cache
 from huggingface_hub import snapshot_download
 from torch.distributed.optim import ZeroRedundancyOptimizer
 from transformers import (
@@ -452,7 +453,7 @@ def merge_and_save(
         barrier()
         del in_tensors
         del out_tensors
-        torch.cuda.empty_cache()
+        clear_device_cache()
 
     if actually_save and len(unique_shards) > 1:
         with open(
