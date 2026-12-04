@@ -52,7 +52,7 @@ def _patch_replicated_grad_all_reduce() -> None:
     if getattr(ReplicatedWithGradAllReduce, "_axolotl_dtensor_grads", False):
         return
 
-    def install_forward(self, module, mesh):
+    def install_forward(self, module, mesh, *, config=None, mesh_manager=None):
         group = mesh.get_group()
 
         def _all_reduce(grad):

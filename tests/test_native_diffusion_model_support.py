@@ -432,7 +432,9 @@ def test_tied_lora_full_native_save_reload_merge_and_export(tmp_path, monkeypatc
     assert json.loads((tmp_path / "export" / "config.json").read_text())[
         "architectures"
     ] == ["DiffusionGemmaForBlockDiffusion"]
-    hf = DiffusionGemmaForBlockDiffusion.from_pretrained(tmp_path / "export")
+    hf = DiffusionGemmaForBlockDiffusion.from_pretrained(
+        tmp_path / "export", use_kernels=False
+    )
     assert torch.allclose(
         exported_logits, hf(**_forward_args()).logits, atol=2e-5, rtol=2e-5
     )
@@ -699,6 +701,7 @@ def test_dream_factory_from_pretrained_resets_nonpersistent_rope_buffers(tmp_pat
         trust_remote_code=True,
         local_files_only=True,
         torch_dtype=torch.float32,
+        use_kernels=False,
     )
     expected, _ = legacy_default_rope_parameters(loaded.config)
     buffers = [

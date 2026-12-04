@@ -122,7 +122,9 @@ def _resolve(tiny_llama, min_base_cfg, overrides, model_type="llama"):
         ),
     ):
         loader = ModelLoader(cfg, tokenizer=None)
-        loader.model = LlamaForCausalLM.from_pretrained(str(tiny_llama))
+        loader.model = LlamaForCausalLM.from_pretrained(
+            str(tiny_llama), use_kernels=False
+        )
         loader._apply_selective_checkpointing()
         loader._apply_activation_checkpointing()
         loader._configure_embedding_dtypes()

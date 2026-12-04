@@ -53,7 +53,9 @@ def test_fla_checkpoint_roundtrip(family, tied, tmp_path, monkeypatch):
     assert not any("fla_mixer" in key for key in model.state_dict())
     model.save_pretrained(tmp_path)
     config = load_model_config(DictDefault(base_model=str(tmp_path)))
-    restored = MambaModelLoader.from_pretrained(tmp_path, config=config)
+    restored = MambaModelLoader.from_pretrained(
+        tmp_path, config=config, use_kernels=False
+    )
     assert restored.config.mamba_backend == "fla"
     assert (restored.lm_head.weight is restored.backbone.embeddings.weight) is tied
     for name, value in model.state_dict().items():
@@ -135,7 +137,7 @@ def test_fla_packing_gradients_and_cache(family, batch_size):
         prefix = model(input_ids=ids[:, :17], use_cache=True)
         next_token = model(
             input_ids=ids[:, 17:18],
-            cache_params=prefix.cache_params,
+            cache=prefix.cache,
             use_cache=True,
         )
         dense = model(input_ids=ids[:, :18], use_cache=False)
@@ -353,7 +355,7 @@ def test_fla_lora_gradients_packing_and_reload(family, targets, tmp_path):
         prefix = model(input_ids=ids[:, :17], use_cache=True)
         decoded = model(
             input_ids=ids[:, 17:18],
-            cache_params=prefix.cache_params,
+            cache=prefix.cache,
             use_cache=True,
         ).logits
         torch.testing.assert_close(
@@ -689,7 +691,9 @@ def test_legacy_fla_mamba2_norm_survives_native_checkpoint_roundtrip(
     restored_config = load_model_config(DictDefault(base_model=str(tmp_path)))
     assert restored_config.architectures == ["Mamba2ForCausalLM"]
     assert restored_config.fla_mamba_legacy_norm
-    restored = MambaModelLoader.from_pretrained(tmp_path, config=restored_config)
+    restored = MambaModelLoader.from_pretrained(
+        tmp_path, config=restored_config, use_kernels=False
+    )
     torch.testing.assert_close(restored(input_ids=ids).logits, before)
 
 
@@ -769,3 +773,34 @@ def test_fla_cpu_offload_cuda_parity(family):
         )
         for _ in range(2):
             torch.testing.assert_close(model(input_ids=ids).logits, expected)
+
+
+@pytest.mark.parametrize("family", ["mamba", "mamba2"])
+@pytest.mark.parametrize("prompt_len", [2, 9])
+def test_fla_cache_counts_prompt_and_decoded_tokens(family, prompt_len):
+    pytest.importorskip("fla")
+    torch.manual_seed(0)
+    model = MambaModelLoader(_config(family)).eval()
+    model.generation_config.eos_token_id = None
+    ids = torch.randint(0, 64, (1, prompt_len))
+    with torch.no_grad():
+        cache = model(input_ids=ids, use_cache=True).cache
+        assert int(cache.get_seq_length()) == prompt_len
+        model(input_ids=ids[:, :1], cache=cache, use_cache=True)
+        assert int(cache.get_seq_length()) == prompt_len + 1
+
+        # with a reused cache, generate feeds only the tokens past the cache length
+        mask = torch.ones_like(ids)
+        fresh = model.generate(
+            ids, attention_mask=mask, max_new_tokens=3, do_sample=False, use_cache=True
+        )
+        prefilled = model(input_ids=ids[:, :-1], use_cache=True).cache
+        reused = model.generate(
+            ids,
+            attention_mask=mask,
+            cache=prefilled,
+            max_new_tokens=3,
+            do_sample=False,
+            use_cache=True,
+        )
+    torch.testing.assert_close(reused, fresh)

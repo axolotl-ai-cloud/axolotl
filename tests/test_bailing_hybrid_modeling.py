@@ -109,7 +109,7 @@ class TestBailingHybridModeling:
         config.save_pretrained(tmp_path)
 
         reloaded = BailingMoeV3ForCausalLM.from_pretrained(
-            tmp_path, dtype=torch.float32
+            tmp_path, dtype=torch.float32, use_kernels=False
         )
 
         expected = model.state_dict()
@@ -318,6 +318,17 @@ class TestBailingHybridForward:
 
         torch.testing.assert_close(logits[:, :5], model(input_ids=first).logits)
         torch.testing.assert_close(logits[:, 5:], model(input_ids=second).logits)
+
+    def test_cache_counts_tokens_on_every_layer(self, model, config):
+        from transformers import DynamicCache
+
+        prompt = torch.randint(2, 64, (1, 7), device=model.device)
+        cache = DynamicCache(config=config)
+        with torch.no_grad():
+            model(input_ids=prompt, past_key_values=cache, use_cache=True)
+            assert [int(cache.get_seq_length(i)) for i in range(4)] == [7] * 4
+            model(input_ids=prompt[:, :1], past_key_values=cache, use_cache=True)
+        assert [int(cache.get_seq_length(i)) for i in range(4)] == [8] * 4
 
     def test_padding_is_ignored(self, model):
         input_ids = torch.randint(2, 64, (1, 6), device=model.device)
