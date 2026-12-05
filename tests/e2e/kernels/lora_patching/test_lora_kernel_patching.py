@@ -290,7 +290,9 @@ def test_kernel_patch_conditions():
     ]
 
     for config in test_configs:
-        model = AutoModelForCausalLM.from_pretrained("HuggingFaceTB/SmolLM2-135M")
+        model = AutoModelForCausalLM.from_pretrained(
+            "HuggingFaceTB/SmolLM2-135M", use_kernels=False
+        )
         peft_config = get_peft_config(config)
         model = PeftModelForCausalLM(model, peft_config)
         cfg = DictDefault({"lora_mlp_kernel": True})
@@ -411,6 +413,7 @@ def test_model_architecture(model_config):
         model_config["name"],
         torch_dtype=model_config["dtype"],
         device_map=f"{DEVICE_TYPE}:0",
+        use_kernels=False,
     )
 
     # Apply LoRA configuration

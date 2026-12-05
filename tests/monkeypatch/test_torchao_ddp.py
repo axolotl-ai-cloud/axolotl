@@ -30,7 +30,7 @@ def _model(tmp_path):
     quantize_model(model, TorchAOQuantDType.nvfp4)
     save_quantized_model(model, tmp_path / "base")
     model = AutoModelForCausalLM.from_pretrained(
-        tmp_path / "base", torch_dtype=torch.bfloat16
+        tmp_path / "base", torch_dtype=torch.bfloat16, use_kernels=False
     )
     for parameter in model.parameters():
         if type(parameter).__name__ == "NVFP4Tensor":

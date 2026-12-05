@@ -41,6 +41,7 @@ def build_lm_eval_command(
     revision=None,
     apply_chat_template=None,
     fewshot_as_multiturn=None,
+    use_kernels=False,
 ):
     tasks_by_num_fewshot: dict[str, list] = defaultdict(list)
     if isinstance(tasks, str):
@@ -61,6 +62,7 @@ def build_lm_eval_command(
         fa2 = ",attn_implementation=flash_attention_2" if flash_attention else ""
         dtype = ",dtype=bfloat16" if bfloat16 else ",dtype=float16"
         revision = f",revision={revision}" if revision else ""
+        kernels = f",use_kernels={bool(use_kernels)}"
         output_path = output_dir
         output_path += "" if output_dir.endswith("/") else "/"
         output_path += "lm_eval_results/" + datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -69,7 +71,7 @@ def build_lm_eval_command(
             "--model",
             "hf",
             "--model_args",
-            f"{pretrained}{fa2}{dtype}{revision}",
+            f"{pretrained}{fa2}{dtype}{revision}{kernels}",
             "--tasks",
             tasks_str,
             "--batch_size",
@@ -135,6 +137,7 @@ def lm_eval(config: str, cloud: Optional[str] = None):
             revision=cfg.revision,
             apply_chat_template=cfg.apply_chat_template,
             fewshot_as_multiturn=cfg.fewshot_as_multiturn,
+            use_kernels=cfg.use_kernels,
         ):
             subprocess.run(  # nosec
                 lm_eval_args,

@@ -264,11 +264,14 @@ def install_timing_capture() -> int:
     full distribution, not just the winner. Kernel modules imported after this call are picked
     up by a later call.
     """
+    from axolotl.integrations.kernels.quack_autotune_policy import add_measured_configs
+
     installed = 0
     tuners = [(tuner, False) for _name, _module, tuner in _autotuners()]
     tuners += [(tuner, quack) for _name, _module, tuner, quack in sonicmoe_autotuners()]
     for autotuner, is_quack in tuners:
         if is_quack and hasattr(autotuner, "prune_configs"):
+            add_measured_configs(autotuner)
             _note_quack_calls(autotuner)
         if isinstance(autotuner.cache, _TimingCache):
             continue
@@ -450,6 +453,33 @@ def load_autotune_cache(path: str) -> int:
     return applied
 
 
+def _rebuild_quack_key(signature: Any) -> tuple | None:
+    """The quack cache key a record's ``signature`` was written from, or None.
+
+    quack 0.6.4 keys hold the declared key values, then shape and stride tuples and the
+    ``torch.dtype`` per tensor; the file has them as lists and strings. An all-string signature
+    (a stringified key) is used as is.
+    """
+    if not isinstance(signature, list):
+        return None
+    if all(isinstance(value, str) for value in signature):
+        return tuple(signature)
+    key: list[Any] = []
+    for value in signature:
+        if isinstance(value, list):
+            if not all(isinstance(d, int) and not isinstance(d, bool) for d in value):
+                return None
+            key.append(tuple(value))
+        elif isinstance(value, str) and value.startswith("torch."):
+            dtype = getattr(torch, value.removeprefix("torch."), None)
+            key.append(dtype if isinstance(dtype, torch.dtype) else value)
+        elif value is None or isinstance(value, (bool, int, float, str)):
+            key.append(value)
+        else:
+            return None
+    return tuple(key)
+
+
 def seed_quack_caches(records: list[dict[str, Any]]) -> tuple[int, Counter]:
     """Insert measured quack winners whose exact key can be rebuilt; returns (applied, skipped).
 
@@ -460,11 +490,15 @@ def seed_quack_caches(records: list[dict[str, Any]]) -> tuple[int, Counter]:
     on the call, so it is checked at the key's first lookup (``QuackKeyPolicy``): a winner swept
     over other candidates than this run's is re-tuned.
     """
+    from axolotl.integrations.kernels.quack_autotune_policy import add_measured_configs
+
     skipped: Counter = Counter()
     applied = 0
     targets: dict[tuple[Any, Any], list[tuple[Any, Any]]] = {}
     for name, module, tuner, is_quack in sonicmoe_autotuners():
         if is_quack:
+            # before matching: the file's candidate matrix was recorded with them
+            add_measured_configs(tuner)
             short = (_kernel_name(tuner), name.rsplit(".", 1)[-1])
             targets.setdefault(short, []).append((module, tuner))
     for record in records:
@@ -475,13 +509,10 @@ def seed_quack_caches(records: list[dict[str, Any]]) -> tuple[int, Counter]:
         if not found:
             skipped["kernel not loaded"] += 1
             continue
-        signature = (record.get("key") or {}).get("signature")
-        if not isinstance(signature, list) or not all(
-            isinstance(v, str) for v in signature
-        ):
+        key = _rebuild_quack_key((record.get("key") or {}).get("signature"))
+        if key is None:
             skipped["key not rebuildable"] += 1
             continue
-        key = tuple(signature)
         for module, tuner in found:
             try:
                 metadata = autotuner_metadata(tuner, module, _quack_config)

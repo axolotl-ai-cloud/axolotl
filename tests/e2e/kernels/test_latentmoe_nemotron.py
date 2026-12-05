@@ -246,7 +246,9 @@ def test_nvfp4_mixed_precision_checkpoint_load(tmp_path):
     assert "mixer.fc1_latent_proj" in layout["fp8_suffixes"]
     register_nvfp4_converters_for_layout("nemotron_h", layout)
 
-    model = AutoModelForCausalLM.from_pretrained(str(tmp_path), dtype=torch.bfloat16)
+    model = AutoModelForCausalLM.from_pretrained(
+        str(tmp_path), dtype=torch.bfloat16, use_kernels=False
+    )
     experts = model.model.layers[1].mixer.experts
     assert isinstance(experts.up_proj.data, NVFP4Tensor)
     assert isinstance(experts.down_proj.data, NVFP4Tensor)

@@ -44,7 +44,9 @@ def replace_stablelm_attn_with_flash_attn(model_name="stabilityai/stablelm-3b-4e
     model_config = AutoConfig.from_pretrained(model_name, trust_remote_code=True)
     # we need to load the model here in order for modeling_stablelm_epoch to be available
     with init_empty_weights():
-        AutoModelForCausalLM.from_pretrained(model_name, trust_remote_code=True)
+        AutoModelForCausalLM.from_pretrained(
+            model_name, trust_remote_code=True, use_kernels=False
+        )
     module_name = model_config.__class__.__module__.replace(
         ".configuration_stablelm_epoch", ".modeling_stablelm_epoch"
     )

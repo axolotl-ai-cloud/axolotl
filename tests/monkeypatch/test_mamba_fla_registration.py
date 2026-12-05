@@ -29,7 +29,9 @@ def test_native_mamba_save_reload_after_fla_import(config_cls, tmp_path):
     assert type(model).__module__.startswith("transformers.models.")
     assert model.lm_head.weight is model.backbone.embeddings.weight
     model.save_pretrained(tmp_path)
-    restored = AutoModelForCausalLM.from_pretrained(tmp_path, config=loaded)
+    restored = AutoModelForCausalLM.from_pretrained(
+        tmp_path, config=loaded, use_kernels=False
+    )
     assert restored.lm_head.weight is restored.backbone.embeddings.weight
     torch.testing.assert_close(restored.lm_head.weight, model.lm_head.weight)
     # Keep FLA's global registrations available to its own callers.

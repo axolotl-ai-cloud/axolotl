@@ -282,7 +282,7 @@ def test_saved_value_dependent_adapter_is_rejected(tmp_path):
     model_class = _save_llama(tmp_path)
     adapter_dir = tmp_path / "adapter"
     get_peft_model(
-        model_class.from_pretrained(tmp_path, dtype=torch.float32),
+        model_class.from_pretrained(tmp_path, dtype=torch.float32, use_kernels=False),
         LoraConfig(
             r=8,
             lora_alpha=16,

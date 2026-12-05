@@ -72,6 +72,7 @@ def _make_peft_model(
         MODEL_NAME,
         torch_dtype=DTYPE,
         attn_implementation="eager",
+        use_kernels=False,
     ).to(DEVICE)
     lora_config = LoraConfig(
         r=8,
@@ -606,6 +607,7 @@ class TestFullModelPatch:
             MODEL_NAME,
             torch_dtype=DTYPE,
             attn_implementation="eager",
+            use_kernels=False,
         ).to(DEVICE)
         lora_config = LoraConfig(
             r=8,
@@ -660,6 +662,7 @@ class TestEmbeddingKernel:
             MODEL_NAME,
             torch_dtype=DTYPE,
             attn_implementation="eager",
+            use_kernels=False,
         ).to(DEVICE)
         lora_config = LoraConfig(
             r=8,
@@ -754,6 +757,7 @@ class TestTiedEmbeddings:
             MODEL_NAME,
             torch_dtype=DTYPE,
             attn_implementation="eager",
+            use_kernels=False,
         ).to(DEVICE)
         lora_config = LoraConfig(
             r=8,
@@ -829,6 +833,7 @@ class TestQuantizedModels:
             MODEL_NAME,
             quantization_config=bnb_config,
             attn_implementation="eager",
+            use_kernels=False,
         )
         lora_config = LoraConfig(
             r=8,
@@ -881,6 +886,7 @@ class TestQuantizedModels:
             MODEL_NAME,
             quantization_config=bnb_config,
             attn_implementation="eager",
+            use_kernels=False,
         )
         lora_config = LoraConfig(
             r=8,
@@ -975,6 +981,7 @@ class TestDoRAEmbeddingNoDoubleScale:
             MODEL_NAME,
             torch_dtype=DTYPE,
             attn_implementation="eager",
+            use_kernels=False,
         ).to(DEVICE)
         lora_config = LoraConfig(
             r=8,
@@ -1217,6 +1224,7 @@ class TestEmbeddingDropoutNotAppliedToBase:
             MODEL_NAME,
             torch_dtype=DTYPE,
             attn_implementation="eager",
+            use_kernels=False,
         ).to(DEVICE)
         lora_config = LoraConfig(
             r=8,

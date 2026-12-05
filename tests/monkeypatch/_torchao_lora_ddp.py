@@ -47,9 +47,9 @@ def make_base(path):
 def model_with_lora(base, device):
     from axolotl.monkeypatch.torchao_lora import enable_native_nvfp4_lora_training
 
-    model = AutoModelForCausalLM.from_pretrained(base, torch_dtype=torch.bfloat16).to(
-        device
-    )
+    model = AutoModelForCausalLM.from_pretrained(
+        base, torch_dtype=torch.bfloat16, use_kernels=False
+    ).to(device)
     model = get_peft_model(
         model, LoraConfig(r=2, target_modules=["q_proj"], lora_alpha=2)
     )

@@ -68,7 +68,9 @@ def test_auto_model_class_passes_the_vlm_variant(monkeypatch):
         return Mock
 
     monkeypatch.setattr(compat, "resolve_nemotron_model_class", resolve)
-    assert isinstance(_model_class().from_pretrained("repo", revision="r1"), Mock)
+    assert isinstance(
+        _model_class().from_pretrained("repo", revision="r1", use_kernels=False), Mock
+    )
     assert seen == [("repo", "r1", VLM_VARIANT)]
 
 

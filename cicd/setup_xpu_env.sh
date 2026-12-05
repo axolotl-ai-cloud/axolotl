@@ -15,11 +15,13 @@ uv pip install "torch==${PYTORCH_VERSION}" torchvision --index-url https://downl
 
 uv pip install packaging==26.0 setuptools==78.1.1
 
-# pin the XPU torch build so the axolotl install cannot swap it for the CUDA wheel from PyPI;
-# no build isolation, because isolated builds (deepspeed) cannot resolve the +xpu torch from PyPI
+# pin the XPU torch build so the axolotl install cannot swap it for the CUDA wheel from PyPI
 TORCH_PIN="torch==$(python -c 'import torch; print(torch.__version__)')"
-uv pip install --no-build-isolation --overrides cicd/xpu-overrides.txt -e . "$TORCH_PIN" \
-    "deepspeed>=0.18.6,<0.20.0" --group test blobfile tiktoken pytest-timeout
+DEEPSPEED="deepspeed>=0.18.6,<0.20.0"
+# deepspeed needs the +xpu torch (no isolation); build it before kernels' egg_info hook is installed
+uv pip install --no-build-isolation --overrides cicd/xpu-overrides.txt "$TORCH_PIN" "$DEEPSPEED"
+uv pip install --overrides cicd/xpu-overrides.txt -e . "$TORCH_PIN" "$DEEPSPEED" \
+    --group test blobfile tiktoken pytest-timeout
 
 python - <<'XPU_ENV'
 import importlib.metadata as md

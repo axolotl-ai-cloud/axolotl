@@ -844,31 +844,12 @@ class AxolotlTrainer(
                 num_items_in_batch=num_items_in_batch,
             )
 
-        sp_group = self._deepspeed_sequence_parallel_group()
-        if sp_group is None or not model.training:
-            return super().compute_loss(
-                model,
-                inputs,
-                return_outputs=return_outputs,
-                num_items_in_batch=num_items_in_batch,
-            )
-        # transformers' Ulysses loss assumes gradients are averaged over SP ranks; ZeRO sums them
-        result = super().compute_loss(
-            model, inputs, return_outputs=return_outputs, num_items_in_batch=None
+        return super().compute_loss(
+            model,
+            inputs,
+            return_outputs=return_outputs,
+            num_items_in_batch=num_items_in_batch,
         )
-        loss, outputs = result if return_outputs else (result, None)
-        loss = loss / self.accelerator.parallelism_config.sp_size
-        return (loss, outputs) if return_outputs else loss
-
-    @override
-    def training_step(self, *args, **kwargs):
-        loss = super().training_step(*args, **kwargs)
-        pc = getattr(self.accelerator, "parallelism_config", None)
-        if self._deepspeed_sequence_parallel_group() is not None and torch.is_tensor(
-            loss
-        ):
-            loss = loss * pc.sp_size  # undo compute_loss's gradient scaling for logging
-        return loss
 
     @override
     def _prepare_context_parallel_inputs(self, model, inputs):

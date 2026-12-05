@@ -905,6 +905,7 @@ class TestEfficientMerge:
                 bnb_4bit_compute_dtype=torch.bfloat16,
                 bnb_4bit_quant_storage=torch.bfloat16,
             ),
+            use_kernels=False,
         )
         expected = dict(base_weights)
         for name, module in trained.named_modules():
@@ -4075,7 +4076,7 @@ class TestPrequantizedBnbBaseMerge:
         assert not [k for k in merged if _BNB_4BIT_STATE_RE.search(k) or ".absmax" in k]
         assert all(t.dtype == torch.bfloat16 for t in merged.values())
         model = AutoModelForCausalLM.from_pretrained(
-            merged_dir, dtype=torch.bfloat16
+            merged_dir, dtype=torch.bfloat16, use_kernels=False
         ).to(DEVICE_TYPE)
         logits = model(
             input_ids=torch.tensor([[1, 2, 3, 4]], device=DEVICE_TYPE)

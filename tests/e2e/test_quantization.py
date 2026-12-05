@@ -54,6 +54,7 @@ def model():
         "axolotl-ai-co/tiny-qwen2-129m",
         device_map="auto",
         dtype=torch.bfloat16,
+        use_kernels=False,
     )
     # fp8 and nvfp4 need 16-aligned dims; this model's 151646-row lm_head is not
     dummy_model.resize_token_embeddings(pad_to_multiple_of=16)
@@ -408,7 +409,7 @@ class TestMXQuantizeSaveLoad:
 
         # from_pretrained should load without error
         loaded = AutoModelForCausalLM.from_pretrained(
-            save_dir, torch_dtype=torch.bfloat16
+            save_dir, torch_dtype=torch.bfloat16, use_kernels=False
         )
         loaded_keys = set(loaded.state_dict().keys())
         assert original_keys == loaded_keys, (
@@ -461,7 +462,7 @@ class TestMXQuantizeSaveLoad:
         save_quantized_model(model, save_dir)
 
         loaded = AutoModelForCausalLM.from_pretrained(
-            save_dir, torch_dtype=torch.bfloat16
+            save_dir, torch_dtype=torch.bfloat16, use_kernels=False
         )
         loaded_keys = set(loaded.state_dict().keys())
         assert original_keys == loaded_keys

@@ -151,7 +151,7 @@ def export_logits(model, base, export, device, zero3_load_config):
         unset_hf_deepspeed_config()
         try:
             reloaded = AutoModelForCausalLM.from_pretrained(
-                base, torch_dtype=torch.bfloat16
+                base, torch_dtype=torch.bfloat16, use_kernels=False
             ).to(device)
             reloaded = PeftModel.from_pretrained(reloaded, export).to(device).eval()
             with torch.no_grad():

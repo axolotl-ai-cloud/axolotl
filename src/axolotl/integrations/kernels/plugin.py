@@ -87,6 +87,19 @@ def _seed_ep_padding(cfg, model) -> None:
     LOG.info("Seeded SonicMoE EP padding marks: %d tokens, %s pairs", tokens, pairs)
 
 
+def _fix_sonicmoe_hub_version() -> bool:
+    """transformers 5.25.1 maps sonic-moe to ``revision: 4``, an int that ``get_kernel``
+    rejects (it wants a branch, tag or commit string), so the kernel never loads. Point
+    it at kernel version 4, as transformers main does."""
+    from transformers.integrations.hub_kernels import _HUB_KERNEL_MAPPING
+
+    entry = _HUB_KERNEL_MAPPING.get("sonic-moe")
+    if entry is None or not isinstance(entry.get("revision"), int):
+        return False
+    entry["version"] = entry.pop("revision")
+    return True
+
+
 def _check_sonicmoe_gpu_compat():
     """Validate GPU compute capability for SonicMoE and configure env.
 
@@ -337,6 +350,7 @@ class KernelsPlugin(BasePlugin):
             # long-lived multi-run process can't inherit stale state).
             configure_moe_grouped_mode(cfg)
         elif cfg.use_sonicmoe:
+            _fix_sonicmoe_hub_version()
             _check_sonicmoe_gpu_compat()
 
             from axolotl.integrations.kernels.libs.sonicmoe.experts import (

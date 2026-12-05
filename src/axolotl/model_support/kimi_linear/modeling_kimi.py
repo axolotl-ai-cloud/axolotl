@@ -99,6 +99,12 @@ class KimiDynamicCache:
 
     is_compileable = False
 
+    def activate_past_recording(self, **kwargs):
+        raise ValueError(
+            "Kimi Linear under Axolotl does not support assisted, prompt-lookup or "
+            "MTP decoding: its cache cannot roll the recurrent state back."
+        )
+
     def __init__(self, config: KimiLinearConfig):
         super().__init__()
         self.config = config
@@ -1186,7 +1192,6 @@ class KimiPreTrainedModel(PreTrainedModel):
         "hidden_states": KimiDecoderLayer,
         "attentions": KimiMLAAttention,
     }
-    _is_stateful = True
 
     def _init_weights(self, module):
         std = self.config.initializer_range
