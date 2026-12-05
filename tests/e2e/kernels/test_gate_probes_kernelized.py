@@ -44,10 +44,10 @@ def fixture_experts(tmp_path_factory):
     )
     torch.manual_seed(0)
     Qwen3MoeForCausalLM(config).save_pretrained(path)
+    # kernelize maps SiLU for the load device and inference only (train() restores it)
     model = AutoModelForCausalLM.from_pretrained(
-        path, dtype=torch.float32, use_kernels=True
-    ).cuda()
-    model.train()
+        path, dtype=torch.float32, use_kernels=True, device_map="cuda"
+    )
     experts = model.model.layers[0].mlp.experts
     # the premise: act_fn is a hub kernel that cannot run on CPU tensors
     assert experts.act_fn.forward.__module__.startswith("_")

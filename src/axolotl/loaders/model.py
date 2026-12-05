@@ -872,8 +872,8 @@ class ModelLoader:
         return lora_config
 
     def _materialize_trainable_meta_params(self):
-        """Non-rank-0 loads onto meta and PEFT follows the base layer's device; the optimizer is
-        built before `accelerator.prepare`, which remaps its params by `data_ptr()` (0 on meta)."""
+        """Non-rank-0 loads onto meta and PEFT follows the base layer's device; the adapter
+        draw that follows needs real storage on every rank."""
         if not (
             self.cfg.fsdp_config and self.cfg.fsdp_config.cpu_ram_efficient_loading
         ):

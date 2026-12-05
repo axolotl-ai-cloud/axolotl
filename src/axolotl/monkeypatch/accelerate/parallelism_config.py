@@ -214,6 +214,15 @@ def _validate_accelerator(self, accelerator):
             f"dp_shard_size/tp_size/cp_size/sp_size/ep_size."
         )
 
+    # FSDP2 wraps on the flattened `dp_shard_cp` mesh dim, which only exists when one of its
+    # axes (ep, dp_shard, cp) is enabled; without it, preparation dies on a bare KeyError
+    if accelerator.is_fsdp2 and not self.dp_shard_cp_dim_names:
+        raise ValueError(
+            "FSDP is enabled but the parallelism config has no dimension for FSDP to shard "
+            f"across (dp_shard_size, cp_size and ep_size are all 1; sizes: {self._sizes}). "
+            "Leave ranks for FSDP with dp_shard_size, or launch without the FSDP config."
+        )
+
     # allow parallelism config when not using fsdp if using pure context parallelism
     allow_parallelism_config = False
 

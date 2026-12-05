@@ -879,11 +879,16 @@ def full_model_state(model, adapter_only=False):
 
 
 def full_optimizer_state(model, optimizer):
+    from accelerate.optimizer import AcceleratedOptimizer
     from torch.distributed.checkpoint.state_dict import (
         StateDictOptions,
         get_optimizer_state_dict,
     )
 
+    # torch steps a stateless optimizer to initialize it; through accelerate's wrapper
+    # that also steps the fp16 GradScaler
+    while isinstance(optimizer, AcceleratedOptimizer):
+        optimizer = optimizer.optimizer
     local = get_optimizer_state_dict(
         model, optimizer, options=StateDictOptions(full_state_dict=False)
     )

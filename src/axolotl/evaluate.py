@@ -65,11 +65,11 @@ def evaluate_dataset(
 
 
 def prepare_fsdp2_model_for_eval(trainer: Trainer) -> None:
-    """Prepare the model and optimizer together under FSDP2 before a train-less evaluate.
+    """Shard the model under FSDP2 before a train-less evaluate.
 
-    `Trainer.evaluation_loop` prepares a not-yet-prepared model on its own, which
-    accelerate rejects for FSDP2 since the optimizer's parameters must be swapped
-    for the sharded ones in the same `prepare()` call.
+    With ``torch_compile``, ``Trainer.evaluation_loop`` only calls
+    ``prepare_model(evaluation_mode=True)``, which skips FSDP and leaves the model
+    unsharded on the CPU under ``cpu_ram_efficient_loading``.
     """
     accelerator = trainer.accelerator
     plugin = getattr(getattr(accelerator, "state", None), "fsdp_plugin", None)
@@ -81,9 +81,9 @@ def prepare_fsdp2_model_for_eval(trainer: Trainer) -> None:
     if accelerator._models:
         return
 
-    trainer.create_optimizer()
-    model, trainer.optimizer = accelerator.prepare(trainer.model, trainer.optimizer)
-    trainer.model = trainer.model_wrapped = model
+    # a compiled model's forward hides the columns the dataloaders keep
+    trainer._set_signature_columns_if_needed()
+    trainer.model = trainer.model_wrapped = accelerator.prepare(trainer.model)
 
 
 @send_errors
