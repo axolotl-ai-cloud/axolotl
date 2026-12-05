@@ -256,3 +256,43 @@ def test_packed_documents_are_isolated(model_type, packing_patch):
     assert len(packed_grads) == len(solo_grads)
     for packed_grad, solo_grad in zip(packed_grads, solo_grads, strict=True):
         assert torch.allclose(packed_grad, solo_grad, rtol=1e-4, atol=1e-5)
+
+
+def test_packed_rows_are_isolated_at_micro_batch_size_2(model_type, packing_patch):
+    """QSA remaps document boundaries per row."""
+    model = _text_model(model_type)
+    torch.manual_seed(3)
+    rows = [
+        [torch.randint(10, 500, (1, n)) for n in lens]
+        for lens in ([7, 11, 5], [4, 9, 10])
+    ]
+
+    with torch.no_grad():
+        packed = model(
+            input_ids=torch.cat([torch.cat(docs, dim=1) for docs in rows]),
+            position_ids=torch.cat(
+                [
+                    torch.cat([_positions(d.shape[1]) for d in docs], dim=1)
+                    for docs in rows
+                ]
+            ),
+            use_cache=False,
+        ).last_hidden_state
+        solo = torch.cat(
+            [
+                torch.cat(
+                    [
+                        model(
+                            input_ids=d,
+                            position_ids=_positions(d.shape[1]),
+                            use_cache=False,
+                        ).last_hidden_state
+                        for d in docs
+                    ],
+                    dim=1,
+                )
+                for docs in rows
+            ]
+        )
+
+    assert torch.allclose(packed, solo, atol=1e-5)
