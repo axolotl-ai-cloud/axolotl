@@ -29,7 +29,7 @@ sequence_len: 2048
 # 2.4x the tokens/sec of the unpacked run for the same peak VRAM
 sample_packing: true
 
-# the QSA indexer's 4D selection mask only reaches sdpa or eager, not flash or flex
+# QSA's top-k mask needs sdpa or eager
 attn_implementation: sdpa
 
 adapter: lora

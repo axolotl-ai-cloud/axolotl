@@ -40,9 +40,8 @@ class Qwen4ExpSupport(ModelSupport):
                 "kernel rewrite matches on name but not on Qwen4Exp's forward."
             ),
             "sdpa_varlen": Unsupported(
-                "The QSA layers overlay the indexer's token mask onto the causal "
-                "mask, so the 4D mask cannot be dropped: varlen's mask builder "
-                "returns None and the indexer has no mask to read."
+                "QSA layers build their own top-k mask, so varlen's mask-free "
+                "path never engages."
             ),
             "liger": Unsupported(
                 "FusedRMSNormGated hardcodes a silu gate, but Qwen4Exp's gate is "

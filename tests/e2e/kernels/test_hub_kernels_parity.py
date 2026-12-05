@@ -119,7 +119,7 @@ def test_kernelized_model_matches_plain(case, tmp_path, monkeypatch):
     assert kernelized.use_kernels and not plain.use_kernels
     assert not _hub_modules(plain)
     if case == "llama":
-        # transformers 5.25.1 also maps the activation kernels in training
+        # transformers 5.26 also maps the activation kernels in training
         assert {"LlamaRMSNorm", "SiLUActivation"} <= _hub_modules(kernelized)
     torch.testing.assert_close(logits, plain_logits, atol=2e-4, rtol=2e-4)
     for name, grad in plain_grads.items():

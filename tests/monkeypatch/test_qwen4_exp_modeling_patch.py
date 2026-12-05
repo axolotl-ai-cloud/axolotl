@@ -255,6 +255,9 @@ class TestQwen4ExpPackingPatch:
             qwen4_exp.Qwen4ExpTextGatedDeltaNet.forward,
             qwen4_exp.Qwen4ExpTextNGramEmbedding.forward,
             qwen4_exp.Qwen4ExpTextPLELayer.forward,
+            qwen4_exp.Qwen4ExpTextQSAIndexer.forward,
+            qwen4_exp.Qwen4ExpTextNGramEmbedding._shift_right_ignore_eos,
+            qwen4_exp.Qwen4ExpTextPLELayer._short_conv,
         )
 
         unpatch = patch_qwen4_exp_modeling_packing()
@@ -268,6 +271,9 @@ class TestQwen4ExpPackingPatch:
             qwen4_exp.Qwen4ExpTextGatedDeltaNet.forward,
             qwen4_exp.Qwen4ExpTextNGramEmbedding.forward,
             qwen4_exp.Qwen4ExpTextPLELayer.forward,
+            qwen4_exp.Qwen4ExpTextQSAIndexer.forward,
+            qwen4_exp.Qwen4ExpTextNGramEmbedding._shift_right_ignore_eos,
+            qwen4_exp.Qwen4ExpTextPLELayer._short_conv,
         ) == originals
 
     def test_unpacked_forward_is_unchanged(self, monkeypatch):
@@ -415,7 +421,7 @@ class TestQwen4ExpPackingPatch:
         assert not torch.allclose(without_positions, solo, atol=1e-5)
 
     def test_sdpa_varlen_is_skipped(self):
-        """varlen drops the 4D mask, which the QSA indexer requires."""
+        """QSA builds its own top-k mask, so varlen never engages."""
         from types import SimpleNamespace
         from unittest.mock import patch as mock_patch
 
