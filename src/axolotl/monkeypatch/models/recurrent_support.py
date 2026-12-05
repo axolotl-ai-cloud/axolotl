@@ -79,6 +79,18 @@ def trains_on_packed_rows(cfg) -> bool:
     )
 
 
+def packing_patch_needed(cfg) -> bool:
+    """Whether packed rows need axolotl's boundary patch."""
+    if not trains_on_packed_rows(cfg):
+        return False
+    if packs_async_grpo_rollouts(cfg):
+        from axolotl.monkeypatch.models.tree_packing import hooked_model_types
+
+        # tree-recurrence's hooks need the stock forwards
+        return cfg.model_config_type not in hooked_model_types()
+    return True
+
+
 def validate_recurrent_model_config(cfg, model_config=None) -> None:
     """Raise when a recurrent architecture would silently train on leaked state."""
     model_type = cfg.model_config_type or ""

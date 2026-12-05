@@ -22,8 +22,9 @@ def _before_model_build(context: ModelHookContext) -> None:
     from axolotl.monkeypatch.models.qwen4_exp.modeling import (
         patch_qwen4_family_packing,
     )
+    from axolotl.monkeypatch.models.recurrent_support import packing_patch_needed
 
-    if context.cfg.sample_packing:
+    if packing_patch_needed(context.cfg):
         patch_qwen4_family_packing(
             "transformers.models.qwen4_moe.modeling_qwen4_moe", "Qwen4Moe"
         )
