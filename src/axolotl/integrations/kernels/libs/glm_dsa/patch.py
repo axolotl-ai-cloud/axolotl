@@ -222,7 +222,14 @@ def _glm_dsa_attention_forward(
                 cache=past_key_values,
             )
             # -1 marks an unavailable pick; the last key is non-causal for every earlier query
-            topk_indices = topk_indices.masked_fill(topk_indices < 0, S - 1)
+            unpicked = topk_indices < 0
+            topk_indices = topk_indices.masked_fill(unpicked, S - 1)
+            # a row with no picks (padding) would otherwise be fully masked
+            topk_indices[..., 0] = torch.where(
+                unpicked.all(-1),
+                torch.arange(S, device=topk_indices.device),
+                topk_indices[..., 0],
+            )
     else:
         if prev_topk_indices is None:
             raise ValueError("shared DSA layer needs prev_topk_indices")
