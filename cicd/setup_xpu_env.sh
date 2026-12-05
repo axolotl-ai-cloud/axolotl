@@ -18,9 +18,7 @@ uv pip install packaging==26.0 setuptools==78.1.1
 # pin the XPU torch build so the axolotl install cannot swap it for the CUDA wheel from PyPI
 TORCH_PIN="torch==$(python -c 'import torch; print(torch.__version__)')"
 DEEPSPEED="deepspeed>=0.18.6,<0.20.0"
-# deepspeed builds without isolation, since an isolated build cannot resolve the +xpu torch from
-# PyPI, and first: a non-isolated build loads kernels' egg_info hook, which imports
-# huggingface_hub before uv has installed all of its dependencies
+# deepspeed needs the +xpu torch (no isolation); build it before kernels' egg_info hook is installed
 uv pip install --no-build-isolation --overrides cicd/xpu-overrides.txt "$TORCH_PIN" "$DEEPSPEED"
 uv pip install --overrides cicd/xpu-overrides.txt -e . "$TORCH_PIN" "$DEEPSPEED" \
     --group test blobfile tiktoken pytest-timeout
