@@ -26,6 +26,22 @@ This guide shows how to fine-tune it with Axolotl with multi-turn conversations 
 
 Let us know how it goes. Happy finetuning! 🚀
 
+### Async GRPO
+
+Async GRPO (`trl.async_prefetch: true`) packs each rollout as its own sequence, and Axolotl swaps TRL's tree attention for its own on Qwen4: TRL's kernel ignores the indexer's top-k picks, so the QSA layers would train as dense attention. Rollouts come from vLLM, which supports Qwen4-MoE from [vllm-project/vllm#71659](https://github.com/vllm-project/vllm/pull/71659) onward (after v0.34.0), so install a vLLM build that includes it.
+
+1. Create `rewards.py` in your working directory with the GSM8K reward functions from the [GRPO guide](https://docs.axolotl.ai/docs/grpo.html).
+
+2. Start vLLM and train:
+
+    ```bash
+    # vLLM on 2 GPUs (tensor parallel), trainer on a third
+    CUDA_VISIBLE_DEVICES=0,1 axolotl vllm-serve examples/qwen4/35b-a3b-moe-grpo-async.yaml
+    CUDA_VISIBLE_DEVICES=2 axolotl train examples/qwen4/35b-a3b-moe-grpo-async.yaml
+    ```
+
+This config has not been run end to end yet. The LoRA targets leave out the routed experts, which vLLM's LoRA support for Qwen4 does not cover yet.
+
 ### Gated DeltaNet Linear Attention
 
 30 of the 40 layers are Gated DeltaNet. Its projections are split rather than fused as in Qwen3-Next, so target them via:

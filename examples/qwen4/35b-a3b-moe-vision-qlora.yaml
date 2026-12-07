@@ -12,8 +12,6 @@ processor_type: AutoProcessor
 load_in_8bit: false
 load_in_4bit: true
 
-# Required: the experts are fused 3D nn.Parameters, which the stock bitsandbytes
-# integration cannot reach. Without this the 32B of expert weights stay in bf16.
 quantize_moe_experts: true
 
 # keeps the 20.5B n-gram table (38.1 GiB) in host RAM; needs ~45 GB free system RAM
