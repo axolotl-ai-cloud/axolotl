@@ -177,10 +177,9 @@ def indexer_topk(
         scores = scores.masked_fill(causal, float("-inf"))
     topk = min(index_topk, T)
     values, indices = scores.topk(topk, dim=-1)
-    # a pick past the allowed keys (e.g. left padding) lands on a masked key the attention only
-    # rejects if it is non-causal; the last key is non-causal for every earlier query
+    # a pick past the allowed keys (e.g. left padding) would land on a masked key
     unpicked = values == float("-inf")
-    indices = indices.masked_fill(unpicked, T - 1)
+    indices = indices.masked_fill(unpicked, -1)
     # a row with no allowed key (padding) would otherwise be fully masked
     indices[..., 0] = torch.where(
         unpicked.all(-1),

@@ -342,5 +342,5 @@ def test_indexer_topk_keeps_left_padding_out_of_short_rows(monkeypatch):
     indices = indexer.indexer_topk(
         placeholder, placeholder, placeholder, 1.0, 2, attention_mask=allowed[None]
     )
-    # short rows fill with the last key (non-causal for them); the pad query picks itself
-    assert indices[0].tolist() == [[0, 3], [1, 3], [2, 1], [3, 2]]
+    # short rows keep -1 for no pick; the pad query picks itself
+    assert indices[0].tolist() == [[0, -1], [1, -1], [2, 1], [3, 2]]

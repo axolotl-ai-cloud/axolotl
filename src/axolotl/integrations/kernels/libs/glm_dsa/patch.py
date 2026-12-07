@@ -221,12 +221,9 @@ def _glm_dsa_attention_forward(
                 attention_mask,
                 cache=past_key_values,
             )
-            # -1 marks an unavailable pick; the last key is non-causal for every earlier query
-            unpicked = topk_indices < 0
-            topk_indices = topk_indices.masked_fill(unpicked, S - 1)
             # a row with no picks (padding) would otherwise be fully masked
             topk_indices[..., 0] = torch.where(
-                unpicked.all(-1),
+                (topk_indices < 0).all(-1),
                 torch.arange(S, device=topk_indices.device),
                 topk_indices[..., 0],
             )
