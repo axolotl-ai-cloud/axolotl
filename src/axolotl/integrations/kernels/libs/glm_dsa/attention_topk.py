@@ -98,7 +98,8 @@ def _fwd_kernel(
         idx = tl.load(
             IDX + b * si_b + s * si_s + offs_t * si_t, mask=tmask, other=0
         ).to(tl.int64)
-        valid = tmask & (idx <= s)
+        valid = tmask & (idx >= 0) & (idx <= s)
+        idx = tl.where(idx >= 0, idx, 0)  # -1 marks no pick; keep its address in bounds
 
         k_ptr = K + b * sk_b + h * sk_h + idx[:, None] * sk_s + offs_d[None, :] * sk_d
         k = tl.load(k_ptr, mask=valid[:, None], other=0.0).to(tl.float32)  # [BT, D]
@@ -197,7 +198,8 @@ def _bwd_kernel(
         idx = tl.load(
             IDX + b * si_b + s * si_s + offs_t * si_t, mask=tmask, other=0
         ).to(tl.int64)
-        valid = tmask & (idx <= s)
+        valid = tmask & (idx >= 0) & (idx <= s)
+        idx = tl.where(idx >= 0, idx, 0)  # -1 marks no pick; keep its address in bounds
 
         k_ptr = K + b * sk_b + h * sk_h + idx[:, None] * sk_s + offs_d[None, :] * sk_d
         k = tl.load(k_ptr, mask=valid[:, None], other=0.0).to(tl.float32)  # [BT, D]

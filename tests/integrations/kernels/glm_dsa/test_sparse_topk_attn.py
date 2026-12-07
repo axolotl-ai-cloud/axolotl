@@ -49,7 +49,7 @@ def _ref_sparse_attn(q, k, v, idx, scale):
     B, H, S, D = q.shape
     DV = v.shape[-1]
     T = idx.shape[-1]
-    i = idx.long()[:, None].expand(B, H, S, T)
+    i = idx.long().clamp(min=0)[:, None].expand(B, H, S, T)
     kg = torch.gather(k, 2, i.reshape(B, H, S * T, 1).expand(-1, -1, -1, D)).view(
         B, H, S, T, D
     )
@@ -57,18 +57,24 @@ def _ref_sparse_attn(q, k, v, idx, scale):
         B, H, S, T, DV
     )
     scores = (q.unsqueeze(-2) * kg).sum(-1) * scale
-    valid = idx.long()[:, None] <= torch.arange(S, device=q.device)[None, None, :, None]
+    valid = (idx.long()[:, None] >= 0) & (
+        idx.long()[:, None] <= torch.arange(S, device=q.device)[None, None, :, None]
+    )
     p = scores.masked_fill(~valid, float("-inf")).softmax(dim=-1)
     return (p.unsqueeze(-1) * vg).sum(-2)
 
 
-def test_sparse_topk_matches_reference_fwd_and_grads():
+@pytest.mark.parametrize("sentinels", [False, True])
+def test_sparse_topk_matches_reference_fwd_and_grads(sentinels):
     torch.manual_seed(0)
     B, H, S, D, DV, T = 1, 2, 32, 64, 64, 8
     q = torch.randn(B, H, S, D, device=DEV, dtype=torch.bfloat16, requires_grad=True)
     k = torch.randn(B, H, S, D, device=DEV, dtype=torch.bfloat16, requires_grad=True)
     v = torch.randn(B, H, S, DV, device=DEV, dtype=torch.bfloat16, requires_grad=True)
     idx = _causal_window_topk(B, S, T, DEV)
+    if sentinels:
+        # -1 marks no pick where the window would reach past the query
+        idx = torch.where(idx > torch.arange(S, device=DEV)[None, :, None], -1, idx)
     scale = D**-0.5
     # bf16-exact cotangent so both paths backprop the identical dout (unit scale -> the grad
     # tolerance is meaningful, unlike a mean-loss whose grads are ~1e-4)

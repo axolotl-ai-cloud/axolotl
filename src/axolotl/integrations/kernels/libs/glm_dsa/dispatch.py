@@ -52,8 +52,11 @@ def _topk_causal_mask(topk_idx, Skv, q_offset, dtype, device, seq_q=None, seq_k=
     sample packing, ``seq_q`` [B,S] / ``seq_k`` [B,Skv] further forbid cross-document keys (the
     selected set may include earlier-document keys when ``topk == Skv``)."""
     B, S = topk_idx.shape[:2]
-    sel = torch.zeros(B, S, Skv, dtype=torch.bool, device=device)
-    sel.scatter_(-1, topk_idx.long(), True)
+    # -1 (no pick) lands in a spare last column that is dropped
+    idx = topk_idx.long()
+    idx = torch.where(idx < 0, Skv, idx)
+    sel = torch.zeros(B, S, Skv + 1, dtype=torch.bool, device=device)
+    sel = sel.scatter_(-1, idx, True)[..., :Skv]
     kpos = torch.arange(Skv, device=device)
     qpos = q_offset + torch.arange(S, device=device)
     keep = sel & (kpos[None, None, :] <= qpos[None, :, None])

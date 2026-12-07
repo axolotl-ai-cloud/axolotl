@@ -127,6 +127,33 @@ class NormalizeConfigTestCase(unittest.TestCase):
 
             assert cfg.activation_checkpointing.reentrant is False, model_type
 
+    @patch("axolotl.utils.config.load_model_config")
+    def test_gemma4_flash_attention_needs_hybrid(self, load_config):
+        for model_type in ("gemma4", "gemma4_text", "gemma4_unified"):
+            load_config.return_value = SimpleNamespace(model_type=model_type)
+            cfg = self._get_base_cfg()
+            cfg.attn_implementation = "flash_attention_2"
+            with self.assertRaisesRegex(ValueError, "gemma4_hybrid_attn_impl: true"):
+                normalize_config(cfg)
+
+            cfg = self._get_base_cfg()
+            cfg.attn_implementation = "flash_attention_2"
+            cfg.gemma4_hybrid_attn_impl = True
+            normalize_config(cfg)
+
+            cfg = self._get_base_cfg()
+            cfg.attn_implementation = "sdpa"
+            normalize_config(cfg)
+
+    @patch("axolotl.utils.config.load_model_config")
+    def test_dsa_indexer_packing_refuses_multi_row_batches(self, load_config):
+        load_config.return_value = SimpleNamespace(model_type="mistral_large4")
+        cfg = self._get_base_cfg()
+        cfg.sample_packing = True
+        cfg.micro_batch_size = 2
+        with self.assertRaisesRegex(ValueError, "micro_batch_size: 1"):
+            normalize_config(cfg)
+
     def test_base_model_config_set_when_empty(self):
         cfg = self._get_base_cfg()
         del cfg.base_model_config

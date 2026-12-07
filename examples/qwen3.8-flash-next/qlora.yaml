@@ -75,7 +75,7 @@ activation_checkpointing: true
 resume_from_checkpoint:
 logging_steps: 1
 
-# the QSA indexer's 4D selection mask only reaches sdpa or eager, not flash or flex
+# QSA's top-k mask needs sdpa or eager
 attn_implementation: sdpa
 
 warmup_ratio: 0.1
