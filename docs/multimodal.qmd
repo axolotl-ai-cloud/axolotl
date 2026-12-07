@@ -135,7 +135,7 @@ base_model: mistralai/Magistral-Small-2509
 ### Voxtral {#sec-voxtral}
 
 ::: {.callout-tip}
-Please make sure to install audio lib via `pip3 install librosa==0.11.0 'mistral_common[audio]==1.8.3'`
+Please make sure to install the audio extra via `pip3 install 'axolotl[audio]'`
 :::
 
 ```yaml
@@ -358,7 +358,7 @@ For audio loading, you can use the following keys within `content` alongside `"t
 
 ::: {.callout-tip}
 
-You may need to install `librosa` via `pip3 install librosa==0.11.0`.
+Audio loading needs the audio extra (`pip3 install 'axolotl[audio]'`). Formats such as m4a, aac, or mp4 also need `torchcodec`.
 
 :::
 
