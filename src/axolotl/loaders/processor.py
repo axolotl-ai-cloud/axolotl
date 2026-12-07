@@ -58,8 +58,10 @@ def load_processor(cfg: DictDefault, tokenizer: PreTrainedTokenizerBase):
 
     processor_kwargs["trust_remote_code"] = cfg.trust_remote_code or False
 
+    # passing ours skips loading the checkpoint's tokenizer (which can need remote code)
     processor = processor_cls.from_pretrained(
         cfg.processor_config,
+        tokenizer=tokenizer,
         **processor_kwargs,
     )
     processor.tokenizer = tokenizer

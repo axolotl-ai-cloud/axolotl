@@ -1,11 +1,14 @@
 """Tests that multimodal processing strategies dispatch on model_type.
 
-Architectures that share a processor class with another family (qwen4_exp, qwen3_5,
-qwen3_5_moe and qwen3_vl_moe all use ``Qwen3VLProcessor``) cannot be told apart by the
-processor matcher, so the registry has to be consulted by model_type first.
+Architectures that share a processor class with another family (qwen4, qwen4_exp,
+qwen4_moe, qwen3_5, qwen3_5_moe and qwen3_vl_moe all use ``Qwen3VLProcessor``) cannot be
+told apart by the processor matcher, so the registry has to be consulted by model_type
+first.
 """
 
 from types import SimpleNamespace
+
+import pytest
 
 import axolotl.model_support
 from axolotl.model_support import get_model_support, resolve_model_support
@@ -30,9 +33,10 @@ def _stub_processor():
     return SimpleNamespace(tokenizer=tokenizer)
 
 
-def test_qwen4_exp_descriptor_declares_a_processing_strategy():
+@pytest.mark.parametrize("model_type", ["qwen4", "qwen4_exp", "qwen4_moe"])
+def test_qwen4_descriptors_declare_a_processing_strategy(model_type):
     """The descriptor's provider must be reachable, not dead configuration."""
-    resolved = resolve_model_support(get_model_support("qwen4_exp"))
+    resolved = resolve_model_support(get_model_support(model_type))
     provider = resolved.strategies.processing_strategy_cls
     assert provider is not None
     assert provider() is Qwen3_5ProcessingStrategy

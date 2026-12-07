@@ -27,8 +27,12 @@ PACKING_PATCHED = frozenset(
         "qwen3_5_moe_text",
         "qwen3_5_text",
         "qwen3_next",
+        "qwen4",
         "qwen4_exp",
         "qwen4_exp_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
+        "qwen4_text",
     }
 )
 
@@ -45,6 +49,18 @@ PACKING_UNSUPPORTED = frozenset(
 )
 
 RECURRENT_MODEL_TYPES = PACKING_PATCHED | PACKING_UNSUPPORTED
+
+# models whose QSA attention attends only its indexer's top-k picks
+QSA_MODEL_TYPES = frozenset(
+    {
+        "qwen4",
+        "qwen4_exp",
+        "qwen4_exp_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
+        "qwen4_text",
+    }
+)
 
 ATTENTION_LAYER_TYPES = frozenset({"full_attention", "sliding_attention"})
 
@@ -73,6 +89,18 @@ def trains_on_packed_rows(cfg) -> bool:
         or getattr(cfg, "batch_flattening", False)
         or packs_async_grpo_rollouts(cfg)
     )
+
+
+def packing_patch_needed(cfg) -> bool:
+    """Whether packed rows need axolotl's boundary patch."""
+    if not trains_on_packed_rows(cfg):
+        return False
+    if packs_async_grpo_rollouts(cfg):
+        from axolotl.monkeypatch.models.tree_packing import hooked_model_types
+
+        # tree-recurrence's hooks need the stock forwards
+        return cfg.model_config_type not in hooked_model_types()
+    return True
 
 
 def validate_recurrent_model_config(cfg, model_config=None) -> None:

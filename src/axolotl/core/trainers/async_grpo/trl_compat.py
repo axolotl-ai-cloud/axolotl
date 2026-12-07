@@ -50,6 +50,7 @@ from trl.experimental.async_grpo.packing import (
     TREE_ATTENTION,
     TreeRow,
     register_tree_attention,
+    tree_attention,
 )
 from trl.experimental.async_grpo.vllm_client import VLLMClient
 from trl.trainer.utils import (
@@ -341,6 +342,7 @@ __all__ = [
     "sampler_fields",
     "save_lora_adapter",
     "trainer_module",
+    "tree_attention",
     "tree_flash_attn",
     "unsampled_fields",
     "unsampled_sequence_fields",
