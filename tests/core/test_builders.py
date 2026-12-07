@@ -836,6 +836,41 @@ def test_collator_flash_attention_metadata_requires_supported_packed(
     assert collator.emit_fa_varlen_kwargs is False
 
 
+@pytest.mark.parametrize("is_eval", [False, True])
+@pytest.mark.parametrize(
+    ("cfg_kwargs", "expected"),
+    [
+        ({"model_config_type": "mistral_large4"}, True),
+        (
+            {
+                "model_config_type": "mistral3",
+                "model_config_type_text": "mistral_large4_text",
+            },
+            True,
+        ),
+        ({"model_config_type": "deepseek_v32"}, True),
+        ({"model_config_type": "glm_moe_dsa"}, True),
+        ({"model_config_type": "glm_moe_dsa", "use_glm_dsa_kernels": True}, False),
+        ({"model_config_type": "deepseek_v3"}, False),
+    ],
+)
+def test_packed_collator_emits_cu_seq_lens_for_dsa_indexer_models(
+    cfg_kwargs, expected, is_eval
+):
+    builder = HFCausalTrainerBuilder(
+        DictDefault(attn_implementation="sdpa", **cfg_kwargs),
+        model=None,
+        tokenizer=MagicMock(),
+    )
+    training_args = SimpleNamespace(
+        pretraining=False, sample_packing=not is_eval, eval_sample_packing=is_eval
+    )
+
+    collator = builder.build_collator(training_args, is_eval=is_eval)
+
+    assert collator.emit_fa_varlen_kwargs is expected
+
+
 class _ProfileTrainer(AxolotlTrainer):
     post_set_calls = 0
 

@@ -44,13 +44,23 @@ def hub_causal_conv1d():
     return kernel
 
 
-def _bind(kernel_fn):
+def _bind(kernel_fn, original):
     params = set(inspect.signature(kernel_fn).parameters)
+    # kernels' Func module keeps the real signature on forward
+    original_params = inspect.signature(getattr(original, "forward", original))
+    unsupported = {
+        name: param.default
+        for name, param in original_params.parameters.items()
+        if name not in params and param.default is not inspect.Parameter.empty
+    }
 
     @functools.wraps(kernel_fn)
     def call(*args, **kwargs):
+        if any(kwargs.get(k, d) != d for k, d in unsupported.items()):
+            return original(*args, **kwargs)
         return kernel_fn(*args, **{k: v for k, v in kwargs.items() if k in params})
 
+    call._original = original
     return call
 
 
@@ -75,6 +85,8 @@ def patch_causal_conv1d(model_type: str | None) -> bool:
     if kernel is None:
         return False
     for name in names:
-        setattr(module, name, _bind(getattr(kernel, name)))
+        original = getattr(module, name)
+        original = getattr(original, "_original", original)
+        setattr(module, name, _bind(getattr(kernel, name), original))
     LOG.info(f"Bound {model_type}'s {', '.join(names)} to {HUB_REPO}")
     return True

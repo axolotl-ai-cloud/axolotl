@@ -255,3 +255,23 @@ def test_patch_wraps_both_transformers_kernelize_bindings(kernelize_patch):
     kernelize_fixes.unpatch_kernelize_fixes()
     assert hub_kernels.kernelize is original and modeling_utils.kernelize is original
     kernelize_fixes.patch_kernelize_fixes()
+
+
+def test_qwen3_5_packing_patch_drops_the_hub_gdn_layer(kernelize_patch, monkeypatch):
+    from transformers.integrations import hub_kernels
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as modeling
+
+    from axolotl.monkeypatch import kernelize_fixes
+    from axolotl.monkeypatch.models.qwen3_5.modeling import (
+        patch_qwen3_5_modeling_packing,
+    )
+
+    monkeypatch.setattr(kernelize_fixes, "_SKIPPED_HUB_LAYERS", set())
+    for cls in (modeling.Qwen3_5DecoderLayer, modeling.Qwen3_5GatedDeltaNet):
+        monkeypatch.setattr(cls, "forward", cls.forward)
+    assert "Qwen3_5GatedDeltaNet" in hub_kernels.get_kernel_mapping_transformers()
+
+    patch_qwen3_5_modeling_packing()
+    mapping = hub_kernels.get_kernel_mapping_transformers()
+    assert "Qwen3_5GatedDeltaNet" not in mapping
+    assert "RMSNorm" in mapping

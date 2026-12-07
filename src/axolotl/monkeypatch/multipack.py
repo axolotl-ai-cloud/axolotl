@@ -74,6 +74,40 @@ SUPPORTED_MULTIPACK_MODEL_TYPES = [
     "k2_horizon",
 ]
 
+# transformers builds their DSA indexer mask from cu_seq_lens alone, so position_ids no longer
+# keep packed documents apart
+CU_SEQ_LENS_PACKING_MODEL_TYPES = (
+    "deepseek_v32",
+    "glm_moe_dsa",
+    "mistral_large4",
+    "mistral_large4_text",
+)
+
+
+def packing_needs_cu_seq_lens(cfg) -> bool:
+    """Whether packed documents stay apart only when the collator emits ``cu_seq_lens_q/k``."""
+    types = {cfg.model_config_type, cfg.model_config_type_text}
+    if cfg.use_glm_dsa_kernels:
+        # the GLM-DSA kernel attention reads document ids from position_ids
+        types.discard("glm_moe_dsa")
+    return not types.isdisjoint(CU_SEQ_LENS_PACKING_MODEL_TYPES)
+
+
+def validate_cu_seq_lens_packing(cfg) -> None:
+    """Refuse packed batches of more than one row, which transformers cannot isolate."""
+    if not packing_needs_cu_seq_lens(cfg):
+        return
+    for packed, batch_size, name in (
+        (cfg.sample_packing, cfg.micro_batch_size, "micro_batch_size"),
+        (cfg.eval_sample_packing, cfg.eval_batch_size, "eval_batch_size"),
+    ):
+        if packed and (batch_size or 1) > 1:
+            raise ValueError(
+                f"Packing model_type={cfg.model_config_type} needs `{name}: 1`: "
+                "transformers keeps its packed documents apart only through cu_seq_lens, "
+                "which it reads for a single row."
+            )
+
 
 def patch_for_multipack(model_type, model_name=None, has_remote_code=False):
     # In-tree HF models handle sample packing natively via position_ids

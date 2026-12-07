@@ -48,13 +48,9 @@ def _build(index_topk, seed=0, device=DEV, dtype=DT):
     return cfg, attn, rope
 
 
-def _causal_masks(seq_len, device, dtype):
-    allowed = torch.ones(seq_len, seq_len, device=device, dtype=torch.bool).tril()
-    allowed = allowed[None, None]
-    additive = torch.zeros_like(allowed, dtype=dtype).masked_fill(
-        ~allowed, torch.finfo(dtype).min
-    )
-    return allowed, additive
+def _counts_mask(seq_len, device):
+    """transformers' cumulative valid-token counts for an unpadded sequence."""
+    return torch.arange(seq_len + 1, device=device).unsqueeze(0)
 
 
 @pytest.mark.parametrize("index_topk", [4, 32], ids=["sparse", "dense"])
@@ -62,22 +58,21 @@ def test_hf_eager_additive_matches_sdpa_boolean(index_topk):
     cfg, attn, rope = _build(index_topk, device="cpu", dtype=torch.float32)
     hidden = torch.randn(1, 16, cfg.hidden_size)
     position_ids = torch.arange(16).unsqueeze(0)
-    allowed, additive = _causal_masks(16, "cpu", hidden.dtype)
+    counts = _counts_mask(16, "cpu")
     with torch.no_grad():
         pe = rope(hidden, position_ids)
-        eager = attn(hidden, pe, additive, position_ids=position_ids)[0]
+        eager = attn(hidden, pe, counts, position_ids=position_ids)[0]
         cfg._attn_implementation = "sdpa"
-        sdpa = attn(hidden, pe, allowed, position_ids=position_ids)[0]
+        sdpa = attn(hidden, pe, counts, position_ids=position_ids)[0]
     torch.testing.assert_close(eager, sdpa, atol=1e-6, rtol=1e-5)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("mask_dtype", [torch.bool, torch.bfloat16])
 @pytest.mark.parametrize("S,index_topk", [(64, 16), (48, 128)], ids=["sparse", "dense"])
 @pytest.mark.parametrize(
     "use_fused_indexer", [False, True], ids=["eager_idx", "fused_idx"]
 )
-def test_dsa_attention_matches_hf_eager(S, index_topk, use_fused_indexer, mask_dtype):
+def test_dsa_attention_matches_hf_eager(S, index_topk, use_fused_indexer):
     from axolotl.integrations.kernels.libs.glm_dsa.patch import (
         patch_glm_moe_dsa_attention,
     )
@@ -88,21 +83,19 @@ def test_dsa_attention_matches_hf_eager(S, index_topk, use_fused_indexer, mask_d
     position_ids = torch.arange(S, device=DEV).unsqueeze(0)
     cos, sin = rope(hidden, position_ids)
     pe = (cos, sin)
-    allowed, additive = _causal_masks(S, DEV, DT)
-    attention_mask = allowed if mask_dtype == torch.bool else additive
+    counts = _counts_mask(S, DEV)
 
     import torch.nn as nn
 
     with torch.no_grad():
-        # HF eager adds the mask to logits; only the kernel accepts both formats.
-        out_eager = attn(hidden, pe, additive, position_ids=position_ids)[0]
+        out_eager = attn(hidden, pe, counts, position_ids=position_ids)[0]
         wrapper = nn.Module()
         wrapper.add_module("a", attn)
         assert (
             patch_glm_moe_dsa_attention(wrapper, use_fused_indexer=use_fused_indexer)
             == 1
         )
-        out_kernel = attn(hidden, pe, attention_mask, position_ids=position_ids)[0]
+        out_kernel = attn(hidden, pe, counts, position_ids=position_ids)[0]
 
     assert torch.isfinite(out_kernel).all()
     err = (out_eager.float() - out_kernel.float()).abs().max().item()

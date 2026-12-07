@@ -1,6 +1,6 @@
-"""Monkeypatches for Qwen4-Exp (Qwen3.8-Flash-Next): QSA indexer vectorization and sample packing.
+"""Sample packing monkeypatches for Qwen4-Exp (Qwen3.8-Flash-Next).
 
-Three independent packing defects are addressed, all gated on `position_ids` being
+Four independent packing defects are addressed, all gated on `position_ids` being
 available (i.e. never active for unpacked runs or cached decoding):
 
 - the gated DeltaNet reads `cu_seq_lens_q` out of kwargs, which nothing populates
@@ -9,9 +9,9 @@ available (i.e. never active for unpacked runs or cached decoding):
 - the PLE n-gram embedding segments context by matching `config.eos_token_id`
   literally and never looks at positions, so packed boundaries are invisible to it;
 - the PLE dilated depthwise conv mixes the previous document's last 9 tokens into
-  the next document's first 9.
-
-The QSA indexer rewrite is a pure speedup and applies unconditionally.
+  the next document's first 9;
+- the QSA indexer only separates documents given `cu_seq_lens_q`, which nothing
+  populates for sdpa or eager and which assumes a batch of one.
 """
 
 import importlib
@@ -22,6 +22,7 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 from transformers.integrations.accelerate import force_accelerate_hooks
+from transformers.masking_utils import create_compression_mask
 
 from axolotl.monkeypatch.models.mamba_utils import kernelized_copy
 from axolotl.monkeypatch.models.recurrent_support import reject_past_recording
@@ -37,8 +38,6 @@ POSITION_IDS_KEY = "axolotl_position_ids"
 CU_SEQLENS_KEY = "axolotl_cu_seqlens"
 
 _ORIGINALS: dict[str, object] = {}
-_QSA_ORIGINAL_FORWARD = None
-_QSA_PATCHED = False
 
 
 def _import_modeling():
@@ -153,6 +152,8 @@ def _patched_decoder_forward(
             **kwargs,
         )
     else:
+        if cu_seqlens is not None:
+            kwargs[CU_SEQLENS_KEY] = cu_seqlens
         hidden_states, _ = self.self_attn(
             hidden_states,
             position_embeddings,
@@ -339,6 +340,53 @@ def _make_gated_delta_forward(module, fla_causal_conv1d, fla_chunk_gated_delta_r
     return patched_forward
 
 
+def _make_indexer_forward(original):
+    """Index the flattened batch against varlen counts so no document selects another's keys."""
+
+    @wraps(original)
+    def patched_forward(
+        self,
+        hidden_states,
+        position_embeddings,
+        attention_mask=None,
+        cache=None,
+        **kwargs,
+    ):
+        cu_seqlens = kwargs.pop(CU_SEQLENS_KEY, None)
+        if cu_seqlens is None:
+            return original(
+                self,
+                hidden_states,
+                position_embeddings,
+                attention_mask,
+                cache,
+                **kwargs,
+            )
+
+        batch_size, seq_len, _ = hidden_states.shape
+        flat_len = batch_size * seq_len
+        hidden_states = hidden_states.reshape(1, flat_len, -1)
+        position_embeddings = tuple(
+            x.expand(batch_size, -1, -1).reshape(1, flat_len, -1)
+            for x in position_embeddings
+        )
+        counts = create_compression_mask(
+            None,
+            hidden_states,
+            None,
+            group_size=self.compress_ratio,
+            cu_seq_lens_q=cu_seqlens,
+        )
+        indices = original(
+            self, hidden_states, position_embeddings, counts, cache, **kwargs
+        ).view(batch_size, seq_len, -1)
+        # every row starts a document, so selections never leave their own row
+        row_starts = torch.arange(0, flat_len, seq_len, device=indices.device)
+        return torch.where(indices >= 0, indices - row_starts.view(-1, 1, 1), indices)
+
+    return patched_forward
+
+
 def _patched_shift_right_ignore_eos(
     self,
     token_ids: torch.Tensor,
@@ -450,6 +498,9 @@ def _patched_short_conv(
     cache=None,
     position_ids: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    if position_ids is None:
+        return _ORIGINALS["short_conv"](self, hidden_states, cache)
+
     seq_len = hidden_states.shape[1]
     hidden_states = hidden_states.transpose(1, 2)
 
@@ -463,10 +514,6 @@ def _patched_short_conv(
 
     hidden_states = F.pad(hidden_states, (self.short_conv_state_len, 0))
     hidden_states = hidden_states[..., -(self.short_conv_state_len + seq_len) :]
-
-    if position_ids is None:
-        hidden_states = F.silu(self.conv1d(hidden_states))
-        return hidden_states.transpose(1, 2)
 
     # taps reaching past the document start must be dropped
     weight = self.conv1d.weight
@@ -528,6 +575,7 @@ def patch_qwen4_exp_modeling_packing():
         text_model=modeling.Qwen4ExpTextModel.forward,
         decoder_layer=modeling.Qwen4ExpTextDecoderLayer.forward,
         gated_delta=modeling.Qwen4ExpTextGatedDeltaNet.forward,
+        indexer=modeling.Qwen4ExpTextQSAIndexer.forward,
         ngram=modeling.Qwen4ExpTextNGramEmbedding.forward,
         shift_right=modeling.Qwen4ExpTextNGramEmbedding._shift_right_ignore_eos,
         ple=modeling.Qwen4ExpTextPLELayer.forward,
@@ -541,6 +589,9 @@ def patch_qwen4_exp_modeling_packing():
     fla_causal_conv1d, fla_chunk_gated_delta_rule = _load_fla()
     modeling.Qwen4ExpTextGatedDeltaNet.forward = _make_gated_delta_forward(
         modeling, fla_causal_conv1d, fla_chunk_gated_delta_rule
+    )
+    modeling.Qwen4ExpTextQSAIndexer.forward = _make_indexer_forward(
+        _ORIGINALS["indexer"]
     )
     modeling.Qwen4ExpTextNGramEmbedding.forward = _patched_ngram_forward
     modeling.Qwen4ExpTextNGramEmbedding._shift_right_ignore_eos = (
@@ -560,6 +611,7 @@ def patch_qwen4_exp_modeling_packing():
         modeling.Qwen4ExpTextModel.forward = _ORIGINALS["text_model"]
         modeling.Qwen4ExpTextDecoderLayer.forward = _ORIGINALS["decoder_layer"]
         modeling.Qwen4ExpTextGatedDeltaNet.forward = _ORIGINALS["gated_delta"]
+        modeling.Qwen4ExpTextQSAIndexer.forward = _ORIGINALS["indexer"]
         modeling.Qwen4ExpTextNGramEmbedding.forward = _ORIGINALS["ngram"]
         modeling.Qwen4ExpTextNGramEmbedding._shift_right_ignore_eos = _ORIGINALS[
             "shift_right"
@@ -568,174 +620,4 @@ def patch_qwen4_exp_modeling_packing():
         modeling.Qwen4ExpTextPLELayer._short_conv = _ORIGINALS["short_conv"]
         _ORIGINALS.clear()
 
-    return unpatch
-
-
-# --- QSA indexer ------------------------------------------------------------
-
-
-def _qsa_original_forward():
-    """The pristine upstream forward, resolved lazily so the fallback works unpatched too."""
-    global _QSA_ORIGINAL_FORWARD
-    if _QSA_ORIGINAL_FORWARD is None:
-        modeling = importlib.import_module(MODULE_NAME)
-        _QSA_ORIGINAL_FORWARD = modeling.Qwen4ExpTextQSAIndexer.forward
-    return _QSA_ORIGINAL_FORWARD
-
-
-def _contiguous_run_bounds(visible: torch.Tensor):
-    """(starts, counts, ok) for a [batch, query, kv] bool visibility mask."""
-    positions = torch.arange(visible.shape[-1], device=visible.device)
-    counts = visible.sum(-1)
-    starts = torch.argmax(visible.to(torch.uint8), dim=-1)
-    expected = (positions >= starts.unsqueeze(-1)) & (
-        positions < (starts + counts).unsqueeze(-1)
-    )
-    return starts, counts, torch.equal(expected, visible)
-
-
-def _visible(attention_mask: torch.Tensor) -> torch.Tensor:
-    # upstream combines a bool selection with both bool (sdpa) and additive (eager) masks
-    return attention_mask if attention_mask.dtype == torch.bool else attention_mask == 0
-
-
-@torch.no_grad()
-def qsa_indexer_forward(
-    self,
-    hidden_states: torch.Tensor,
-    position_embeddings: tuple[torch.Tensor, torch.Tensor],
-    attention_mask: torch.Tensor,
-    cache=None,
-    **kwargs,
-) -> torch.Tensor:
-    """Vectorized replacement for the upstream per-(batch, query) Python loop.
-
-    The loop is data-dependent only through each query's visible set. Whenever that
-    set is a contiguous run [start, start + count) (true for causal, left/right
-    padded and block-diagonal packed masks), the blocks a query pools over are
-    start + compress_ratio * j, so the pooled keys depend only on
-    start % compress_ratio. That leaves at most compress_ratio distinct pooled key
-    sets per sequence, each shared by every query with that phase. Masks that are
-    not contiguous runs fall back to the upstream loop.
-    """
-    modeling = importlib.import_module(MODULE_NAME)
-
-    batch_size, seq_length, _ = hidden_states.shape
-    head_dim = self.index_head_dim
-    ratio = self.compress_ratio
-    device = hidden_states.device
-
-    # kv_length <= token_budget: top-k plus tail is the whole visible set, for any mask.
-    # With a cache we still have to fall through to update_indexer below.
-    if attention_mask.shape[-1] <= self.token_budget and cache is None:
-        return _visible(attention_mask)[:, :1]
-
-    full_cos, full_sin = position_embeddings
-    current_cos, current_sin = (
-        full_cos[:, -seq_length:, :],
-        full_sin[:, -seq_length:, :],
-    )
-
-    qk = self.index_qk_proj(hidden_states)
-    q, token_k = torch.split(
-        qk,
-        [self.index_n_heads * head_dim, self.index_kv_heads * head_dim],
-        dim=-1,
-    )
-    hidden_shape = (batch_size, seq_length, -1, head_dim)
-    q, raw_keys = q.reshape(*hidden_shape), token_k.reshape(*hidden_shape).squeeze(2)
-    q = self.q_layernorm(q)
-    q = modeling.apply_rotary_pos_emb(
-        q, cos=current_cos, sin=current_sin, unsqueeze_dim=2
-    )
-
-    if cache is not None:
-        raw_keys = cache.update_indexer(raw_keys, self.layer_idx)
-        if attention_mask.shape[-1] <= self.token_budget:
-            return _visible(attention_mask)[:, :1]
-
-    visible = _visible(attention_mask)[:, 0]
-    kv_length = visible.shape[-1]
-
-    starts, counts, contiguous = _contiguous_run_bounds(visible)
-    if not contiguous:
-        return self._select_tokens(
-            hidden_states, q, raw_keys, full_cos, full_sin, attention_mask, **kwargs
-        )
-
-    num_blocks = counts // ratio
-    first_block = starts // ratio
-    phase = starts - ratio * first_block
-
-    token_mask = torch.zeros(
-        (batch_size, seq_length, kv_length + 1), device=device, dtype=torch.bool
-    )
-    queries = q.float().reshape(batch_size, seq_length * self.index_n_heads, head_dim)
-    offsets = torch.arange(ratio, device=device)
-
-    for current_phase in torch.unique(phase[num_blocks > 0]).tolist():
-        num_pooled = (kv_length - current_phase) // ratio
-        if num_pooled <= 0:
-            continue
-        block_starts = current_phase + ratio * torch.arange(num_pooled, device=device)
-
-        key_groups = raw_keys.index_select(
-            1, (block_starts.unsqueeze(-1) + offsets).flatten()
-        )
-        key_groups = key_groups.view(batch_size, num_pooled, ratio, head_dim)
-        pooled_keys = key_groups.float().mean(dim=2).to(raw_keys.dtype)
-        pooled_keys = self.k_layernorm(pooled_keys)
-        block_key_states = modeling.apply_rotary_pos_emb(
-            pooled_keys.unsqueeze(2),
-            cos=full_cos.index_select(1, block_starts),
-            sin=full_sin.index_select(1, block_starts),
-            unsqueeze_dim=2,
-        ).squeeze(2)
-
-        scores = torch.matmul(queries, block_key_states.float().transpose(-1, -2))
-        scores = scores.view(batch_size, seq_length, self.index_n_heads, num_pooled)
-        scores = torch.relu(scores).sum(dim=2) / math.sqrt(head_dim)
-
-        block_ids = torch.arange(num_pooled, device=device)
-        valid = (
-            (phase.unsqueeze(-1) == current_phase)
-            & (block_ids >= first_block.unsqueeze(-1))
-            & (block_ids < (first_block + num_blocks).unsqueeze(-1))
-        )
-        masked = torch.where(valid, scores, scores.new_full((), float("-inf")))
-        top_idx = masked.topk(min(self.block_topk, num_pooled), dim=-1).indices
-
-        tokens = (current_phase + ratio * top_idx).unsqueeze(-1) + offsets
-        tokens = torch.where(valid.gather(-1, top_idx).unsqueeze(-1), tokens, kv_length)
-        token_mask.scatter_(-1, tokens.flatten(2), True)
-
-    if ratio > 1:
-        tail = (starts + ratio * num_blocks).unsqueeze(-1) + torch.arange(
-            ratio - 1, device=device
-        )
-        tail = torch.where(tail < (starts + counts).unsqueeze(-1), tail, kv_length)
-        token_mask.scatter_(-1, tail, True)
-
-    return token_mask[..., :kv_length].unsqueeze(1)
-
-
-def patch_qwen4_exp_qsa_indexer():
-    """Replace the QSA indexer's per-query Python loop with the vectorized forward."""
-    global _QSA_PATCHED
-
-    modeling = _import_modeling()
-    if modeling is None or _QSA_PATCHED:
-        return None
-
-    original = _qsa_original_forward()
-    modeling.Qwen4ExpTextQSAIndexer.forward = qsa_indexer_forward
-    _QSA_PATCHED = True
-
-    def unpatch():
-        global _QSA_PATCHED
-
-        modeling.Qwen4ExpTextQSAIndexer.forward = original
-        _QSA_PATCHED = False
-
-    LOG.info("Applied Qwen4Exp QSA indexer vectorization patch")
     return unpatch

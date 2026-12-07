@@ -17,7 +17,7 @@ dependencies = [
     "huggingface_hub>=2.4.0",
     "peft==0.22.0",
     "tokenizers==0.23.3",
-    "transformers==5.25.1",
+    "transformers==5.26.0",
     "accelerate==1.16.0",
     "datasets==5.2.0",
     "trl==1.17.1",
@@ -152,6 +152,10 @@ opentelemetry = [
     "prometheus-client",
 ]
 kernels-curated = ["kernels[curated]"]
+audio = [
+    "soundfile>=0.13",
+    "soxr>=1.0",
+]
 
 [dependency-groups]
 dev = [
