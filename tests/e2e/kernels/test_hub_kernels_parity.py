@@ -91,7 +91,7 @@ def _run(path, use_kernels):
     ids = torch.randint(0, 128, (1, 24), device="cuda")
     # two packed documents
     position_ids = torch.cat([torch.arange(10), torch.arange(14)])[None].cuda()
-    out = model(input_ids=ids, position_ids=position_ids, labels=ids)
+    out = model(input_ids=ids, position_ids=position_ids, labels=ids, use_cache=False)
     out.loss.backward()
     grads = {n: p.grad.detach().clone() for n, p in model.named_parameters()}
     return model, out.logits.detach(), grads
