@@ -367,7 +367,6 @@ class AxolotlAsyncGRPOTrainer(
             )
             replacements["add_fused_lm_head"] = _add_fused_lm_head_to_base
             self._share_prefixes = packing_support(model).shares_prefixes
-            _route_qsa_tree_attention(model, self._share_prefixes)
             if recurrent_layer_types(model.config):
                 hide_layer_types = hidden_layer_types(model)
         for scorer in self._trainer_scorers:
@@ -390,6 +389,8 @@ class AxolotlAsyncGRPOTrainer(
         if loaded is not None:
             for name, param in loaded.named_parameters():
                 param.requires_grad_(trainable[name])
+            # TRL's __init__ registers its own tree attention under the same name
+            _route_qsa_tree_attention(loaded, self._share_prefixes)
 
         # Every rank holds the same `_lora_sync` decision, so all of them raise. Merged
         # sync folds the adapter into the base weights, which a quantized base can't take.
