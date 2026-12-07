@@ -4,6 +4,7 @@ HF Chat Templates prompt strategy
 
 import json
 import re
+import sys
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Dict, List, Set, Union
@@ -14,7 +15,10 @@ from pydantic import BaseModel
 from axolotl.prompt_strategies.jinja_template_analyzer import JinjaTemplateAnalyzer
 from axolotl.prompt_tokenizers import PromptTokenizingStrategy
 from axolotl.prompters import IGNORE_TOKEN_ID, Prompter
-from axolotl.utils.chat_templates import get_chat_template_from_config
+from axolotl.utils.chat_templates import (
+    extract_chat_template_args,
+    get_chat_template_from_config,
+)
 from axolotl.utils.dict import DictDefault, remove_none_values
 from axolotl.utils.logging import get_logger
 from axolotl.utils.schemas.datasets import DatasetConfig
@@ -46,6 +50,16 @@ def _true_runs(mask: list[int]) -> list[tuple[int, int]]:
     if start is not None:
         runs.append((start, len(mask)))
     return runs
+
+
+def get_chat_encoder(tokenizer):
+    """The chat encoder shipped with a remote-code tokenizer (Qwen4's ``Qwen4ChatEncoder``),
+    or ``None``."""
+    module = sys.modules.get(type(tokenizer).__module__)
+    encoder_cls = getattr(module, "Qwen4ChatEncoder", None)
+    if encoder_cls is None or not hasattr(tokenizer, "tokenize_segment"):
+        return None
+    return encoder_cls(tokenizer)
 
 
 def _extract_input_ids(result):
@@ -1492,6 +1506,94 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
         )
 
 
+class ChatEncoderStrategy(ChatTemplateStrategy):
+    """Ids and labels from the tokenizer's own chat encoder (``render_tokens_and_labels``).
+
+    The encoder tokenizes message data apart from protocol tokens, which a rendered
+    template cannot reproduce, and decides which tokens are trained.
+    """
+
+    _ENCODER_KWARGS = ("enable_thinking", "reasoning_effort", "preserve_thinking")
+
+    def __init__(
+        self,
+        prompter: "ChatTemplatePrompter",
+        tokenizer,
+        train_on_inputs: bool,
+        sequence_len: int,
+        roles_to_train: list[str] | None = None,
+        train_on_eos: str | None = None,
+        train_on_eot: str | None = None,
+        eot_tokens: list[str] | None = None,
+        split_thinking: bool | None = False,
+        generation_tags: bool | None = None,
+        encoder=None,
+    ):
+        PromptTokenizingStrategy.__init__(
+            self, prompter, tokenizer, train_on_inputs, sequence_len
+        )
+        self.prompter: ChatTemplatePrompter = prompter
+        self.encoder = encoder or get_chat_encoder(tokenizer)
+        self.split_thinking = split_thinking
+        self.images = "images"
+        # No template to analyze; keep the message keys the encoder reads.
+        prompter._chat_template_msg_variables = {"tool_calls", "tool_call_id"}
+
+        ignored = [
+            name
+            for name, value, defaults in (
+                ("train_on_inputs", train_on_inputs, (None, False)),
+                ("roles_to_train", roles_to_train, (None, ["assistant"])),
+                ("train_on_eos", train_on_eos, (None, "turn")),
+                ("train_on_eot", train_on_eot, (None, "turn")),
+                ("eot_tokens", eot_tokens, (None,)),
+                ("generation_tags", generation_tags, (None, False)),
+                ("message_field_training", prompter.message_field_training, (None,)),
+                (
+                    "message_field_training_detail",
+                    prompter.message_field_training_detail,
+                    (None,),
+                ),
+            )
+            if value not in defaults
+        ]
+        ignored += [
+            f"chat_template_kwargs.{key}"
+            for key in prompter.chat_template_kwargs
+            if key not in self._ENCODER_KWARGS
+        ]
+        if ignored:
+            LOG.warning(
+                f"{type(self.encoder).__name__} decides which tokens are trained; "
+                f"ignoring {', '.join(ignored)}"
+            )
+        self.encoder_kwargs = {
+            key: value
+            for key, value in prompter.chat_template_kwargs.items()
+            if key in self._ENCODER_KWARGS
+        }
+
+    def _tokenize_single_prompt(self, prompt: dict) -> Dict[str, List[int]]:
+        turns = self.get_conversation_thread(prompt)
+        if any(
+            turn.get(key) is not None
+            for turn in turns
+            for key in ("training", "training_detail", "reasoning_training_detail")
+        ):
+            LOG.warning_once(
+                f"{type(self.encoder).__name__} ignores per-turn training and "
+                "training_detail"
+            )
+        input_ids, labels = self.encoder.render_tokens_and_labels(
+            turns, self._get_tools(prompt), **self.encoder_kwargs
+        )
+        return {
+            "input_ids": input_ids,
+            "attention_mask": [1] * len(input_ids),
+            "labels": labels,
+        }
+
+
 class MistralStrategy(ChatTemplateStrategy):
     """
     Mistral strategy for chat template.
@@ -1613,15 +1715,28 @@ class StrategyLoader:
         else:
             dataset_config = ds_cfg
 
-        if cfg.tokenizer_use_mistral_common:
-            # mistral-common does not use this, so we pass an empty string
+        encoder = None
+        if processor is None and not cfg.tokenizer_use_mistral_common:
+            encoder = get_chat_encoder(tokenizer)
+
+        if cfg.tokenizer_use_mistral_common or encoder is not None:
+            # mistral-common and chat encoders do not use this, so we pass an empty string
             chat_template_string = ""
         else:
             chat_template_string = get_chat_template_from_config(
                 cfg=cfg, ds_cfg=dataset_config, tokenizer=tokenizer
             )
 
-        LOG.info(f"Using chat template:\n---\n{chat_template_string!s}\n---")
+        if encoder is not None:
+            LOG.info(f"Using the tokenizer's {type(encoder).__name__}")
+            choice, _ = extract_chat_template_args(cfg=cfg, ds_cfg=dataset_config)
+            if choice != "tokenizer_default":
+                LOG.warning(
+                    f"Ignoring chat_template: the tokenizer's {type(encoder).__name__} "
+                    "renders the conversation"
+                )
+        else:
+            LOG.info(f"Using chat template:\n---\n{chat_template_string!s}\n---")
 
         prompter_params = {
             "tokenizer": tokenizer,
@@ -1656,6 +1771,9 @@ class StrategyLoader:
         strategy_params = self._get_strategy_params(cfg, dataset_config)
         strategy_cls = self._get_strategy_cls(cfg)
         prompter_cls = self._get_prompter_cls(cfg)
+        if encoder is not None:
+            strategy_cls = ChatEncoderStrategy
+            strategy_params["encoder"] = encoder
 
         strategy = strategy_cls(
             prompter_cls(**prompter_params),
