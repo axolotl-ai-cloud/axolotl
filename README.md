@@ -31,7 +31,7 @@
 ## 🎉 Latest Updates
 
 - 2026/12:
-  - Qwen's [Qwen4](https://docs.axolotl.ai/docs/models/qwen4.html) is now supported in Axolotl.
+  - [Qwen4](https://docs.axolotl.ai/docs/models/qwen4.html) is now supported in Axolotl.
 - 2026/10:
   - MistralAI's [Mistral Large 4](https://docs.axolotl.ai/docs/models/mistral-large-4.html) is now supported in Axolotl, with merge-aware NVFP4 LoRA and expert-parallel training.
   - Reflection's [Beam](https://docs.axolotl.ai/docs/models/beam.html) is now supported in Axolotl, with QLoRA and expert-parallel LoRA configs including NVFP4.
