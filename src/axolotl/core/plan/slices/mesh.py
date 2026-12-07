@@ -78,7 +78,8 @@ def _dense_rewrite(
 def _check_replica_composition(
     world_size: int, replicate: int, dense: int, tp: int, cp: int
 ) -> None:
-    # accelerate's ParallelismConfig rejects TP/CP next to pure replication
+    # accelerate rejects CP next to pure replication, and skips DDP for a TP model, so
+    # TP replicas would never all-reduce their gradients
     if replicate > 1 and dense == 1 and tp * cp > 1:
         raise _no_fit(
             "dp_replicate_size",
@@ -224,6 +225,19 @@ def resolve_mesh(
             f"experts do not borrow context- or tensor-parallel ranks",
         )
     _check_replica_composition(world_size, replicate, dense, tp, cp)
+    # FSDP2 shards over dp_shard x cp (ep regroups dp_shard ranks); with neither there is
+    # no mesh dim to wrap on
+    if world_size > 1 and dense == 1 and cp == 1:
+        key, value = (
+            ("tensor_parallel_size", tp) if tp > 1 else ("dp_replicate_size", replicate)
+        )
+        raise _no_fit(
+            key,
+            value,
+            world_size,
+            "FSDP has no ranks left to shard across (dp_shard_size would be 1); lower "
+            f"{key} so dp_shard_size can be greater than 1, or remove the FSDP config",
+        )
 
     return MeshSpec(
         world_size=world_size,

@@ -219,13 +219,27 @@ def _stray_deepspeed_degree(row):
     )
 
 
+def _tp_beside_pure_replicas(row):
+    """accelerate accepts tp_size next to a pure dp_replicate axis since 1.16, but it does not
+    wrap a TP model in DDP, so the replicas never all-reduce their gradients; these stay
+    rejected at config load."""
+    return (
+        row["tp"] > 1
+        and row["cp"] == 1
+        and row["ep"] == 1
+        and (row["dp_shard"] or 1) == 1
+        and (row["dp_replicate"] or 1) > 1
+        and row["plan_key"] == "dp_replicate_size"
+    )
+
+
 def test_layouts_that_worked_lower_identically(matrix):
     mismatched = []
     for row in matrix:
         if not row["legacy_ok"]:
             continue
         if row["plan_error"]:
-            if not _stray_deepspeed_degree(row):
+            if not (_stray_deepspeed_degree(row) or _tp_beside_pure_replicas(row)):
                 mismatched.append((_row(row), row["plan_error"], row["plan_hint"]))
             continue
         if (
