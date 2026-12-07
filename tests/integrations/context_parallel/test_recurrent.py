@@ -88,3 +88,43 @@ def test_nemotron_guard_preserves_kernel_detection(monkeypatch, fused):
     assert mod.mamba2_split_conv1d_scan_combined() == "called"
     monkeypatch.setattr(modeling, "is_cp_active", lambda: True)
     assert mod.mamba2_split_conv1d_scan_combined() is None
+
+
+def test_stock_qwen3_5_gated_delta_reaches_cp_kernels(monkeypatch):
+    import torch
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
+
+    config = Qwen3_5TextConfig(
+        hidden_size=64,
+        num_hidden_layers=1,
+        layer_types=["linear_attention"],
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+    )
+    mixer = Qwen3_5GatedDeltaNet(config, 0)
+    calls = []
+
+    def chunk(q, k, v, g, beta, **kwargs):
+        calls.append("chunk")
+        return q.new_zeros(*q.shape[:3], v.shape[-1]), None
+
+    def conv(x, weight, bias=None, activation=None, **kwargs):
+        calls.append("conv")
+        return x, None
+
+    monkeypatch.setattr(
+        recurrent,
+        "require_fla_cp",
+        lambda: (lambda cu, **kwargs: SimpleNamespace(), chunk, conv),
+    )
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+    assert recurrent.validate_recurrent([mixer], 2) == [mixer]
+    restore = recurrent.wire_gated_delta([mixer], object())
+    try:
+        mixer(torch.randn(1, 8, 64))
+    finally:
+        restore()
+    assert calls == ["conv", "chunk"]
