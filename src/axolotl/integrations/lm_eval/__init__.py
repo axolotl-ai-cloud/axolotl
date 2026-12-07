@@ -30,6 +30,7 @@ class LMEvalPlugin(BasePlugin):
                 wandb_entity=cfg.wandb_entity,
                 wandb_name=cfg.wandb_name,
                 model=get_model_path(cfg),
+                use_kernels=cfg.use_kernels,
             ):
                 subprocess.run(  # nosec
                     lm_eval_args,

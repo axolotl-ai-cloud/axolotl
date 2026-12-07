@@ -1023,7 +1023,9 @@ def _cpu_trainer(
     )
     model_id = "HuggingFaceTB/SmolLM2-135M-Instruct"
     tokenizer = AutoTokenizer.from_pretrained(model_id)
-    model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float32)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_id, dtype=torch.float32, use_kernels=False
+    )
     model = get_peft_model(model, LoraConfig(r=8, target_modules=["q_proj", "v_proj"]))
 
     prompt = [{"role": "user", "content": "What is 2+2?"}]

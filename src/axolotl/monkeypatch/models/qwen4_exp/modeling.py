@@ -24,6 +24,7 @@ import torch.nn.functional as F
 from transformers.integrations.accelerate import force_accelerate_hooks
 
 from axolotl.monkeypatch.models.mamba_utils import kernelized_copy
+from axolotl.monkeypatch.models.recurrent_support import reject_past_recording
 from axolotl.monkeypatch.utils import set_layer_forward
 from axolotl.utils.logging import get_logger
 
@@ -185,6 +186,7 @@ def _make_gated_delta_forward(module, fla_causal_conv1d, fla_chunk_gated_delta_r
         cu_seqlens: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        reject_past_recording(cache, self.layer_idx, type(self).__name__)
         hidden_states = module.apply_mask_to_padding_states(
             hidden_states, attention_mask
         )
@@ -224,6 +226,8 @@ def _make_gated_delta_forward(module, fla_causal_conv1d, fla_chunk_gated_delta_r
             and seq_len == 1
             and not cache.layers[self.layer_idx].record_past
         ):
+            # the in-place conv update bypasses the cache's token count
+            cache.increase_count(self.layer_idx, 0)
             conv_state = cache.layers[self.layer_idx].conv_states[0]
             mixed_qkv = kernelized_copy(self, module.causal_conv1d_update)(
                 mixed_qkv.transpose(1, 2),
@@ -602,6 +606,7 @@ def qsa_indexer_forward(
     position_embeddings: tuple[torch.Tensor, torch.Tensor],
     attention_mask: torch.Tensor,
     cache=None,
+    **kwargs,
 ) -> torch.Tensor:
     """Vectorized replacement for the upstream per-(batch, query) Python loop.
 
@@ -654,8 +659,8 @@ def qsa_indexer_forward(
 
     starts, counts, contiguous = _contiguous_run_bounds(visible)
     if not contiguous:
-        return _qsa_original_forward()(
-            self, hidden_states, position_embeddings, attention_mask, cache
+        return self._select_tokens(
+            hidden_states, q, raw_keys, full_cos, full_sin, attention_mask, **kwargs
         )
 
     num_blocks = counts // ratio

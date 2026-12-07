@@ -121,6 +121,7 @@ def _load_fp8(bf16_dir):
         quantization_config=FineGrainedFP8Config(
             weight_block_size=(128, 128), modules_to_not_convert=NOT_CONVERTED
         ),
+        use_kernels=False,
     )
 
 

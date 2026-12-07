@@ -63,7 +63,9 @@ def main():
             )
         dist.barrier()
         serial = (
-            LlamaForCausalLM.from_pretrained(path, dtype=torch.float32)
+            LlamaForCausalLM.from_pretrained(
+                path, dtype=torch.float32, use_kernels=False
+            )
             .to("cuda")
             .eval()
             if rank == 0
@@ -76,6 +78,7 @@ def main():
                 tp_size=2,
                 device_mesh=mesh,
                 dtype=torch.float32,
+                use_kernels=False,
             ).eval()
         q_weight = loaded.model.layers[0].self_attn.q_proj.weight
         o_weight = loaded.model.layers[0].self_attn.o_proj.weight

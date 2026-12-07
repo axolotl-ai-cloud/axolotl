@@ -286,7 +286,9 @@ class TestMixLora:
         torch.manual_seed(0)
 
         # Load a tiny base model (forced onto CPU explicitly).
-        model = AutoModelForCausalLM.from_pretrained(mock_cfg.base_model)
+        model = AutoModelForCausalLM.from_pretrained(
+            mock_cfg.base_model, use_kernels=False
+        )
         model = model.to("cpu")
 
         # Patch with MixLoRA.
@@ -327,7 +329,9 @@ class TestMixLora:
         assert ckpt_path.exists()
 
         # Reload into a freshly patched model and verify the weights match.
-        fresh_model = AutoModelForCausalLM.from_pretrained(mock_cfg.base_model)
+        fresh_model = AutoModelForCausalLM.from_pretrained(
+            mock_cfg.base_model, use_kernels=False
+        )
         fresh_patched = patch_model_with_mixlora(fresh_model, mock_cfg).to("cpu")
 
         loaded_state = safetensors.torch.load_file(str(ckpt_path))
@@ -350,7 +354,9 @@ class TestMixLora:
     @pytest.mark.slow
     def test_patch_model_with_mixlora(self, mock_cfg):
         """Test patching a full model architecture (requires causal LM model)."""
-        model = AutoModelForCausalLM.from_pretrained(mock_cfg.base_model)
+        model = AutoModelForCausalLM.from_pretrained(
+            mock_cfg.base_model, use_kernels=False
+        )
 
         # Patch the model
         patched_model = patch_model_with_mixlora(model, mock_cfg)

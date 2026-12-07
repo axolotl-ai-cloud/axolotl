@@ -568,10 +568,14 @@ def validate_config(
     env_capabilities: Optional[dict] = None,
 ) -> DictDefault:
     from axolotl.integrations.base import get_builtin_plugins
+    from axolotl.monkeypatch.kernels_sigstore import patch_sigstore_trust_lock
     from axolotl.utils.schemas import config as config_schema
     from axolotl.utils.schemas.activation_checkpointing import (
         migrate_legacy_checkpointing_keys,
     )
+
+    # validators can already fetch hub kernels, on every rank at once
+    patch_sigstore_trust_lock()
 
     # before any validator, so plugin and cross-key validators only see the block
     warning = migrate_legacy_checkpointing_keys(cfg)

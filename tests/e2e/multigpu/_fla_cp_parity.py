@@ -168,12 +168,21 @@ def main():
                 )
                 return output.transpose(1, 2)
 
+            # transformers >= 5.25 routes the conv through causal_conv1d_forward
+            def reference_conv_forward(
+                conv1d, hidden_states, cache, layer_idx, activation=None, **kwargs
+            ):
+                return reference_conv(
+                    hidden_states, conv1d.weight.squeeze(1), conv1d.bias, activation
+                )
+
             reference.forward = MethodType(
                 _rebind_globals(
                     original_gdn_forward if patched_gdn else reference.forward.__func__,
                     {
                         "torch_chunk_gated_delta_rule": chunk_gdn,
                         "causal_conv1d_fn": reference_conv,
+                        "causal_conv1d_forward": reference_conv_forward,
                     },
                 ),
                 reference,

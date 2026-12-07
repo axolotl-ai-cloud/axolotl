@@ -200,8 +200,14 @@ class _FlaMixerView:
         if cache is not None:
             if not previous:
                 cache.update_conv_state(conv_state, self.layer_idx)
+                # the cache counts tokens from the conv input width, which here is
+                # the final state's, not the prompt's
+                cache.layers[self.layer_idx].cumulative_length_linear.add_(
+                    hidden_states.shape[1] - conv_state.shape[-1]
+                )
             else:
                 cache.layers[self.layer_idx].conv_states[0].copy_(conv_state)
+                cache.increase_count(self.layer_idx, 0)
             cache.update_recurrent_state(recurrent_state, self.layer_idx)
         return output, None, None
 

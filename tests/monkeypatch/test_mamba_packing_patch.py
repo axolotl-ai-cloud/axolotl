@@ -579,7 +579,8 @@ def patched_mixer(request, monkeypatch):
             seen["scan_batches"] = seen.get("scan_batches", []) + [u.shape[0]]
             return _reference_scan(u, delta, A, B, C, D, z, delta_bias)[0]
 
-        monkeypatch.setattr(modeling, family["fused"], fused)
+        if family["fused"] is not None:
+            monkeypatch.setattr(modeling, family["fused"], fused)
         monkeypatch.setattr(modeling, family["scan"], scan)
 
     saved = modeling.__dict__[f"{cls_prefix}Mixer"].forward

@@ -83,7 +83,9 @@ def _train_step(base_model_path, min_base_cfg, **overrides):
 
     torch.manual_seed(0)
     loader = ModelLoader(cfg, tokenizer=None)
-    loader.model = LlamaForCausalLM.from_pretrained(str(base_model_path))
+    loader.model = LlamaForCausalLM.from_pretrained(
+        str(base_model_path), use_kernels=False
+    )
     loader._apply_selective_checkpointing()
     loader._apply_activation_checkpointing()
     loader._configure_embedding_dtypes()
@@ -141,7 +143,7 @@ def _saved_tensors_without_checkpointing(base_model_path, adapter):
     from trl.models.activation_offloading import NoOpManager
 
     torch.manual_seed(0)
-    model = LlamaForCausalLM.from_pretrained(str(base_model_path))
+    model = LlamaForCausalLM.from_pretrained(str(base_model_path), use_kernels=False)
     if adapter:
         model = get_peft_model(
             model, LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "v_proj"])

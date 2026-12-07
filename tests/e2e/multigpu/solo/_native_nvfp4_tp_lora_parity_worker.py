@@ -205,7 +205,10 @@ def main():
         def make_serial_reference():
             nonlocal serial, initial, inputs
             serial = get_peft_model(
-                LlamaForCausalLM.from_pretrained(path, dtype=dtype).cuda(), config
+                LlamaForCausalLM.from_pretrained(
+                    path, dtype=dtype, use_kernels=False
+                ).cuda(),
+                config,
             )
             torch.manual_seed(101)
             for parameter in _factors(serial).values():
@@ -227,7 +230,12 @@ def main():
 
         with native_nvfp4_tp_checkpoint_loading(mesh):
             model = LlamaForCausalLM.from_pretrained(
-                path, tp_plan="auto", tp_size=2, device_mesh=mesh, dtype=dtype
+                path,
+                tp_plan="auto",
+                tp_size=2,
+                device_mesh=mesh,
+                dtype=dtype,
+                use_kernels=False,
             )
         model = get_peft_model(model, config)
         assert prepare_native_nvfp4_tp_lora(model)
