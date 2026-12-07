@@ -257,11 +257,12 @@ See the [example configs and tips](https://docs.axolotl.ai/docs/models/qwen3.8-f
 ### Qwen4 {#sec-qwen4}
 
 ::: {.callout-tip}
-Please make sure to install `torchvision` via `uv pip install torchvision`.
+Please make sure to install `torchvision`, `tiktoken` and `xgrammar` via `uv pip install torchvision tiktoken xgrammar`.
 :::
 
 ```yaml
 base_model: Qwen/Qwen4-35B-A3B
+trust_remote_code: true
 processor_type: AutoProcessor
 ```
 

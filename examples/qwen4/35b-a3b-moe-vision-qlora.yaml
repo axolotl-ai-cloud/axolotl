@@ -1,5 +1,10 @@
 base_model: Qwen/Qwen4-35B-A3B
+# pins the weights and Qwen's remote tokenizer/processor code
+revision_of_model: 849378c8db0d4537b7c6731738147378729d8920
+# Qwen4's tokenizer and processor are remote code
+trust_remote_code: true
 processor_type: AutoProcessor
+# no chat_template: Qwen4VLProcessor renders in Python and rejects a Jinja template
 
 # Automatically upload checkpoint and final model to HF
 # hub_model_id: username/custom_model_name

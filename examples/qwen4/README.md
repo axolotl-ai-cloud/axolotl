@@ -8,19 +8,19 @@ This guide shows how to fine-tune it with Axolotl with multi-turn conversations 
 
 1. Install Axolotl following the [installation guide](https://docs.axolotl.ai/docs/installation.html).
 
-2. Install `torchvision`. The model loads a video processor even when your dataset is text-only.
+2. Install `torchvision`, `tiktoken` and `xgrammar`. Qwen4's tokenizer is remote code that needs the latter two, and the model loads a video processor even when your dataset is text-only.
 
     ```bash
-    uv pip install torchvision
+    uv pip install torchvision tiktoken xgrammar
     ```
 
 3. Run the finetuning example:
 
     ```bash
-    # QLoRA (1x RTX PRO 6000 @ ~67 GiB w offload, ~47 GiB at micro_batch_size: 1)
+    # QLoRA (1x96GB @ ~67 GiB w offload, ~47 GiB at micro_batch_size: 1)
     axolotl train examples/qwen4/35b-a3b-moe-qlora.yaml
 
-    # Vision + text QLoRA (1x RTX PRO 6000 @ ~34 GiB w offload)
+    # Vision + text QLoRA (1x96GB @ ~34 GiB w offload)
     axolotl train examples/qwen4/35b-a3b-moe-vision-qlora.yaml
     ```
 
@@ -54,6 +54,7 @@ lora_target_modules:
 
 ### TIPS
 
+- Qwen4's tokenizer tokenizes and labels conversations with Qwen's own chat encoder, so `chat_template`, `roles_to_train`, `train_on_eos` and `train_on_inputs` are ignored for text datasets.
 - `ple_cpu_offload: true` saves 38.1 GiB of VRAM by keeping the n-gram table in host RAM for some minor throughput tradeoff. The training process then uses ~41 GiB of host RAM.
 - 8-bit LoRA (`adapter: lora`, `load_in_8bit: true`) peaks at ~80 GiB with offload at `micro_batch_size: 1`.
 - Read more on how to load your own dataset at [docs](https://docs.axolotl.ai/docs/dataset_loading.html).
