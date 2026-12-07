@@ -436,4 +436,6 @@ def get_linear_embedding_layers(model_type: str) -> list[str]:
         return ["word_embeddings", "lm_head"]
     if model_type == "cohere_asr":
         return ["embed_tokens", "proj_out"]
+    if model_type == "cohere_asr_v2":
+        return ["embed_tokens", "proj_out"]
     return ["embed_tokens", "lm_head"]

@@ -1314,6 +1314,12 @@ class ModelLoader:
             if self.cfg.model_config_type == "falcon_h1":
                 # output projection cannot be quantized for Falcon-H1 models
                 bnb_config["llm_int8_skip_modules"] = ["out_proj"]
+            if self.cfg.model_config_type == "cohere_asr_v2":
+                from axolotl.utils.nf4 import architecture_skip_modules
+
+                bnb_config["llm_int8_skip_modules"] = list(
+                    architecture_skip_modules(self.cfg.model_config_type)
+                )
             self.model_kwargs["quantization_config"] = BitsAndBytesConfig(
                 **bnb_config,
             )
