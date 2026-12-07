@@ -1074,8 +1074,8 @@ implementation.</p>
 <section id="sec-fsdp2-mp-policy" class="level3" data-number="2.5">
 <h3 data-number="2.5" class="anchored" data-anchor-id="sec-fsdp2-mp-policy"><span class="header-section-number">2.5</span> FSDP2 mixed-precision policy</h3>
 <p>Under FSDP2 every unit (each decoder layer and the root model) gets one
-<code>MixedPrecisionPolicy</code> derived from <code>bf16</code>/<code>fp16</code>: parameters gathered,
-gradients reduced and outputs cast to that dtype. <code>fsdp_config.mixed_precision_policy</code>
+<code>MixedPrecisionPolicy</code> derived from <code>bf16</code>/<code>fp16</code>: parameters gathered and
+gradients reduced in that dtype, outputs left in the dtype they were computed in. <code>fsdp_config.mixed_precision_policy</code>
 as a mapping changes it. Unset fields keep the derived value, so a mapping changes
 only what it names; the string form (<code>mixed_precision_policy: bf16</code>) is accepted but
 has no effect.</p>
@@ -1103,10 +1103,10 @@ override that selects them sets <code>output_dtype</code>, and a <code>$root</co
 norm: the head is never a unit of its own, because fused heads (TRL DPO/KTO/GRPO,
 cut cross entropy, Liger) read its weight directly, so select it with <code>$root</code>.</li>
 <li>A parent unit’s <code>output_dtype</code> re-casts what its children return. TRL’s DPO
-computes FP32 log-probs inside the model’s forward, and the root’s default
-<code>output_dtype: bfloat16</code> rounds them to BF16, unlike a single-GPU run.
-<code>output_dtype: float32</code> at the top level, or the <code>$root</code> override above, keeps them
-FP32.</li>
+computes FP32 log-probs inside the model’s forward; the root sets no <code>output_dtype</code>
+by default, so they stay FP32, as in a single-GPU run. <code>output_dtype: bfloat16</code> on
+the root (top level or <code>$root</code>) rounds them to BF16. <code>output_dtype: float32</code> on the
+root casts whatever the model returns, logits included, to FP32.</li>
 <li>Overrides cannot select modules already sharded on their own by <code>fp32_norms</code>
 or expert parallelism. With <code>lora_fp32_gradients</code>, top-level <code>param_dtype</code> and
 <code>reduce_dtype</code> are config errors.</li>
@@ -1860,8 +1860,8 @@ Important
 <span id="cb8-85"><a href="#cb8-85" aria-hidden="true" tabindex="-1"></a><span class="fu">### FSDP2 mixed-precision policy {#sec-fsdp2-mp-policy}</span></span>
 <span id="cb8-86"><a href="#cb8-86" aria-hidden="true" tabindex="-1"></a></span>
 <span id="cb8-87"><a href="#cb8-87" aria-hidden="true" tabindex="-1"></a>Under FSDP2 every unit (each decoder layer and the root model) gets one</span>
-<span id="cb8-88"><a href="#cb8-88" aria-hidden="true" tabindex="-1"></a><span class="in">`MixedPrecisionPolicy`</span> derived from <span class="in">`bf16`</span>/<span class="in">`fp16`</span>: parameters gathered,</span>
-<span id="cb8-89"><a href="#cb8-89" aria-hidden="true" tabindex="-1"></a>gradients reduced and outputs cast to that dtype. <span class="in">`fsdp_config.mixed_precision_policy`</span></span>
+<span id="cb8-88"><a href="#cb8-88" aria-hidden="true" tabindex="-1"></a><span class="in">`MixedPrecisionPolicy`</span> derived from <span class="in">`bf16`</span>/<span class="in">`fp16`</span>: parameters gathered and</span>
+<span id="cb8-89"><a href="#cb8-89" aria-hidden="true" tabindex="-1"></a>gradients reduced in that dtype, outputs left in the dtype they were computed in. <span class="in">`fsdp_config.mixed_precision_policy`</span></span>
 <span id="cb8-90"><a href="#cb8-90" aria-hidden="true" tabindex="-1"></a>as a mapping changes it. Unset fields keep the derived value, so a mapping changes</span>
 <span id="cb8-91"><a href="#cb8-91" aria-hidden="true" tabindex="-1"></a>only what it names; the string form (<span class="in">`mixed_precision_policy: bf16`</span>) is accepted but</span>
 <span id="cb8-92"><a href="#cb8-92" aria-hidden="true" tabindex="-1"></a>has no effect.</span>
@@ -1892,10 +1892,10 @@ Important
 <span id="cb8-117"><a href="#cb8-117" aria-hidden="true" tabindex="-1"></a>  norm: the head is never a unit of its own, because fused heads (TRL DPO/KTO/GRPO,</span>
 <span id="cb8-118"><a href="#cb8-118" aria-hidden="true" tabindex="-1"></a>  cut cross entropy, Liger) read its weight directly, so select it with <span class="in">`$root`</span>.</span>
 <span id="cb8-119"><a href="#cb8-119" aria-hidden="true" tabindex="-1"></a><span class="ss">- </span>A parent unit's <span class="in">`output_dtype`</span> re-casts what its children return. TRL's DPO</span>
-<span id="cb8-120"><a href="#cb8-120" aria-hidden="true" tabindex="-1"></a>  computes FP32 log-probs inside the model's forward, and the root's default</span>
-<span id="cb8-121"><a href="#cb8-121" aria-hidden="true" tabindex="-1"></a>  <span class="in">`output_dtype: bfloat16`</span> rounds them to BF16, unlike a single-GPU run.</span>
-<span id="cb8-122"><a href="#cb8-122" aria-hidden="true" tabindex="-1"></a>  <span class="in">`output_dtype: float32`</span> at the top level, or the <span class="in">`$root`</span> override above, keeps them</span>
-<span id="cb8-123"><a href="#cb8-123" aria-hidden="true" tabindex="-1"></a>  FP32.</span>
+<span id="cb8-120"><a href="#cb8-120" aria-hidden="true" tabindex="-1"></a>  computes FP32 log-probs inside the model's forward; the root sets no <span class="in">`output_dtype`</span></span>
+<span id="cb8-121"><a href="#cb8-121" aria-hidden="true" tabindex="-1"></a>  by default, so they stay FP32, as in a single-GPU run. <span class="in">`output_dtype: bfloat16`</span> on</span>
+<span id="cb8-122"><a href="#cb8-122" aria-hidden="true" tabindex="-1"></a>  the root (top level or <span class="in">`$root`</span>) rounds them to BF16. <span class="in">`output_dtype: float32`</span> on the</span>
+<span id="cb8-123"><a href="#cb8-123" aria-hidden="true" tabindex="-1"></a>  root casts whatever the model returns, logits included, to FP32.</span>
 <span id="cb8-124"><a href="#cb8-124" aria-hidden="true" tabindex="-1"></a><span class="ss">- </span>Overrides cannot select modules already sharded on their own by <span class="in">`fp32_norms`</span></span>
 <span id="cb8-125"><a href="#cb8-125" aria-hidden="true" tabindex="-1"></a>  or expert parallelism. With <span class="in">`lora_fp32_gradients`</span>, top-level <span class="in">`param_dtype`</span> and</span>
 <span id="cb8-126"><a href="#cb8-126" aria-hidden="true" tabindex="-1"></a>  <span class="in">`reduce_dtype`</span> are config errors.</span>
