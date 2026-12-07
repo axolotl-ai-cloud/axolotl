@@ -131,10 +131,10 @@ def test_model_load_patches_fix_the_entry_without_the_plugin():
     )
 
 
-def test_shipped_entry_fails_without_the_model_load_patches():
-    """Control: the same load on transformers' own entry is the 5.25.1 failure."""
+def test_shipped_entry_loads_kernel_version_4_without_the_model_load_patches():
+    """Control: the same load on transformers' own entry gets kernel version 4."""
     out = _no_plugin_load("bare")
-    assert "TypeError 'int' object is not an instance of 'str'" in out
+    assert out.strip().splitlines()[-1] == "[KernelVersion.Version(version=4)]"
 
 
 def test_model_load_patches_call_the_fix(monkeypatch):
