@@ -4,8 +4,6 @@ transformers concatenates the sharded table on CPU and then moves it to the devi
 gives its name; a ``{"": 0}`` map names everything, so the table would land in VRAM.
 """
 
-from types import SimpleNamespace
-
 import pytest
 import transformers
 from transformers.integrations.accelerate import expand_device_map
@@ -62,22 +60,29 @@ VISION_CONFIG = {
 }
 
 
-def _loader(device_map, model_config=None):
-    return SimpleNamespace(
-        model_kwargs={"device_map": device_map},
-        auto_model_loader=transformers.AutoModelForImageTextToText,
-        model_config=model_config
-        or modeling.Qwen4MoeConfig(
-            text_config=TEXT_CONFIG, vision_config=VISION_CONFIG
-        ),
-        cfg=DictDefault(trust_remote_code=False),
+def _loader(device_map, model_config=None, model_type=None):
+    loader = ModelLoader.__new__(ModelLoader)
+    loader.model_kwargs = {"device_map": device_map}
+    loader.auto_model_loader = transformers.AutoModelForImageTextToText
+    loader.model_config = model_config or modeling.Qwen4MoeConfig(
+        text_config=TEXT_CONFIG, vision_config=VISION_CONFIG
     )
+    loader.model_type = model_type
+    loader.cfg = DictDefault(trust_remote_code=False)
+    return loader
+
+
+def _cpu_names(loader, model):
+    names = [n for n, _ in model.named_parameters()]
+    names += [n for n, _ in model.named_buffers()]
+    placed = expand_device_map(loader.model_kwargs["device_map"], names)
+    return [n for n, d in placed.items() if d == "cpu"]
 
 
 @pytest.mark.parametrize("device_map", [{"": 0}, "auto", None])
 def test_only_the_ngram_table_loads_on_cpu(device_map):
     loader = _loader(device_map)
-    ModelLoader._map_no_placement_params_to_cpu(loader)
+    loader._map_no_placement_params_to_cpu()
     covering = loader.model_kwargs["device_map"]
 
     model = transformers.AutoModelForImageTextToText.from_config(loader.model_config)
@@ -95,6 +100,33 @@ def test_only_the_ngram_table_loads_on_cpu(device_map):
 def test_a_user_device_map_is_kept():
     custom = {"model": 0, "lm_head": "cpu"}
     loader = _loader(dict(custom))
-    ModelLoader._map_no_placement_params_to_cpu(loader)
+    loader._map_no_placement_params_to_cpu()
 
     assert loader.model_kwargs["device_map"] == custom
+
+
+def test_a_table_past_layer_nine_is_not_claimed_by_layer_one():
+    """`layers.1` must not prefix-match `layers.10.*` in the map."""
+    config = modeling.Qwen4MoeConfig(
+        text_config={**TEXT_CONFIG, "num_hidden_layers": 12, "ple_layer_ids": [11]},
+        vision_config=VISION_CONFIG,
+    )
+    loader = _loader({"": 0}, config)
+    loader._map_no_placement_params_to_cpu()
+
+    model = transformers.AutoModelForImageTextToText.from_config(config)
+    assert _cpu_names(loader, model) == [
+        "model.language_model.layers.10.ple.ple_embedding.ngram_embedding.weight"
+    ]
+
+
+def test_the_map_follows_the_class_the_model_loads_with():
+    """An explicit model_type class names its weights differently from the auto loader."""
+    text_config = modeling.Qwen4MoeTextConfig(**TEXT_CONFIG)
+    loader = _loader({"": 0}, text_config, model_type="Qwen4MoeForCausalLM")
+    loader._map_no_placement_params_to_cpu()
+
+    model = transformers.Qwen4MoeForCausalLM(text_config)
+    assert _cpu_names(loader, model) == [
+        "model.layers.1.ple.ple_embedding.ngram_embedding.weight"
+    ]

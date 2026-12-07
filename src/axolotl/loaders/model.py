@@ -38,6 +38,7 @@ from transformers import (
     PreTrainedModel,
     PreTrainedTokenizerBase,
 )
+from transformers.integrations.accelerate import expand_device_map
 from transformers.integrations.deepspeed import (
     HfTrainerDeepSpeedConfig,
     is_deepspeed_zero3_enabled,
@@ -1133,6 +1134,19 @@ class ModelLoader:
         #         else:
         #             model_kwargs["device_map"] = "cuda:" + str(torch.cuda.current_device())
 
+    def _model_loader_class(self):
+        """The class ``_build_model`` loads the model with outside its staged paths."""
+        if (
+            self.model_type
+            and self.model_type != "AutoModelForCausalLM"
+            and not self.cfg.trust_remote_code
+            and not self.cfg.gptq
+        ):
+            # Use model type from transformers
+            return getattr(transformers, self.model_type)
+        # Use auto model loader (handles gptq and default cases)
+        return self.auto_model_loader
+
     def _map_no_placement_params_to_cpu(self):
         """Leave the ``_no_placement_params`` out of a single-device map so they load into
         host RAM: transformers concatenates a sharded no-placement table on CPU, then moves
@@ -1147,11 +1161,15 @@ class ModelLoader:
         if not isinstance(device_map, dict) or set(device_map) != {""}:
             return
         device = device_map[""]
+        loader_cls = self._model_loader_class()
         with init_empty_weights():
-            model_canvas = self.auto_model_loader.from_config(
-                self.model_config,
-                trust_remote_code=self.cfg.trust_remote_code or False,
-            )
+            if loader_cls is self.auto_model_loader:
+                model_canvas = loader_cls.from_config(
+                    self.model_config,
+                    trust_remote_code=self.cfg.trust_remote_code or False,
+                )
+            else:
+                model_canvas = loader_cls._from_config(self.model_config)
         suffixes = getattr(model_canvas, "_no_placement_params", None) or []
         skipped = {
             name
@@ -1164,19 +1182,35 @@ class ModelLoader:
         covering: dict[str, int | str] = {}
 
         def cover(module, prefix):
+            # transformers matches map keys as unanchored prefixes, so a key such as
+            # `layers.1` would also claim `layers.10.*`: never emit a prefix of a skip
             for name, child in module.named_children():
-                if any(target.startswith(f"{prefix}{name}.") for target in skipped):
-                    cover(child, f"{prefix}{name}.")
+                key = prefix + name
+                if any(target.startswith(key) for target in skipped):
+                    cover(child, f"{key}.")
                 else:
-                    covering[prefix + name] = device
+                    covering[key] = device
             for name, _ in itertools.chain(
                 module.named_parameters(recurse=False),
                 module.named_buffers(recurse=False),
             ):
-                if prefix + name not in skipped:
-                    covering[prefix + name] = device
+                key = prefix + name
+                if not any(target.startswith(key) for target in skipped):
+                    covering[key] = device
 
         cover(model_canvas, "")
+        names = [name for name, _ in model_canvas.named_parameters()]
+        names += [name for name, _ in model_canvas.named_buffers()]
+        on_cpu = {
+            name
+            for name, placed in expand_device_map(covering, names).items()
+            if placed == "cpu"
+        }
+        if on_cpu != skipped:
+            raise ValueError(
+                f"ple_cpu_offload could not build a device map that keeps only "
+                f"{sorted(skipped)} in host RAM"
+            )
         self.model_kwargs["device_map"] = covering
 
     def _set_quantization_config(self):
@@ -1535,17 +1569,7 @@ class ModelLoader:
             _ = self._configure_zero3_memory_efficient_loading()
             self._native_nvfp4_zero3_loading = _ is not None
 
-            if (
-                self.model_type
-                and self.model_type != "AutoModelForCausalLM"
-                and not self.cfg.trust_remote_code
-                and not self.cfg.gptq
-            ):
-                # Use model type from transformers
-                model_loader_class = getattr(transformers, self.model_type)
-            else:
-                # Use auto model loader (handles gptq and default cases)
-                model_loader_class = self.auto_model_loader
+            model_loader_class = self._model_loader_class()
 
             self.model_kwargs["dtype"] = self.model_kwargs["torch_dtype"]
             if self.cfg.reinit_weights:
