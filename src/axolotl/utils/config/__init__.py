@@ -466,6 +466,10 @@ def normalize_config(cfg):
         ):
             cfg.model_config_type_text = text_config.model_type
 
+    from axolotl.monkeypatch.multipack import validate_cu_seq_lens_packing
+
+    validate_cu_seq_lens_packing(cfg)
+
     # figure out if the model is llama
     cfg.is_llama_derived_model = (
         (

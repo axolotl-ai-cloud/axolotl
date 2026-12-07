@@ -24,7 +24,10 @@ from axolotl.core.trainers import (
 from axolotl.core.trainers.mixins.named_eval import named_eval_trainer_class
 from axolotl.integrations.base import PluginManager
 from axolotl.model_support import get_model_support_for_cfg, resolve_model_support
-from axolotl.monkeypatch.multipack import SUPPORTED_MULTIPACK_MODEL_TYPES
+from axolotl.monkeypatch.multipack import (
+    SUPPORTED_MULTIPACK_MODEL_TYPES,
+    packing_needs_cu_seq_lens,
+)
 from axolotl.monkeypatch.relora import ReLoRACallback
 from axolotl.processing_strategies import get_processing_strategy
 from axolotl.utils import is_comet_available, is_mlflow_available
@@ -656,12 +659,17 @@ class HFCausalTrainerBuilder(TrainerBuilderBase):
                 V2BatchSamplerDataCollatorForSeq2Seq,
                 BatchSamplerDataCollatorForSeq2Seq,
             )
-            and is_flash_attention_requested(
-                requested_attention_implementation=self.cfg.attn_implementation
-            )
             and is_packed_mode
-            and self.cfg.fa_varlen_kwargs_in_collator is not False
-            and self.cfg.model_config_type in SUPPORTED_MULTIPACK_MODEL_TYPES
+            and (
+                packing_needs_cu_seq_lens(self.cfg)
+                or (
+                    is_flash_attention_requested(
+                        requested_attention_implementation=self.cfg.attn_implementation
+                    )
+                    and self.cfg.fa_varlen_kwargs_in_collator is not False
+                    and self.cfg.model_config_type in SUPPORTED_MULTIPACK_MODEL_TYPES
+                )
+            )
             and not self._uses_deepspeed_sequence_parallel()
             and not self._dispatches_batches()
         ):
