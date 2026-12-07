@@ -1046,6 +1046,11 @@ def copy_non_model_files(
 
     for filepath in input_path.glob("*"):
         if filepath.is_dir():
+            # processors keep extra tokenizers in subfolders (e.g. alignment_tokenizer/)
+            if (filepath / "tokenizer_config.json").is_file():
+                shutil.copytree(
+                    filepath, output_path / filepath.name, dirs_exist_ok=True
+                )
             continue
         if filepath.name in shard_names:
             continue
