@@ -1,6 +1,6 @@
 # Finetune Qwen4 with Axolotl
 
-[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) is a multimodal MoE model (35B total, 3B active: 256 routed experts, 8 active, plus a shared expert) built on a hybrid attention stack of 30 Gated DeltaNet layers and 10 Qwen Sparse Attention layers, with a 20.5B-parameter n-gram PLE embedding. It loads as `model_type: qwen4_moe`. The dense Qwen4 architecture (`model_type: qwen4`) is supported as well.
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) is a multimodal MoE model (35B total, 3B active: 256 routed experts, 8 active, plus a shared expert) built on a hybrid attention stack of 30 Gated DeltaNet layers and 10 Qwen Sparse Attention layers, with a 20.5B-parameter n-gram PLE embedding. It loads as `model_type: qwen4_moe`. Axolotl also supports the dense Qwen4 architecture (`model_type: qwen4`), but no dense checkpoint is public yet, so it has only been tested on small models.
 
 This guide shows how to fine-tune it with Axolotl with multi-turn conversations and proper masking.
 
@@ -17,10 +17,10 @@ This guide shows how to fine-tune it with Axolotl with multi-turn conversations 
 3. Run the finetuning example:
 
     ```bash
-    # QLoRA
+    # QLoRA (1x RTX PRO 6000 @ ~67 GiB w offload, ~47 GiB at micro_batch_size: 1)
     axolotl train examples/qwen4/35b-a3b-moe-qlora.yaml
 
-    # Vision + text QLoRA
+    # Vision + text QLoRA (1x RTX PRO 6000 @ ~34 GiB w offload)
     axolotl train examples/qwen4/35b-a3b-moe-vision-qlora.yaml
     ```
 
@@ -43,18 +43,19 @@ lora_target_modules:
 
 | Feature | Status |
 |---|---|
-| `attn_implementation` | `sdpa` only. |
+| `attn_implementation` | `sdpa` or `eager`. |
 | `lora_target_linear` | Incompatible. It expands to the QSA indexer projection incorrectly. |
 | LoRA kernels | Unsupported |
 | Liger | Unsupported due to incompatible kernels |
 | `sdpa_varlen` | Unsupported |
 | Cut Cross Entropy | Not yet supported |
 | MTP | Not loaded by transformers, so it is not trained and merged checkpoints omit it. |
-| Full finetuning | Untested. |
+| Full finetuning | Untested. The bf16 weights alone are ~106 GiB. |
 
 ### TIPS
 
-- `ple_cpu_offload: true` saves 38.1 GiB of VRAM by keeping the n-gram table in host RAM for some minor throughput tradeoff.
+- `ple_cpu_offload: true` saves 38.1 GiB of VRAM by keeping the n-gram table in host RAM for some minor throughput tradeoff. The training process then uses ~41 GiB of host RAM.
+- 8-bit LoRA (`adapter: lora`, `load_in_8bit: true`) peaks at ~80 GiB with offload at `micro_batch_size: 1`.
 - Read more on how to load your own dataset at [docs](https://docs.axolotl.ai/docs/dataset_loading.html).
 - The dataset format follows the OpenAI Messages format as seen [here](https://docs.axolotl.ai/docs/dataset-formats/conversation.html#chat_template).
 
