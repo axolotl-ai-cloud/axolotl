@@ -380,7 +380,11 @@ def gpu_capabilities() -> tuple[dict, dict]:
         gpu_version = None
 
     capabilities = {
-        "bf16": is_torch_bf16_gpu_available(),
+        "bf16": (
+            bool(torch.cuda.is_bf16_supported(including_emulation=False))
+            if torch.cuda.is_available()
+            else is_torch_bf16_gpu_available()
+        ),
         "fp8": compute_supports_fp8(),
         "tf32": is_torch_tf32_available(),
         "n_gpu": int(os.environ.get("WORLD_SIZE", 1)),
