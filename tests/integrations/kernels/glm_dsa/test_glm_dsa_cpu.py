@@ -327,3 +327,20 @@ def test_indexer_topk_excludes_masked_high_scores(monkeypatch, mask_dtype):
         placeholder, placeholder, placeholder, 1.0, 1, attention_mask=mask
     )
     assert torch.equal(indices.squeeze(-1), torch.arange(4).unsqueeze(0))
+
+
+def test_indexer_topk_keeps_left_padding_out_of_short_rows(monkeypatch):
+    from axolotl.integrations.kernels.libs.glm_dsa import indexer
+
+    scores = torch.tensor([0.0, 10.0, 20.0, 30.0]).expand(1, 4, 4)
+    monkeypatch.setattr(indexer, "indexer_scores", lambda *_args: scores)
+    # key 0 is left padding
+    allowed = torch.ones(4, 4, dtype=torch.bool).tril() & torch.tensor(
+        [False, True, True, True]
+    )
+    placeholder = torch.empty(0)
+    indices = indexer.indexer_topk(
+        placeholder, placeholder, placeholder, 1.0, 2, attention_mask=allowed[None]
+    )
+    # short rows fill with the last key (non-causal for them); the pad query picks itself
+    assert indices[0].tolist() == [[0, 3], [1, 3], [2, 1], [3, 2]]
