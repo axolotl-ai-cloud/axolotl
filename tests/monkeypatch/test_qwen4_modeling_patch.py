@@ -296,3 +296,48 @@ def test_packed_rows_are_isolated_at_micro_batch_size_2(model_type, packing_patc
         )
 
     assert torch.allclose(packed, solo, atol=1e-5)
+
+
+def test_async_grpo_tree_attention_keeps_the_qsa_picks(
+    model_type, packing_patch, monkeypatch
+):
+    """Async GRPO packs these models as chains under TRL's tree attention name."""
+    from transformers import AttentionInterface
+    from transformers.masking_utils import AttentionMaskInterface
+
+    from axolotl.core.trainers.async_grpo.trainer import (
+        TREE_ATTENTION,
+        _qsa_tree_attention,
+    )
+
+    monkeypatch.setitem(
+        AttentionInterface._global_mapping, TREE_ATTENTION, _qsa_tree_attention
+    )
+    monkeypatch.setitem(
+        AttentionMaskInterface._global_mapping, TREE_ATTENTION, lambda **_: None
+    )
+    model = _text_model(model_type)
+    torch.manual_seed(2)
+    # longer than the indexer budget, so the picks drop keys
+    docs = [torch.randint(10, 500, (1, n)) for n in (23, 17, 9)]
+
+    with torch.no_grad():
+        solo = torch.cat(
+            [
+                model(
+                    input_ids=doc,
+                    position_ids=_positions(doc.shape[1]),
+                    use_cache=False,
+                ).last_hidden_state
+                for doc in docs
+            ],
+            dim=1,
+        )
+        model.config._attn_implementation = TREE_ATTENTION
+        packed = model(
+            input_ids=torch.cat(docs, dim=1),
+            position_ids=torch.cat([_positions(doc.shape[1]) for doc in docs], dim=1),
+            use_cache=False,
+        ).last_hidden_state
+
+    assert torch.allclose(packed, solo, atol=1e-5)

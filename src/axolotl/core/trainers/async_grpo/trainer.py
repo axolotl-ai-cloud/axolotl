@@ -11,7 +11,9 @@ import torch
 from accelerate.utils import broadcast_object_list, is_peft_model
 from datasets import Dataset
 from torch.utils.data import DataLoader
-from transformers import PreTrainedModel, TrainerCallback
+from transformers import AttentionInterface, PreTrainedModel, TrainerCallback
+from transformers.integrations.sdpa_attention import sdpa_attention_forward
+from transformers.masking_utils import build_selection_mask
 from transformers.trainer_utils import SaveStrategy
 from tree_recurrence.integrations.trl import (
     ChainFixedCountBatcher,
@@ -61,6 +63,7 @@ from axolotl.core.trainers.async_grpo.trl_compat import (
     install_runtime_patches,
     patched_trainer_module,
     register_tree_attention,
+    tree_attention,
 )
 from axolotl.core.trainers.async_grpo.weight_sync import (
     UNPUBLISHED_VERSION,
@@ -77,7 +80,10 @@ from axolotl.core.trainers.mixins import (
 )
 from axolotl.core.trainers.mixins.optimizer import OptimizerInitMixin, OptimizerMixin
 from axolotl.integrations.base import PluginManager
-from axolotl.monkeypatch.models.recurrent_support import recurrent_layer_types
+from axolotl.monkeypatch.models.recurrent_support import (
+    QSA_MODEL_TYPES,
+    recurrent_layer_types,
+)
 from axolotl.monkeypatch.models.tree_packing import packing_support
 from axolotl.utils.logging import get_logger
 from axolotl.utils.lora_precision import is_lora_tensor_name
@@ -108,6 +114,35 @@ def _set_tree_attention(base: PreTrainedModel) -> None:
             "samples apart. Its attention layers need to dispatch through "
             "ALL_ATTENTION_FUNCTIONS.get_interface for async GRPO."
         )
+
+
+def _qsa_tree_attention(
+    module, query, key, value, attention_mask, indices=None, **kwargs
+):
+    """TRL's tree attention, except that a QSA layer attends only the keys its indexer
+    picked. TRL's kernel ignores the picks, so QSA would train dense.
+
+    Only for chains: the packing patch keeps each pick inside its own sample, which
+    a prefix-shared trie's layout would break.
+    """
+    if indices is None:
+        return tree_attention(module, query, key, value, attention_mask, **kwargs)
+    mask = build_selection_mask(indices, key.shape[-2])
+    if mask.ndim == 3:
+        mask = mask.unsqueeze(1)
+    return sdpa_attention_forward(module, query, key, value, mask, **kwargs)
+
+
+def _route_qsa_tree_attention(model: PreTrainedModel, shares_prefixes: bool) -> None:
+    config = model.config
+    if not {config.model_type, config.get_text_config().model_type} & QSA_MODEL_TYPES:
+        return
+    if shares_prefixes:
+        raise ValueError(
+            f"Async GRPO cannot share prompt prefixes for {config.model_type}: its QSA "
+            "selection only follows samples packed as chains."
+        )
+    AttentionInterface.register(TREE_ATTENTION, _qsa_tree_attention)
 
 
 def _add_fused_lm_head_to_base(model, **kwargs):
@@ -332,6 +367,7 @@ class AxolotlAsyncGRPOTrainer(
             )
             replacements["add_fused_lm_head"] = _add_fused_lm_head_to_base
             self._share_prefixes = packing_support(model).shares_prefixes
+            _route_qsa_tree_attention(model, self._share_prefixes)
             if recurrent_layer_types(model.config):
                 hide_layer_types = hidden_layer_types(model)
         for scorer in self._trainer_scorers:

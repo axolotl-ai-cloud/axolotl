@@ -50,7 +50,7 @@ PACKING_UNSUPPORTED = frozenset(
 
 RECURRENT_MODEL_TYPES = PACKING_PATCHED | PACKING_UNSUPPORTED
 
-# async GRPO's tree attention ignores the attention mask that carries their QSA top-k selection
+# models whose QSA attention attends only its indexer's top-k picks
 QSA_MODEL_TYPES = frozenset(
     {
         "qwen4",
@@ -128,13 +128,6 @@ def validate_recurrent_model_config(cfg, model_config=None) -> None:
             f"{model_type}: its recurrent layers have no packed-sequence boundary "
             "handling, so state would leak across packed samples. Set "
             "`sample_packing: false` and `batch_flattening: false`."
-        )
-    if async_rows and model_type in QSA_MODEL_TYPES:
-        raise ValueError(
-            f"Async GRPO is not supported for model_type={model_type}: its tree "
-            "attention ignores the QSA top-k selection, so the sparse attention layers "
-            "would train dense. Train it with synchronous GRPO (without "
-            "`trl.async_prefetch`)."
         )
     if async_rows and model_type in PACKING_UNSUPPORTED:
         raise ValueError(
