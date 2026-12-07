@@ -9,6 +9,7 @@ a PyTorch stand-in for TRL's FA3 tree attention."""
 import importlib.util
 import itertools
 import queue
+import types
 from pathlib import Path
 
 import numpy as np
@@ -24,18 +25,24 @@ from tree_recurrence.integrations import (
 )
 from tree_testing import branching_sequences, reference_tree_attention
 
-pytest.importorskip("trl.experimental.async_grpo")
+pytest.importorskip("trl")
 from datasets import Dataset  # noqa: E402
-from test_trl import unsampled  # noqa: E402
+from test_trl import NEW_TRL, unsampled  # noqa: E402
 from tokenizers import Tokenizer, models  # noqa: E402
 from transformers import PreTrainedTokenizerFast  # noqa: E402
-from trl.experimental.async_grpo import (  # noqa: E402
-    AsyncGRPOConfig,
-    AsyncGRPOTrainer,
-    async_grpo_trainer,
-    packing,
+from tree_recurrence.integrations._trl_compat import (  # noqa: E402
+    packing_module,
+    trainer_module,
 )
-from trl.experimental.async_grpo.async_rollout_worker import RolloutSample  # noqa: E402
+
+if NEW_TRL:
+    from trl import AsyncGRPOConfig, AsyncGRPOTrainer
+    from trl.trainer.async_grpo_trainer import RolloutSample
+else:
+    from trl.experimental.async_grpo import AsyncGRPOConfig, AsyncGRPOTrainer
+    from trl.experimental.async_grpo.async_rollout_worker import RolloutSample
+
+async_grpo_trainer = trainer_module()
 
 EXAMPLES = Path(__file__).parents[1] / "examples"
 PROMPT = 6
@@ -93,6 +100,8 @@ class Rollouts:
     def __init__(self, sequences, per_sync=48):
         self.rollout_buffer: queue.Queue = queue.Queue()
         self.metrics_queue: queue.Queue = queue.Queue()
+        self.token_allowance = types.SimpleNamespace(value=0)
+        self._loop_kwargs = {"dataset_start_index": 0}
         self.model_version = 0
         self.per_sync = per_sync
         self.rng = np.random.default_rng(0)
@@ -136,6 +145,16 @@ class Rollouts:
         pass
 
 
+class NoServer:
+    """A vLLM server without LoRA, so a LoRA policy syncs merged weights."""
+
+    def wait_for_server_ready(self):
+        pass
+
+    def get_server_info(self):
+        return {"lora_config": None, "parallel_config": {"data_parallel_size": 1}}
+
+
 class NoWeightSync:
     def init_weight_transfer(self):
         pass
@@ -154,6 +173,10 @@ class NoWeightSync:
         pass
 
 
+def reward(completions, **kwargs):
+    return [0.0] * len(completions)
+
+
 def tokenizer():
     vocab = {str(i): i for i in range(62)} | {"<pad>": 62, "<eos>": 63}
     return PreTrainedTokenizerFast(
@@ -165,9 +188,24 @@ def tokenizer():
 
 @pytest.fixture
 def cpu_trl(monkeypatch):
-    """TRL's trainer without a vLLM server, a CUDA device, or FA3."""
+    """TRL's trainer without a vLLM server, a CUDA device, or FA3, generating from
+    ``Rollouts`` and syncing no weights."""
+    packing = packing_module(load=True)
     monkeypatch.setattr(packing, "tree_attention", reference_tree_attention)
-    monkeypatch.setattr(async_grpo_trainer, "VLLMClient", lambda *a, **k: None)
+    if NEW_TRL:
+        monkeypatch.setattr(
+            async_grpo_trainer, "AsyncVLLMClient", lambda *a, **k: NoServer()
+        )
+        monkeypatch.setattr(
+            async_grpo_trainer,
+            "AsyncRolloutWorker",
+            lambda *a, **k: Rollouts(branching_sequences(vocab_size=62)),
+        )
+        monkeypatch.setattr(
+            async_grpo_trainer, "WeightTransferClient", lambda **k: NoWeightSync()
+        )
+    else:
+        monkeypatch.setattr(async_grpo_trainer, "VLLMClient", lambda *a, **k: None)
     # its MFU metric reads the CUDA device's name
     monkeypatch.setattr(
         async_grpo_trainer, "get_peak_flops_per_device", lambda *a: None
@@ -202,12 +240,19 @@ def build_trainer(tmp_path, model=qwen3_5, peft_config=None):
             {"prompt": [[{"role": "user", "content": ""}]] * 8}
         ),
         processing_class=tokenizer(),
-        rollout_worker=Rollouts(branching_sequences(vocab_size=62)),
-        weight_transfer=NoWeightSync(),
         peft_config=peft_config,
+        **(
+            {"reward_funcs": reward}
+            if NEW_TRL
+            else {
+                "rollout_worker": Rollouts(branching_sequences(vocab_size=62)),
+                "weight_transfer": NoWeightSync(),
+            }
+        ),
     )
 
 
+@pytest.mark.skipif(NEW_TRL, reason="TRL 1.18+ patches Mamba2 itself")
 def test_trl_refuses_the_model_by_itself(tmp_path, cpu_trl):
     # TRL 1.17 takes models whose only recurrent layers are Gated DeltaNet (Qwen3.5),
     # through its own Triton kernels; Mamba2 layers it still refuses.

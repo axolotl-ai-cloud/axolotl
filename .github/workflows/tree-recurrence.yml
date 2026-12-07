@@ -41,7 +41,7 @@ jobs:
           extra_args: --files $(git ls-files packages/tree-recurrence .github/workflows/tree-recurrence*.yml)
 
   test:
-    name: tree-recurrence (py${{ matrix.python }}, ${{ matrix.extras }})
+    name: tree-recurrence (py${{ matrix.python }}, ${{ matrix.extras }}${{ matrix.trl && format(', trl=={0}', matrix.trl) || '' }})
     runs-on: ubuntu-latest
     if: ${{ !github.event.pull_request.draft }}
     timeout-minutes: 20
@@ -54,6 +54,10 @@ jobs:
             extras: "transformers"
           - python: "3.12"
             extras: "transformers,trl"
+          # the oldest TRL the trl extra takes
+          - python: "3.12"
+            extras: "transformers,trl"
+            trl: "1.17.1"
     defaults:
       run:
         working-directory: packages/tree-recurrence
@@ -78,7 +82,7 @@ jobs:
         run: |
           uv venv --python ${{ matrix.python }}
           uv pip install torch --index-url https://download.pytorch.org/whl/cpu
-          uv pip install -e ".[${{ matrix.extras }}]" pytest
+          uv pip install -e ".[${{ matrix.extras }}]" pytest ${{ matrix.trl && format('trl=={0}', matrix.trl) || '' }}
 
       - name: Check axolotl stays out
         run: |
