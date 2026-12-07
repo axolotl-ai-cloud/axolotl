@@ -1,4 +1,4 @@
-"""The sonic-moe hub entry resolves to a kernel version `get_kernel` accepts."""
+"""The sonic-moe hub entry is pinned to the `ep-support` branch."""
 
 import os
 import subprocess
@@ -22,31 +22,23 @@ def fixture_mapping(monkeypatch):
     return mapping
 
 
-def test_int_revision_becomes_a_version(mapping):
-    from axolotl.integrations.kernels.plugin import _fix_sonicmoe_hub_version
-
-    mapping["sonic-moe"] = {"repo_id": "kernels-community/sonic-moe", "revision": 4}
-    assert _fix_sonicmoe_hub_version()
-    assert mapping["sonic-moe"] == {
-        "repo_id": "kernels-community/sonic-moe",
-        "version": 4,
-    }
-    assert not _fix_sonicmoe_hub_version()
+EP_SUPPORT = {"repo_id": "kernels-community/sonic-moe", "revision": "ep-support"}
 
 
 @pytest.mark.parametrize(
     "entry",
     [
+        {"repo_id": "kernels-community/sonic-moe", "revision": 4},
         {"repo_id": "kernels-community/sonic-moe", "version": 4},
-        {"repo_id": "kernels-community/sonic-moe", "revision": "ep-support"},
     ],
 )
-def test_valid_entries_are_left_alone(mapping, entry):
+def test_entry_is_pinned_to_ep_support(mapping, entry):
     from axolotl.integrations.kernels.plugin import _fix_sonicmoe_hub_version
 
     mapping["sonic-moe"] = dict(entry)
+    assert _fix_sonicmoe_hub_version()
+    assert mapping["sonic-moe"] == EP_SUPPORT
     assert not _fix_sonicmoe_hub_version()
-    assert mapping["sonic-moe"] == entry
 
 
 def test_pinned_transformers_entry_resolves(mapping):
@@ -76,7 +68,7 @@ def test_plugin_fixes_the_entry_before_loading(mapping, monkeypatch):
     monkeypatch.setattr(kernels_plugin, "_check_sonicmoe_gpu_compat", stop)
     with pytest.raises(Stop):
         kernels_plugin.KernelsPlugin().pre_model_load(DictDefault(use_sonicmoe=True))
-    assert mapping["sonic-moe"]["version"] == 4
+    assert mapping["sonic-moe"] == EP_SUPPORT
 
 
 # Without the kernels plugin, `experts_implementation: sonicmoe` reaches transformers'
@@ -133,7 +125,10 @@ def _no_plugin_load(variant):
 def test_model_load_patches_fix_the_entry_without_the_plugin():
     out = _no_plugin_load("patched")
     assert "TypeError" not in out
-    assert out.strip().splitlines()[-1] == "[KernelVersion.Version(version=4)]"
+    assert (
+        out.strip().splitlines()[-1]
+        == '[KernelVersion.Revision(revision="ep-support")]'
+    )
 
 
 def test_shipped_entry_fails_without_the_model_load_patches():

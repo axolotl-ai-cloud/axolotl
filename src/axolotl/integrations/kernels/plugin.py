@@ -87,16 +87,22 @@ def _seed_ep_padding(cfg, model) -> None:
     LOG.info("Seeded SonicMoE EP padding marks: %d tokens, %s pairs", tokens, pairs)
 
 
+_SONICMOE_HUB_ENTRY = {
+    "repo_id": "kernels-community/sonic-moe",
+    "revision": "ep-support",
+}
+
+
 def _fix_sonicmoe_hub_version() -> bool:
-    """transformers 5.25.1 maps sonic-moe to ``revision: 4``, an int that ``get_kernel``
-    rejects (it wants a branch, tag or commit string), so the kernel never loads. Point
-    it at kernel version 4, as transformers main does."""
+    """Pin sonic-moe to the ``ep-support`` build. transformers 5.25.1 maps it to
+    ``revision: 4``, an int ``get_kernel`` rejects, and kernel version 4 faults with an
+    illegal memory access in the B200 training backward."""
     from transformers.integrations.hub_kernels import _HUB_KERNEL_MAPPING
 
     entry = _HUB_KERNEL_MAPPING.get("sonic-moe")
-    if entry is None or not isinstance(entry.get("revision"), int):
+    if entry is None or entry == _SONICMOE_HUB_ENTRY:
         return False
-    entry["version"] = entry.pop("revision")
+    _HUB_KERNEL_MAPPING["sonic-moe"] = dict(_SONICMOE_HUB_ENTRY)
     return True
 
 
