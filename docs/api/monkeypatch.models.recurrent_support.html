@@ -210,6 +210,18 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
       <ul id="quarto-sidebar-section-2" aria-labelledby="quarto-sidebar-section-2-label" class="collapse list-unstyled sidebar-section depth2 ">  
           <li class="sidebar-item">
   <div class="sidebar-item-container"> 
+  <a href="../../docs/models/cohere-transcribe-2.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Cohere Transcribe 2</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../../docs/models/qwen4.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Qwen 4</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
   <a href="../../docs/models/mistral-large-4.html" class="sidebar-item-text sidebar-link">
  <span class="menu-text">Mistral Large 4</span></a>
   </div>
@@ -947,8 +959,10 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
   <ul class="collapse">
   <li><a href="#functions" id="toc-functions" class="nav-link" data-scroll-target="#functions">Functions</a>
   <ul class="collapse">
+  <li><a href="#axolotl.monkeypatch.models.recurrent_support.packing_patch_needed" id="toc-axolotl.monkeypatch.models.recurrent_support.packing_patch_needed" class="nav-link" data-scroll-target="#axolotl.monkeypatch.models.recurrent_support.packing_patch_needed">packing_patch_needed</a></li>
   <li><a href="#axolotl.monkeypatch.models.recurrent_support.packs_async_grpo_rollouts" id="toc-axolotl.monkeypatch.models.recurrent_support.packs_async_grpo_rollouts" class="nav-link" data-scroll-target="#axolotl.monkeypatch.models.recurrent_support.packs_async_grpo_rollouts">packs_async_grpo_rollouts</a></li>
   <li><a href="#axolotl.monkeypatch.models.recurrent_support.recurrent_layer_types" id="toc-axolotl.monkeypatch.models.recurrent_support.recurrent_layer_types" class="nav-link" data-scroll-target="#axolotl.monkeypatch.models.recurrent_support.recurrent_layer_types">recurrent_layer_types</a></li>
+  <li><a href="#axolotl.monkeypatch.models.recurrent_support.reject_past_recording" id="toc-axolotl.monkeypatch.models.recurrent_support.reject_past_recording" class="nav-link" data-scroll-target="#axolotl.monkeypatch.models.recurrent_support.reject_past_recording">reject_past_recording</a></li>
   <li><a href="#axolotl.monkeypatch.models.recurrent_support.trains_on_packed_rows" id="toc-axolotl.monkeypatch.models.recurrent_support.trains_on_packed_rows" class="nav-link" data-scroll-target="#axolotl.monkeypatch.models.recurrent_support.trains_on_packed_rows">trains_on_packed_rows</a></li>
   <li><a href="#axolotl.monkeypatch.models.recurrent_support.validate_recurrent_model_config" id="toc-axolotl.monkeypatch.models.recurrent_support.validate_recurrent_model_config" class="nav-link" data-scroll-target="#axolotl.monkeypatch.models.recurrent_support.validate_recurrent_model_config">validate_recurrent_model_config</a></li>
   </ul></li>
@@ -983,12 +997,20 @@ failure raises: the loss just quietly trains on cross-document state.</p>
 </thead>
 <tbody>
 <tr class="odd">
+<td><a href="#axolotl.monkeypatch.models.recurrent_support.packing_patch_needed">packing_patch_needed</a></td>
+<td>Whether packed rows need axolotl’s boundary patch.</td>
+</tr>
+<tr class="even">
 <td><a href="#axolotl.monkeypatch.models.recurrent_support.packs_async_grpo_rollouts">packs_async_grpo_rollouts</a></td>
 <td>Async GRPO (and structured EBFT on it) packs every rank’s rollouts into one row.</td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td><a href="#axolotl.monkeypatch.models.recurrent_support.recurrent_layer_types">recurrent_layer_types</a></td>
 <td>The <code>layer_types</code> of a model config that are not attention.</td>
+</tr>
+<tr class="even">
+<td><a href="#axolotl.monkeypatch.models.recurrent_support.reject_past_recording">reject_past_recording</a></td>
+<td>Refuse a cache that records past states for a later <code>crop</code> (assisted,</td>
 </tr>
 <tr class="odd">
 <td><a href="#axolotl.monkeypatch.models.recurrent_support.trains_on_packed_rows">trains_on_packed_rows</a></td>
@@ -1000,27 +1022,43 @@ failure raises: the loss just quietly trains on cross-document state.</p>
 </tr>
 </tbody>
 </table>
+<section id="axolotl.monkeypatch.models.recurrent_support.packing_patch_needed" class="level3">
+<h3 class="anchored" data-anchor-id="axolotl.monkeypatch.models.recurrent_support.packing_patch_needed">packing_patch_needed</h3>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb1"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a>monkeypatch.models.recurrent_support.packing_patch_needed(cfg)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<p>Whether packed rows need axolotl’s boundary patch.</p>
+</section>
 <section id="axolotl.monkeypatch.models.recurrent_support.packs_async_grpo_rollouts" class="level3">
 <h3 class="anchored" data-anchor-id="axolotl.monkeypatch.models.recurrent_support.packs_async_grpo_rollouts">packs_async_grpo_rollouts</h3>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb1"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a>monkeypatch.models.recurrent_support.packs_async_grpo_rollouts(cfg)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb2"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a>monkeypatch.models.recurrent_support.packs_async_grpo_rollouts(cfg)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>Async GRPO (and structured EBFT on it) packs every rank’s rollouts into one row.</p>
 </section>
 <section id="axolotl.monkeypatch.models.recurrent_support.recurrent_layer_types" class="level3">
 <h3 class="anchored" data-anchor-id="axolotl.monkeypatch.models.recurrent_support.recurrent_layer_types">recurrent_layer_types</h3>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb2"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a>monkeypatch.models.recurrent_support.recurrent_layer_types(config)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb3"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>monkeypatch.models.recurrent_support.recurrent_layer_types(config)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>The <code>layer_types</code> of a model config that are not attention.</p>
+</section>
+<section id="axolotl.monkeypatch.models.recurrent_support.reject_past_recording" class="level3">
+<h3 class="anchored" data-anchor-id="axolotl.monkeypatch.models.recurrent_support.reject_past_recording">reject_past_recording</h3>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb4"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a>monkeypatch.models.recurrent_support.reject_past_recording(</span>
+<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a>    cache,</span>
+<span id="cb4-3"><a href="#cb4-3" aria-hidden="true" tabindex="-1"></a>    layer_idx,</span>
+<span id="cb4-4"><a href="#cb4-4" aria-hidden="true" tabindex="-1"></a>    owner,</span>
+<span id="cb4-5"><a href="#cb4-5" aria-hidden="true" tabindex="-1"></a>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<p>Refuse a cache that records past states for a later <code>crop</code> (assisted,
+prompt-lookup and MTP decoding): <code>owner</code>’s forward keeps only the final
+recurrent state, so a rollback would restore the wrong one.</p>
 </section>
 <section id="axolotl.monkeypatch.models.recurrent_support.trains_on_packed_rows" class="level3">
 <h3 class="anchored" data-anchor-id="axolotl.monkeypatch.models.recurrent_support.trains_on_packed_rows">trains_on_packed_rows</h3>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb3"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>monkeypatch.models.recurrent_support.trains_on_packed_rows(cfg)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb5"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a>monkeypatch.models.recurrent_support.trains_on_packed_rows(cfg)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>Whether batches concatenate samples, each starting where position_ids restart at 0.</p>
 </section>
 <section id="axolotl.monkeypatch.models.recurrent_support.validate_recurrent_model_config" class="level3">
 <h3 class="anchored" data-anchor-id="axolotl.monkeypatch.models.recurrent_support.validate_recurrent_model_config">validate_recurrent_model_config</h3>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb4"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a>monkeypatch.models.recurrent_support.validate_recurrent_model_config(</span>
-<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a>    cfg,</span>
-<span id="cb4-3"><a href="#cb4-3" aria-hidden="true" tabindex="-1"></a>    model_config<span class="op">=</span><span class="va">None</span>,</span>
-<span id="cb4-4"><a href="#cb4-4" aria-hidden="true" tabindex="-1"></a>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb6"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a>monkeypatch.models.recurrent_support.validate_recurrent_model_config(</span>
+<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a>    cfg,</span>
+<span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a>    model_config<span class="op">=</span><span class="va">None</span>,</span>
+<span id="cb6-4"><a href="#cb6-4" aria-hidden="true" tabindex="-1"></a>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>Raise when a recurrent architecture would silently train on leaked state.</p>
 
 

@@ -210,6 +210,18 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
       <ul id="quarto-sidebar-section-2" aria-labelledby="quarto-sidebar-section-2-label" class="collapse list-unstyled sidebar-section depth2 ">  
           <li class="sidebar-item">
   <div class="sidebar-item-container"> 
+  <a href="../../docs/models/cohere-transcribe-2.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Cohere Transcribe 2</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../../docs/models/qwen4.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Qwen 4</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
   <a href="../../docs/models/mistral-large-4.html" class="sidebar-item-text sidebar-link">
  <span class="menu-text">Mistral Large 4</span></a>
   </div>
@@ -956,6 +968,7 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
   <li><a href="#axolotl.loaders.model.no_split_module_classes" id="toc-axolotl.loaders.model.no_split_module_classes" class="nav-link" data-scroll-target="#axolotl.loaders.model.no_split_module_classes">no_split_module_classes</a></li>
   <li><a href="#axolotl.loaders.model.should_convert_embedding_dtypes" id="toc-axolotl.loaders.model.should_convert_embedding_dtypes" class="nav-link" data-scroll-target="#axolotl.loaders.model.should_convert_embedding_dtypes">should_convert_embedding_dtypes</a></li>
   <li><a href="#axolotl.loaders.model.should_skip_peft_embedding_upcast" id="toc-axolotl.loaders.model.should_skip_peft_embedding_upcast" class="nav-link" data-scroll-target="#axolotl.loaders.model.should_skip_peft_embedding_upcast">should_skip_peft_embedding_upcast</a></li>
+  <li><a href="#axolotl.loaders.model.warn_replicated_experts_under_tp" id="toc-axolotl.loaders.model.warn_replicated_experts_under_tp" class="nav-link" data-scroll-target="#axolotl.loaders.model.warn_replicated_experts_under_tp">warn_replicated_experts_under_tp</a></li>
   </ul></li>
   </ul></li>
   </ul>
@@ -1142,6 +1155,10 @@ adapter integration, and various optimizations.</p>
 <td><a href="#axolotl.loaders.model.should_skip_peft_embedding_upcast">should_skip_peft_embedding_upcast</a></td>
 <td>Whether PEFT’s kbit preparation should leave the embeddings alone.</td>
 </tr>
+<tr class="even">
+<td><a href="#axolotl.loaders.model.warn_replicated_experts_under_tp">warn_replicated_experts_under_tp</a></td>
+<td>Warn when tensor parallelism left routed experts whole on every TP rank.</td>
+</tr>
 </tbody>
 </table>
 <section id="axolotl.loaders.model.check_tensor_parallel_adapter_support" class="level3">
@@ -1176,6 +1193,14 @@ the loader could install <code>torchao_tp_lora</code>, so even an NVFP4 base end
 <p>Whether PEFT’s kbit preparation should leave the embeddings alone.</p>
 <p>Upcasting them there is pure peak memory whenever the later conversion back to
 <code>torch_dtype</code> reverts it, so skip it then unless the user asked otherwise.</p>
+</section>
+<section id="axolotl.loaders.model.warn_replicated_experts_under_tp" class="level3">
+<h3 class="anchored" data-anchor-id="axolotl.loaders.model.warn_replicated_experts_under_tp">warn_replicated_experts_under_tp</h3>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb8"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb8-1"><a href="#cb8-1" aria-hidden="true" tabindex="-1"></a>loaders.model.warn_replicated_experts_under_tp(model, tp_size)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<p>Warn when tensor parallelism left routed experts whole on every TP rank.</p>
+<p>transformers 5.25 moved routed experts from the MoE TP plans to an EP plan, so
+<code>tensor_parallel_size</code> no longer shards them: the math is unchanged, but each TP
+rank holds every expert.</p>
 
 
 </section>

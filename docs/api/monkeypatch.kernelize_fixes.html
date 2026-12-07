@@ -175,6 +175,18 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
       <ul id="quarto-sidebar-section-2" aria-labelledby="quarto-sidebar-section-2-label" class="collapse list-unstyled sidebar-section depth2 ">  
           <li class="sidebar-item">
   <div class="sidebar-item-container"> 
+  <a href="../../docs/models/cohere-transcribe-2.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Cohere Transcribe 2</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../../docs/models/qwen4.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Qwen 4</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
   <a href="../../docs/models/mistral-large-4.html" class="sidebar-item-text sidebar-link">
  <span class="menu-text">Mistral Large 4</span></a>
   </div>
@@ -924,6 +936,11 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
 <p>Repair for transformers’ kernelization under <code>use_kernels=True</code>.</p>
 <p>transformers hands <code>kernels.kernelize</code> the kernels library’s own <code>Device</code>,
 which kernels &gt;= 0.18 reads an <code>index</code> off; it gets the device type instead.</p>
+<p>transformers 5.25’s <code>kernelize</code> caches the first <code>device_map</code> value and reads
+<code>.type</code> off it, so an accelerator index (<code>{"": local_rank}</code>) crashes every rank
+but the first; it gets a <code>torch.device</code> instead.</p>
+<p>Layers whose forward Axolotl replaced are dropped from transformers’ hub mapping,
+since a hub layer would swap the patched forward back out.</p>
 
 
 </section>

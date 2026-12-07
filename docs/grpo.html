@@ -211,6 +211,18 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
       <ul id="quarto-sidebar-section-2" aria-labelledby="quarto-sidebar-section-2-label" class="collapse list-unstyled sidebar-section depth2 ">  
           <li class="sidebar-item">
   <div class="sidebar-item-container"> 
+  <a href="../docs/models/cohere-transcribe-2.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Cohere Transcribe 2</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../docs/models/qwen4.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Qwen 4</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
   <a href="../docs/models/mistral-large-4.html" class="sidebar-item-text sidebar-link">
  <span class="menu-text">Mistral Large 4</span></a>
   </div>
@@ -1366,7 +1378,7 @@ Warning
 <li>Reward functions run in a spawned process with no GPU, so they must be picklable (module-level functions, not lambdas). Reward models are not supported.</li>
 <li>A quantized base model (QLoRA, FP8) needs <code>vllm_lora_sync: true</code>, since merged weights cannot be folded into quantized ones.</li>
 <li>The trainer packs with TRL’s tree attention, which uses the <code>kernels-community/flash-attn3</code> hub kernel, or <code>kernels-community/flash-attn4</code> on Blackwell. Where TRL’s kernel cannot load (FA3 has builds for SM80 and SM90 only, and FA4 fails to import under <code>nvidia-cutlass-dsl</code> releases it was not built against), axolotl falls back to <code>kernels-community/flash-attn2</code>.</li>
-<li>Models with recurrent or linear-attention layers share prompt prefixes too. Gated DeltaNet layers (Qwen3.5, Qwen3-Next, OLMo-Hybrid) follow the trie through TRL’s own Triton kernels (<code>patch_tree_gdn</code>); the <a href="https://github.com/axolotl-ai-cloud/axolotl/tree/main/packages/tree-recurrence"><code>tree-recurrence</code></a> package makes the other mixers follow it: Mamba2 (Mamba2, Nemotron-H, Bamba, Granite-MoE-Hybrid) and LFM2’s short convs. Axolotl’s Kimi-Linear and Bailing models follow it through their own forwards. Mamba, Falcon-Mamba, Falcon-H1 and Qwen4-exp pack each rollout as its own sequence, seeing its boundaries through the same patches as <code>sample_packing</code>. Other recurrent models are rejected when the config or the model loads, as is a mixer whose forward <code>use_kernels</code> replaced.</li>
+<li>Models with recurrent or linear-attention layers share prompt prefixes too. Gated DeltaNet layers (Qwen3.5, Qwen3-Next, OLMo-Hybrid) follow the trie through TRL’s own Triton kernels (<code>patch_tree_gdn</code>); the <a href="https://github.com/axolotl-ai-cloud/axolotl/tree/main/packages/tree-recurrence"><code>tree-recurrence</code></a> package makes the other mixers follow it: Mamba2 (Mamba2, Nemotron-H, Bamba, Granite-MoE-Hybrid) and LFM2’s short convs. Axolotl’s Kimi-Linear and Bailing models follow it through their own forwards. Mamba, Falcon-Mamba, Falcon-H1, Qwen4-exp and Qwen4 pack each rollout as its own sequence, seeing its boundaries through the same patches as <code>sample_packing</code>. On the Qwen4 families (experimental) Axolotl also replaces TRL’s tree attention with one that attends only the QSA indexer’s top-k picks, which TRL’s kernel ignores. Other recurrent models are rejected when the config or the model loads, as is a mixer whose forward <code>use_kernels</code> replaced.</li>
 </ul>
 <p>Without <code>max_steps</code>, training stops after <code>num_epochs</code> passes over the prompts and <code>max_steps</code> becomes a loose upper bound, so use <code>lr_scheduler: constant</code> or set <code>max_steps</code> for a decaying schedule.</p>
 </section>

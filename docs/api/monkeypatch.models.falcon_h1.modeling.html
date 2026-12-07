@@ -210,6 +210,18 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
       <ul id="quarto-sidebar-section-2" aria-labelledby="quarto-sidebar-section-2-label" class="collapse list-unstyled sidebar-section depth2 ">  
           <li class="sidebar-item">
   <div class="sidebar-item-container"> 
+  <a href="../../docs/models/cohere-transcribe-2.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Cohere Transcribe 2</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../../docs/models/qwen4.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Qwen 4</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
   <a href="../../docs/models/mistral-large-4.html" class="sidebar-item-text sidebar-link">
  <span class="menu-text">Mistral Large 4</span></a>
   </div>
@@ -963,12 +975,10 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
 <h1>monkeypatch.models.falcon_h1.modeling</h1>
 <p><code>monkeypatch.models.falcon_h1.modeling</code></p>
 <p>Sample-packing patch for Falcon-H1 (parallel Mamba2/Attention hybrid).</p>
-<p>Threads seq_idx (derived from position_ids) into the Mamba2 SSM kernels so
-packed-sequence boundaries reset SSM state. Upstream hard-codes seq_idx=None,
-which leaks hidden state across boundaries.</p>
-<p>Unlike Nemotron-H (which selects block_type per layer), Falcon-H1 runs both
-Mamba2 and Attention in <strong>parallel</strong> in every FalconH1DecoderLayer, so we
-always need seq_idx for the mamba branch.</p>
+<p>FalconH1Mixer passes <code>**kwargs</code> to its module-level conv / scan / fused kernels,
+which take <code>seq_idx</code> (and raise on it without mamba-ssm), but FalconH1Model never
+derives it from <code>position_ids</code>. Every Falcon-H1 layer runs a Mamba2 branch, so a
+packed row always needs it.</p>
 <section id="functions" class="level2">
 <h2 class="anchored" data-anchor-id="functions">Functions</h2>
 <table class="caption-top table">
@@ -981,14 +991,14 @@ always need seq_idx for the mamba branch.</p>
 <tbody>
 <tr class="odd">
 <td><a href="#axolotl.monkeypatch.models.falcon_h1.modeling.patch_falcon_h1_modeling_packing">patch_falcon_h1_modeling_packing</a></td>
-<td>Patch Falcon-H1 for sample packing: seq_idx threading into Mamba2 SSM kernels.</td>
+<td>Patch Falcon-H1 for sample packing: seq_idx into its Mamba2 kernels.</td>
 </tr>
 </tbody>
 </table>
 <section id="axolotl.monkeypatch.models.falcon_h1.modeling.patch_falcon_h1_modeling_packing" class="level3">
 <h3 class="anchored" data-anchor-id="axolotl.monkeypatch.models.falcon_h1.modeling.patch_falcon_h1_modeling_packing">patch_falcon_h1_modeling_packing</h3>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb1"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a>monkeypatch.models.falcon_h1.modeling.patch_falcon_h1_modeling_packing()</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<p>Patch Falcon-H1 for sample packing: seq_idx threading into Mamba2 SSM kernels.</p>
+<p>Patch Falcon-H1 for sample packing: seq_idx into its Mamba2 kernels.</p>
 
 
 </section>
