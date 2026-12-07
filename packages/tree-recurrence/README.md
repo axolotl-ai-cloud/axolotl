@@ -132,7 +132,7 @@ Examples, each runnable on its own:
   examples/modal_async_grpo.py --example lfm2_5_8b_a1b`).
 
 TRL has its own Gated DeltaNet tree kernel, `patch_tree_recurrent(model,
-"linear_attention")` (Triton, so CUDA only; `patch_tree_gdn` in TRL 1.17), and
+"linear_attention")` (Triton, so CUDA only; `patch_tree_gdn` in TRL 1.17 and 1.18), and
 applies it to models whose only recurrent layers are Gated DeltaNet (Qwen3.5). Each
 modeling module has one owner: a module TRL patched first is left to TRL, and a module patched here is recorded in
 TRL's patched set, so TRL does not wrap it again. Under `tree_recurrent_models` the
