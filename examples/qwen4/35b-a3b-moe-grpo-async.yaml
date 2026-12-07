@@ -5,7 +5,7 @@ trust_remote_code: true
 
 rl: grpo
 
-# experimental, not yet run end to end (see README)
+# experimental (see README)
 # `axolotl vllm-serve` reads this section; vLLM keeps the n-gram table in host RAM and the
 # second GPU leaves room for the KV cache
 vllm:

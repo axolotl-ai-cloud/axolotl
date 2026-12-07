@@ -28,7 +28,7 @@ Let us know how it goes. Happy finetuning! 🚀
 
 ### Async GRPO (experimental)
 
-This path has not been run end to end yet. Async GRPO (`trl.async_prefetch: true`) packs each rollout as its own sequence, and Axolotl swaps TRL's tree attention for its own on Qwen4: TRL's kernel ignores the indexer's top-k picks, so the QSA layers would train as dense attention. Rollouts come from vLLM, which supports Qwen4-MoE from [vllm-project/vllm#71659](https://github.com/vllm-project/vllm/pull/71659) onward (after v0.34.0), so install a vLLM build that includes it.
+Async GRPO (`trl.async_prefetch: true`) packs each rollout as its own sequence, and Axolotl swaps TRL's tree attention for its own on Qwen4: TRL's kernel ignores the indexer's top-k picks, so the QSA layers would train as dense attention. Rollouts come from vLLM, which supports Qwen4-MoE from [vllm-project/vllm#71659](https://github.com/vllm-project/vllm/pull/71659) onward (after v0.34.0), so install a vLLM build that includes it.
 
 1. Create `rewards.py` in your working directory with the GSM8K `accuracy_reward` and `prompt_transform` from the [GRPO guide](https://docs.axolotl.ai/docs/grpo.html). Skip its `format_reward`: it looks for `<think>` in the completion, which Qwen4's generation prompt already holds. Reward functions receive each completion as one decoded string, reasoning included.
 
