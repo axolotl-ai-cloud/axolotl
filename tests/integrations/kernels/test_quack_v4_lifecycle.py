@@ -281,6 +281,7 @@ def fixture_v4(request, isolated_kernel_modules, monkeypatch):
     monkeypatch.setattr(
         autotune_cache, "_gpu_identity", lambda: {"gpu_name": "NVIDIA B200"}
     )
+    monkeypatch.setattr(autotune_profiles, "_gpu_name", lambda: "NVIDIA B200")
     hidden = {
         k: None
         for k in sys.modules
