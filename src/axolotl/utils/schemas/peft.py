@@ -83,6 +83,12 @@ class LoraConfig(BaseModel):
         default=None,
         json_schema_extra={"description": "If true, will target all linear modules"},
     )
+    lora_exclude_modules: str | list[str] | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": "Modules LoRA must not wrap, passed to PEFT's `exclude_modules`: a list of module names (matched exactly or as a dotted suffix) or a regex that must match the full module name."
+        },
+    )
     lora_modules_to_save: list[str] | None = Field(
         default=None,
         json_schema_extra={

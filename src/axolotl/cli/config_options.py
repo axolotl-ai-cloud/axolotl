@@ -775,6 +775,12 @@ AXOLOTL_CONFIG_CLI_OPTIONS = (
         "If true, will target all linear modules",
     ),
     (
+        ("--lora-exclude-modules",),
+        None,
+        None,
+        "Modules LoRA must not wrap, passed to PEFT's `exclude_modules`: a list of module names (matched exactly or as a dotted suffix) or a regex that must match the full module name.",
+    ),
+    (
         ("--lora-modules-to-save",),
         None,
         None,
