@@ -97,7 +97,7 @@ APIs, so all of this is tested on CPU against samples run alone.
 
 TRL's `AsyncGRPOTrainer` (1.17 to 1.19) loads the model inside its constructor and
 refuses recurrent layers right away, all but the ones it patches itself: Gated
-DeltaNet on TRL 1.17; from 1.18 also Mamba2 and LFM2's short convs, and only in a
+DeltaNet on TRL 1.17 and 1.18; from 1.19 also Mamba2 and LFM2's short convs, and only in a
 model with one of those kinds. Build it under `tree_recurrent_models`, which installs
 the hooks on the model TRL loads and hides its `layer_types` until the trainer is
 built. The package finds TRL's async GRPO where the installed TRL keeps it

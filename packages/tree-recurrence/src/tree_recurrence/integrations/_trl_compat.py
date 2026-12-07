@@ -5,10 +5,11 @@
 
 TRL 1.17 has it under ``trl.experimental.async_grpo`` (``TreeRow`` and
 ``patch_tree_gdn`` in ``packing``, the batchers in ``async_grpo_trainer``). TRL 1.18
-moved all of it into ``trl.trainer.async_grpo_trainer``, stored ``TreeRow`` as chains
-walked by ``_walk``, dropped ``FixedCountBatcher``, renamed the ``*_total`` metrics
-``*_count`` and replaced ``patch_tree_gdn`` with ``patch_tree_recurrent``, which also
-wraps Mamba2 and short convs.
+moved all of it into ``trl.trainer.async_grpo_trainer``, still with a trie ``TreeRow``
+and ``patch_tree_gdn``, dropped ``FixedCountBatcher`` and renamed the ``*_total``
+metrics ``*_count``. TRL 1.19 stores ``TreeRow`` as chains walked by ``_walk`` and
+replaces ``patch_tree_gdn`` with ``patch_tree_recurrent``, which also wraps Mamba2 and
+short convs.
 
 Nothing here imports TRL until asked to.
 """

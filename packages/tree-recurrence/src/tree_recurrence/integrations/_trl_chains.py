@@ -18,7 +18,7 @@ TokenBudgetBatcher: Any = async_grpo_attr("TokenBudgetBatcher")
 FixedCountBatcher: Any = async_grpo_attr("FixedCountBatcher")
 
 
-if hasattr(TreeRow, "_walk"):  # TRL 1.18+: chain storage
+if hasattr(TreeRow, "_walk"):  # TRL 1.19+: chain storage
 
     class ChainRow(TreeRow):
         """A ``TreeRow`` whose samples never share tokens: each one is its own chain."""
@@ -26,7 +26,7 @@ if hasattr(TreeRow, "_walk"):  # TRL 1.18+: chain storage
         def _walk(self, input_ids) -> tuple[int, int]:
             return 0, -1
 
-else:  # TRL 1.17: a trie of nodes
+else:  # TRL 1.17 and 1.18: a trie of nodes
 
     class ChainRow(TreeRow):  # type: ignore[no-redef]
         """A ``TreeRow`` whose samples never share tokens: each one is its own chain."""

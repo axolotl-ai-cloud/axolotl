@@ -174,10 +174,11 @@ def test_a_replaced_instance_forward_is_refused():
     assert support.mode == "none" and "replaced" in support.reason
 
 
-# TRL 1.18+: patch_tree_recurrent(model, layer_type) in trl.trainer.async_grpo_trainer;
-# TRL 1.17: patch_tree_gdn(model) in trl.experimental.async_grpo.packing
+# TRL 1.19: patch_tree_recurrent(model, layer_type) in trl.trainer.async_grpo_trainer;
+# TRL 1.18: patch_tree_gdn(model) there; TRL 1.17: in trl.experimental.async_grpo.packing
 TRL_LAYOUTS = {
-    "trl-1.18+": (_trl_compat.TRAINER, "patch_tree_recurrent"),
+    "trl-1.19": (_trl_compat.TRAINER, "patch_tree_recurrent"),
+    "trl-1.18": (_trl_compat.TRAINER, "patch_tree_gdn"),
     "trl-1.17": (_trl_compat.EXPERIMENTAL_PACKING, "patch_tree_gdn"),
 }
 

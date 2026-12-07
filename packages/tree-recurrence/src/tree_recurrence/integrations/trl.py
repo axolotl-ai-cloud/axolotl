@@ -14,8 +14,8 @@ the ``tree_*`` kwargs the hooks read. Besides ``install``, a trainer needs:
 - ``tree_kwargs_from_batch``: a collated batch's tree as forward kwargs, from either
   TRL format;
 - ``hidden_layer_types``: TRL refuses a model with non-attention ``layer_types``
-  other than those it patches itself (Gated DeltaNet on TRL 1.17; Gated DeltaNet,
-  Mamba2 and short conv from 1.18); once ``install`` reports ``tree`` or ``chains``,
+  other than those it patches itself (Gated DeltaNet on TRL 1.17 and 1.18; Gated
+  DeltaNet, Mamba2 and short conv from 1.19); once ``install`` reports ``tree`` or ``chains``,
   hide them while TRL builds its trainer;
 - for ``chains``: ``ChainRow`` and the chain batchers (``ChainTokenBudgetBatcher``,
   and ``ChainFixedCountBatcher`` on TRL 1.17, which still has ``FixedCountBatcher``),

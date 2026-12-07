@@ -27,7 +27,7 @@ from tree_testing import branching_sequences, reference_tree_attention
 
 pytest.importorskip("trl")
 from datasets import Dataset  # noqa: E402
-from test_trl import NEW_TRL, unsampled  # noqa: E402
+from test_trl import NEW_TRL, packing, unsampled  # noqa: E402
 from tokenizers import Tokenizer, models  # noqa: E402
 from transformers import PreTrainedTokenizerFast  # noqa: E402
 from tree_recurrence.integrations._trl_compat import (  # noqa: E402
@@ -252,9 +252,11 @@ def build_trainer(tmp_path, model=qwen3_5, peft_config=None):
     )
 
 
-@pytest.mark.skipif(NEW_TRL, reason="TRL 1.18+ patches Mamba2 itself")
+@pytest.mark.skipif(
+    hasattr(packing, "patch_tree_recurrent"), reason="TRL 1.19 patches Mamba2 itself"
+)
 def test_trl_refuses_the_model_by_itself(tmp_path, cpu_trl):
-    # TRL 1.17 takes models whose only recurrent layers are Gated DeltaNet (Qwen3.5),
+    # TRL 1.17 and 1.18 take models whose only recurrent layers are Gated DeltaNet (Qwen3.5),
     # through its own Triton kernels; Mamba2 layers it still refuses.
     with pytest.raises(ValueError, match="NemotronHForCausalLM has"):
         build_trainer(tmp_path, nemotron_h)

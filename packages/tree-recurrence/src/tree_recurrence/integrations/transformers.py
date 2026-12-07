@@ -24,10 +24,9 @@ builds no cache (a row's final state is no sample's), whatever ``use_cache`` the
 caller left to the config.
 
 Each modeling module has one owner. TRL's tree patch (``patch_tree_gdn`` in TRL
-1.17; ``patch_tree_recurrent`` from 1.18, which also wraps the Mamba2 and short conv
-functions) wraps the Gated DeltaNet functions too: a Gated DeltaNet module it already
-patched is left to it, and a module patched here is added to its record, so it does
-not wrap the module again.
+1.17 and 1.18; ``patch_tree_recurrent`` from 1.19, which also wraps the Mamba2 and short conv
+functions) wraps the same functions: a module it already patched is left to it, and a
+module patched here is added to its record, so it does not wrap the module again.
 """
 
 from __future__ import annotations
@@ -658,12 +657,16 @@ def _trl_packing() -> ModuleType | None:
     return _trl_compat.packing_module()
 
 
-def _trl_owns(modeling: ModuleType, packing: ModuleType | None) -> bool:
-    if packing is None or hook_of(modeling, "torch_chunk_gated_delta_rule"):
+def _trl_owns(modeling: ModuleType, packing: ModuleType | None, name: str) -> bool:
+    """Whether TRL's tree patch took ``modeling`` first: it wrapped ``name`` there, or
+    its record lists the module without this package's claim."""
+    if packing is None or hook_of(modeling, name):
         return False
-    current = getattr(modeling, "torch_chunk_gated_delta_rule", None)
-    return modeling in getattr(packing, "_PATCHED", ()) or (
-        getattr(current, "__module__", None) in _trl_compat.PACKING_MODULES
+    state = _INSTALLED.get(modeling.__name__)
+    claimed_here = state is not None and state.claimed is not None
+    current = getattr(modeling, name, None)
+    return getattr(current, "__module__", None) in _trl_compat.PACKING_MODULES or (
+        modeling in getattr(packing, "_PATCHED", ()) and not claimed_here
     )
 
 
@@ -671,7 +674,7 @@ def _install_gated_delta_net(modeling: ModuleType, context: InstallContext) -> s
     names = ("causal_conv1d_fn", "torch_chunk_gated_delta_rule")
     _require(modeling, context.mixer_classes, names)
     packing = _trl_packing()
-    if _trl_owns(modeling, packing):
+    if _trl_owns(modeling, packing, "torch_chunk_gated_delta_rule"):
         return "trl"
     if context.backend == "trl":
         packing = _trl_compat.packing_module(load=True)
@@ -693,7 +696,7 @@ def _install_gated_delta_net(modeling: ModuleType, context: InstallContext) -> s
             except ImportError as error:  # its kernels import Triton
                 declined = f"cannot load its kernels ({error})"
         LOG.warning(
-            f"TRL's tree patch (patch_tree_recurrent, patch_tree_gdn before TRL 1.18) "
+            f"TRL's tree patch (patch_tree_recurrent, patch_tree_gdn before TRL 1.19) "
             f"{declined}; Gated DeltaNet follows trees "
             "through tree_recurrence"
         )
@@ -727,14 +730,17 @@ def _install_mamba2(modeling: ModuleType, context: InstallContext) -> str:
         names += (fused,)
     _require(modeling, context.mixer_classes, names)
     state = _state(modeling, context)
-    state.add(install_hook(modeling, "causal_conv1d_fn", _conv_hook))
-    state.add(install_hook(modeling, "mamba2_chunk_scan", _ssd_hook))
-    if fused in names:
-        state.add(install_hook(modeling, fused, _split_conv1d_scan_hook))
+    # TRL's wrappers need the tree as much as these hooks do
     for class_name, attribute in _KWARGS_DROPPING.items():
         cls = getattr(modeling, class_name, None)
         if isinstance(cls, type):
             state.add(install_hook(cls, "forward", _tree_kwargs_into(attribute)))
+    if _trl_owns(modeling, _trl_packing(), "mamba2_chunk_scan"):
+        return "trl"
+    state.add(install_hook(modeling, "causal_conv1d_fn", _conv_hook))
+    state.add(install_hook(modeling, "mamba2_chunk_scan", _ssd_hook))
+    if fused in names:
+        state.add(install_hook(modeling, fused, _split_conv1d_scan_hook))
     _claim(modeling, state)
     return "tree_recurrence"
 
@@ -751,6 +757,8 @@ def _install_short_conv(modeling: ModuleType, context: InstallContext) -> str:
     for cls, _ in layers:
         if cls.__module__ != modeling.__name__:
             raise SeamMissing(f"{cls.__name__} is not from {modeling.__name__}")
+    if _trl_owns(modeling, _trl_packing(), "causal_conv1d_fn"):
+        return "trl"
     state = _state(modeling, context)
     for cls, attribute in layers:
         state.add(

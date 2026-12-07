@@ -5,7 +5,7 @@
 
 TRL's ``AsyncGRPOTrainer`` packs each rank's rollouts into a prefix trie, so the
 prompt a group's completions share is forwarded once. TRL refuses models with
-recurrent layers it does not patch itself (TRL 1.17 patches Gated DeltaNet; TRL 1.18+
+recurrent layers it does not patch itself (TRL 1.17 and 1.18 patch Gated DeltaNet; TRL 1.19
 also Mamba2 and LFM2's short convs, one kind per model), since they would scan
 across the packed samples. ``tree_recurrent_models`` installs ``tree_recurrence`` on the
 model TRL loads, which makes those layers follow the trie, and keeps the model's
