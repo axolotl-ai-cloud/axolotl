@@ -19,6 +19,7 @@ _BUILTIN_MODULES = (
     "axolotl.model_support.bailing_hybrid",
     "axolotl.model_support.beam",
     "axolotl.model_support.cohere_asr",
+    "axolotl.model_support.cohere_asr_v2",
     "axolotl.model_support.cohere_compass",
     "axolotl.model_support.diffusion_gemma",
     "axolotl.model_support.dream",

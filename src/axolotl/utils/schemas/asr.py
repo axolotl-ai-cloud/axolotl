@@ -1,5 +1,7 @@
 """Pydantic models for speech recognition (ASR) fine-tuning configuration"""
 
+from typing import Any
+
 from pydantic import BaseModel, Field
 
 
@@ -32,5 +34,18 @@ class AsrConfig(BaseModel):
         default=True,
         json_schema_extra={
             "description": "Whether the decoder prompt requests punctuated, cased output. Ignored when the processor has a chat template."
+        },
+    )
+    prompt_options: dict[str, Any] | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": "Extra decoder prompt options for processors with a chat template, added to the user text block next to `language`, e.g. {'transcript_mode': 'clean'}."
+        },
+    )
+    pad_frames_to_multiple_of: int | None = Field(
+        default=None,
+        ge=1,
+        json_schema_extra={
+            "description": "Pad each batch's audio features to a multiple of this many frames (with `pad_to_multiple_of` for the decoder), so torch_compile sees a few fixed shapes instead of one per clip length."
         },
     )

@@ -31,6 +31,7 @@
 ## 🎉 Latest Updates
 
 - 2026/12:
+  - Cohere's [Transcribe 2](https://docs.axolotl.ai/docs/models/cohere-transcribe-2.html) is now supported in Axolotl, with LoRA, QLoRA and full fine-tuning configs for the 2B and Nano models.
   - [Qwen4](https://docs.axolotl.ai/docs/models/qwen4.html) is now supported in Axolotl.
 - 2026/10:
   - MistralAI's [Mistral Large 4](https://docs.axolotl.ai/docs/models/mistral-large-4.html) is now supported in Axolotl, with merge-aware NVFP4 LoRA and expert-parallel training.

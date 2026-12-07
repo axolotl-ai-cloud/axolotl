@@ -112,6 +112,20 @@ def test_train_on_inputs(make_collator):
     assert IGNORE_INDEX not in labels
 
 
+def test_transcript_special_tokens_not_trained(make_collator):
+    collator = make_collator()
+    text_ids = collator.tokenizer("hello world", add_special_tokens=False)["input_ids"]
+    # stand-in for a special token spelled out in a transcript, e.g. "<unk>"
+    collator._special_ids = collator._special_ids | {text_ids[0]}
+    batch = collator([_row("hello world")])
+    start = len(_prompt(collator)) - 1
+    labels = batch["labels"][0].tolist()
+    assert batch["decoder_input_ids"][0, start + 1].item() == text_ids[0]
+    assert labels[start] == IGNORE_INDEX
+    assert labels[start + 1 : start + len(text_ids)] == text_ids[1:]
+    assert labels[start + len(text_ids)] == collator.tokenizer.eos_token_id
+
+
 @pytest.mark.parametrize("punctuation", [True, False])
 def test_prefix_matches_inference_prompt(make_collator, punctuation):
     collator = make_collator(
@@ -140,14 +154,53 @@ def test_missing_language_raises(make_collator):
 def test_chat_template_prompt(make_collator, tokenizer):
     collator = make_collator()
     processor = copy.copy(collator.processor)
-    processor.chat_template = "{{- 'transcribe ' ~ language ~ ':' -}}"
-    collator = dataclasses.replace(collator, processor=processor)
-    prompt = tokenizer("transcribe en:", add_special_tokens=False)["input_ids"]
+    processor.chat_template = (
+        "{%- for c in messages[0]['content'] if c['type'] == 'text' -%}"
+        "{{- c['task'] ~ ' ' ~ c['language'] ~ ':' -}}"
+        "{%- endfor -%}"
+    )
+    collator = dataclasses.replace(
+        collator,
+        processor=processor,
+        prompt_options={"task": "asr"},
+        decoder_start_token_id=13764,
+    )
+    text_ids = tokenizer("asr en:", add_special_tokens=False)["input_ids"]
+    prompt = [13764] + text_ids
     batch = collator([_row("hello world")])
     assert batch["decoder_input_ids"][0, : len(prompt)].tolist() == prompt
     labels = batch["labels"][0].tolist()
     assert labels[: len(prompt) - 1] == [IGNORE_INDEX] * (len(prompt) - 1)
     assert labels[len(prompt) - 1] != IGNORE_INDEX
+    # a template that already renders the start token is left as is
+    collator = dataclasses.replace(collator, decoder_start_token_id=text_ids[0])
+    assert collator._render_prompt("en") == text_ids
+
+
+def test_pad_to_multiples(make_collator, tokenizer):
+    collator = dataclasses.replace(
+        make_collator(), pad_to_multiple_of=16, pad_frames_to_multiple_of=256
+    )
+    plain = make_collator()([_row("hello world")])
+    batch = collator([_row("hello world")])
+    frames, length = plain["input_features"].shape[1], plain["labels"].shape[1]
+    assert batch["input_features"].shape[1] % 256 == 0
+    assert batch["labels"].shape[1] % 16 == 0
+    assert torch.equal(batch["input_features"][:, :frames], plain["input_features"])
+    assert torch.equal(batch["attention_mask"][:, :frames], plain["attention_mask"])
+    assert not batch["attention_mask"][:, frames:].any()
+    assert (batch["labels"][:, length:] == IGNORE_INDEX).all()
+    assert (batch["decoder_input_ids"][:, length:] == tokenizer.pad_token_id).all()
+    assert not batch["decoder_attention_mask"][:, length:].any()
+
+
+def test_pad_to_multiple_capped_at_sequence_len(make_collator):
+    collator = make_collator()
+    length = collator([_row("hello world")])["labels"].shape[1]
+    capped = dataclasses.replace(
+        collator, pad_to_multiple_of=64, max_decoder_len=length + 2
+    )
+    assert capped([_row("hello world")])["labels"].shape[1] == length + 2
 
 
 def test_truncation_drops_eos(make_collator, tokenizer):

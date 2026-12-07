@@ -53,6 +53,28 @@ MODEL_KWARGS = {
         "num_attention_heads": 2,
         "vocab_size": 64,
     },
+    "cohere_asr_v2": {
+        "encoder_config": {
+            "hidden_size": 32,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "intermediate_size": 64,
+            "subsampling_conv_channels": 8,
+            "num_mel_bins": 16,
+        },
+        "decoder_config": {
+            "vocab_size": 64,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 16,
+        },
+        "alignment_head_config": {"word_timestamp_layer": 0, "word_boundary_layer": 0},
+        "vocab_size": 64,
+        "decoder_start_token_id": 5,
+    },
     "llama": {
         "hidden_size": 32,
         "intermediate_size": 64,

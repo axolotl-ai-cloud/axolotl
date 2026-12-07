@@ -775,6 +775,12 @@ AXOLOTL_CONFIG_CLI_OPTIONS = (
         "If true, will target all linear modules",
     ),
     (
+        ("--lora-exclude-modules",),
+        None,
+        None,
+        "Modules LoRA must not wrap, passed to PEFT's `exclude_modules`: a list of module names (matched exactly or as a dotted suffix) or a regex that must match the full module name.",
+    ),
+    (
         ("--lora-modules-to-save",),
         None,
         None,
@@ -2047,6 +2053,18 @@ AXOLOTL_CONFIG_CLI_OPTIONS = (
         "asr__punctuation",
         None,
         "Whether the decoder prompt requests punctuated, cased output. Ignored when the processor has a chat template.",
+    ),
+    (
+        ("--asr.prompt-options",),
+        "asr__prompt_options",
+        None,
+        "Extra decoder prompt options for processors with a chat template, added to the user text block next to `language`, e.g. {'transcript_mode': 'clean'}.",
+    ),
+    (
+        ("--asr.pad-frames-to-multiple-of",),
+        "asr__pad_frames_to_multiple_of",
+        "int",
+        "Pad each batch's audio features to a multiple of this many frames (with `pad_to_multiple_of` for the decoder), so torch_compile sees a few fixed shapes instead of one per clip length.",
     ),
     (
         ("--reward-model/--no-reward-model",),

@@ -410,6 +410,28 @@ class TestEfficientMerge:
 
         assert sorted(p.name for p in dst.glob("*")) == ["config.json", "tekken.json"]
 
+    def test_copy_non_model_files_keeps_tokenizer_subfolders(self, tmp_path):
+        src = tmp_path / "base_model"
+        (src / "alignment_tokenizer").mkdir(parents=True)
+        (src / "alignment_tokenizer" / "tokenizer_config.json").write_text("{}")
+        (src / "alignment_tokenizer" / "tokenizer.json").write_text("{}")
+        (src / "assets").mkdir()
+        (src / "assets" / "plot.png").write_text("x")
+        (src / "config.json").write_text("{}")
+
+        dst = tmp_path / "merged"
+        dst.mkdir()
+        copy_non_model_files(src, dst, [])
+
+        assert sorted(p.name for p in dst.glob("*")) == [
+            "alignment_tokenizer",
+            "config.json",
+        ]
+        assert sorted(p.name for p in (dst / "alignment_tokenizer").glob("*")) == [
+            "tokenizer.json",
+            "tokenizer_config.json",
+        ]
+
     def test_find_lora_weights(self):
         lora_state = {
             "base_model.model.layers.0.self_attn.q_proj.lora_A.weight": torch.randn(
