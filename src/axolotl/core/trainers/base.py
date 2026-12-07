@@ -229,14 +229,19 @@ class AxolotlTrainer(
             trial,
         )
         if (
-            getattr(self.args, "balance_labels", False)
-            and not self.args.pretraining
+            self._resumes_from_state_epoch()
             and resume_from_checkpoint is not None
             and self.state.epoch is not None
         ):
             # Packing is repeatable within an epoch, but its length can differ across epochs.
             epochs = int(self.state.epoch)
         return epochs, steps
+
+    def _resumes_from_state_epoch(self) -> bool:
+        return (
+            getattr(self.args, "balance_labels", False)
+            or getattr(self.args, "sample_packing", False)
+        ) and not self.args.pretraining
 
     def _run_epoch(self, model, epoch, train_dataloader, **kwargs):
         samplers = self._set_sampler_epoch(train_dataloader, epoch)
@@ -300,6 +305,16 @@ class AxolotlTrainer(
                 kwargs["steps_trained_in_current_epoch"] = (
                     self._validated_balanced_offset(skipped, kwargs["steps_in_epoch"])
                 )
+        elif (
+            self._resumes_from_state_epoch()
+            and kwargs.get("resume_from_checkpoint") is not None
+            and epoch == kwargs["epochs_trained"]
+            and not self.args.ignore_data_skip
+            and self.state.epoch is not None
+        ):
+            kwargs["steps_trained_in_current_epoch"] = self._packed_resume_offset(
+                epoch, kwargs["steps_in_epoch"]
+            )
         return super()._run_epoch(
             model=model, epoch=epoch, train_dataloader=train_dataloader, **kwargs
         )
@@ -369,6 +384,25 @@ class AxolotlTrainer(
                 "Set ignore_data_skip: true to resume without restoring the previous data position."
             )
         return rounded
+
+    def _packed_resume_offset(self, epoch, steps_in_epoch):
+        # An earlier packed epoch may have run short of len(), so global_step
+        # modulo the steps per epoch no longer locates the in-epoch position.
+        offset = (self.state.epoch - epoch) * steps_in_epoch
+        try:
+            return self._validated_balanced_offset(offset, steps_in_epoch)
+        except ValueError:
+            accumulation = self.args.gradient_accumulation_steps
+            skipped = int(offset) // accumulation * accumulation
+            LOG.warning(
+                "Packed resume position (%.3f batches into epoch %d) is not an optimizer-step "
+                "boundary, so data-parallel size, batch size or accumulation steps likely "
+                "changed. Skipping %d batches; the previous data order is not restored.",
+                offset,
+                epoch,
+                skipped,
+            )
+            return skipped
 
     def _data_parallel_size(self) -> int:
         replicas = getattr(self.args, "world_size", 1)
