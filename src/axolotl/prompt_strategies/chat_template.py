@@ -735,11 +735,16 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
                 tools=tools,
                 content_only=use_content_only,
                 locator=locator,
+                allow_empty=True,
             )
 
             LOG.debug(f"Turn indices: start={turn_start_idx}, end={turn_end_idx}")
 
-            if should_train and turn_start_idx != -1 and turn_end_idx != -1:
+            if (
+                should_train
+                and turn_start_idx != -1
+                and turn_end_idx > turn_start_idx
+            ):
                 if train_detail:
                     if not isinstance(content, str):
                         raise ValueError(
@@ -935,6 +940,7 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
         reasoning_only: bool,
         tools: list[dict] | None,
         locator: tuple[str, list[int], list[int]],
+        allow_empty: bool = False,
     ) -> tuple[int, int] | None:
         """Locate a turn by diffing the real render against placeholder renders.
 
@@ -948,6 +954,7 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
         full_text, token_starts, token_ends = locator
 
         spans = []
+        any_diff = False
         for sentinel in self._SENTINELS:
             dummy_text = self._render_dummy(
                 lambda dummy_turn: self.prompter.build_prompt_text(  # type: ignore
@@ -961,14 +968,23 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
             )
             if not dummy_text:
                 return None
+            if dummy_text != full_text:
+                any_diff = True
             spans.append(self._diff_char_span(full_text, dummy_text))
 
         # The template is identical on both sides, so a span can only come out too
         # small; the widest across edge-disjoint sentinels is the true one.
         char_start = min(start for start, _ in spans)
         char_end = max(end for _, end in spans)
-        if char_end <= char_start:
+        if char_end < char_start:
             return -1, -1
+        if char_end == char_start:
+            if not (allow_empty and any_diff and char_start < len(full_text)):
+                return -1, -1
+            idx = bisect_right(token_ends, char_start)
+            if idx >= len(token_ends):
+                return -1, -1
+            return idx, idx
 
         # BPE can split one char across tokens sharing an offset, so the exclusive
         # end bisects starts: bisecting ends would drop the char's trailing piece.
@@ -1101,6 +1117,7 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
         content_only: bool = False,
         reasoning_only: bool = False,
         locator: tuple[str, list[int], list[int]] | None = None,
+        allow_empty: bool = False,
     ):
         """
         Locate the starting and ending indices of the specified turn in a conversation.
@@ -1131,7 +1148,13 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
         span = None
         if locator is not None:
             span = self._find_turn_from_text(
-                turns, turn_idx, content_only, reasoning_only, tools, locator
+                turns,
+                turn_idx,
+                content_only,
+                reasoning_only,
+                tools,
+                locator,
+                allow_empty=allow_empty,
             )
         if span is None:
             span = self._render_dummy(
@@ -1157,6 +1180,8 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
             return -1, -1
 
         if end_idx == start_idx:
+            if allow_empty:
+                return start_idx, end_idx
             LOG.warning(
                 f"Content end boundary is the same as start boundary for turn {turn_idx}. This is likely an empty turn."
             )
