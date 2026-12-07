@@ -4,6 +4,7 @@ Model loader class implementation for loading, configuring, and patching various
 
 from __future__ import annotations
 
+import itertools
 import math
 import os
 from collections.abc import Iterator
@@ -1118,6 +1119,9 @@ class ModelLoader:
             elif "npu" in str(cur_device):
                 self.model_kwargs["device_map"] = "npu:0"
 
+            if self.cfg.ple_cpu_offload:
+                self._map_no_placement_params_to_cpu()
+
         # TODO: can we put the reference model on it's own gpu? I think we have to move
         # logits around to calculate loss
         # if cfg.rl:
@@ -1128,6 +1132,52 @@ class ModelLoader:
         #             )
         #         else:
         #             model_kwargs["device_map"] = "cuda:" + str(torch.cuda.current_device())
+
+    def _map_no_placement_params_to_cpu(self):
+        """Leave the ``_no_placement_params`` out of a single-device map so they load into
+        host RAM: transformers concatenates a sharded no-placement table on CPU, then moves
+        it wherever the map places its name, and ``{"": 0}`` places every name.
+
+        Every other module is named, all on the one device, so transformers attaches no
+        dispatch hooks.
+        """
+        device_map = self.model_kwargs.get("device_map")
+        if device_map in (None, "auto"):
+            device_map = {"": int(os.environ.get("LOCAL_RANK", 0))}
+        if not isinstance(device_map, dict) or set(device_map) != {""}:
+            return
+        device = device_map[""]
+        with init_empty_weights():
+            model_canvas = self.auto_model_loader.from_config(
+                self.model_config,
+                trust_remote_code=self.cfg.trust_remote_code or False,
+            )
+        suffixes = getattr(model_canvas, "_no_placement_params", None) or []
+        skipped = {
+            name
+            for name, _ in model_canvas.named_parameters()
+            if any(name.endswith(suffix) for suffix in suffixes)
+        }
+        if not skipped:
+            return
+
+        covering: dict[str, int | str] = {}
+
+        def cover(module, prefix):
+            for name, child in module.named_children():
+                if any(target.startswith(f"{prefix}{name}.") for target in skipped):
+                    cover(child, f"{prefix}{name}.")
+                else:
+                    covering[prefix + name] = device
+            for name, _ in itertools.chain(
+                module.named_parameters(recurse=False),
+                module.named_buffers(recurse=False),
+            ):
+                if prefix + name not in skipped:
+                    covering[prefix + name] = device
+
+        cover(model_canvas, "")
+        self.model_kwargs["device_map"] = covering
 
     def _set_quantization_config(self):
         """Set up quantization config (bitsandbytes, awq, gptq, etc.)"""
