@@ -239,6 +239,25 @@ class LigerPlugin(BasePlugin):
                 kwargs["swiglu"] = cfg.liger_glu_activation
             LOG.info(f"Applying LIGER to {cfg.model_config_type} with kwargs: {kwargs}")
             apply_liger_fn(**kwargs)
+        elif cfg.model_config_type == "cohere_asr_v2":
+            from .models.cohere_asr_v2 import apply_liger_cohere_asr_v2
+
+            if cfg.liger_cross_entropy or cfg.liger_fused_linear_cross_entropy:
+                raise ValueError(
+                    "Liger cross entropy is not supported for cohere_asr_v2; its "
+                    "encoder-decoder loss is not patched."
+                )
+            apply_liger_cohere_asr_v2(
+                rope=cfg.liger_rope,
+                rms_norm=cfg.liger_rms_norm,
+                glu_activation=cfg.liger_glu_activation,
+            )
+            LOG.info(
+                "Applied Cohere Transcribe 2 Liger kernels: rope=%s, rms_norm=%s, glu=%s",
+                cfg.liger_rope,
+                cfg.liger_rms_norm,
+                cfg.liger_glu_activation,
+            )
         elif cfg.model_config_type == "glm4_moe_lite":
             from .models.glm4_moe_lite import apply_liger_glm4_moe_lite
 

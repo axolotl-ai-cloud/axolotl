@@ -1,6 +1,6 @@
 """Cohere Transcribe 2 (cohere_asr_v2) model support: FastConformer encoder + GQA decoder."""
 
-from axolotl.model_support.base import ModelSupport
+from axolotl.model_support.base import ModelSupport, Supported
 from axolotl.model_support.profile import (
     ModelHookContext,
     ModelHookPhase,
@@ -69,6 +69,13 @@ def _validate(context: ModelHookContext) -> None:
             f"for cohere_asr_v2, got {prompt_options['transcript_mode']!r}."
         )
     cfg.asr.prompt_options = prompt_options
+    if cfg.torch_compile and any(
+        cfg[flag] for flag in ("liger_rms_norm", "liger_glu_activation", "liger_rope")
+    ):
+        raise ValueError(
+            "Liger kernels with torch_compile crash in Dynamo for cohere_asr_v2; "
+            "disable either torch_compile or the liger_* flags."
+        )
     if cfg.asr.punctuation is False:
         LOG.warning(
             "asr.punctuation: false is ignored for cohere_asr_v2; its prompt always "
@@ -112,6 +119,11 @@ class CohereAsrV2Support(ModelSupport):
     model_types = ("cohere_asr_v2",)
     profile = ModelProfile(
         family=SPEECH_SEQ2SEQ,
+        capabilities={
+            "liger": Supported(
+                "rms_norm, glu_activation and rope; cross entropy is not patched."
+            ),
+        },
         matchers=ModelMatchers(processor=_matches_processor),
         hooks=ModelHooks(
             by_phase={

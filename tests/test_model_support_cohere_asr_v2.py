@@ -70,6 +70,7 @@ def test_matches_only_its_processor():
         {"sequence_len": 6},
         {"asr": DictDefault(language="en", prompt_options={"transcript_mode": "x"})},
         {"asr": DictDefault(language="en", prompt_options={"mode": "clean"})},
+        {"torch_compile": True, "liger_rms_norm": True},
     ],
 )
 def test_configure_run_rejects(overrides):
@@ -80,6 +81,13 @@ def test_configure_run_rejects(overrides):
 @pytest.mark.parametrize("attn", [None, "sdpa", "eager"])
 def test_configure_run_accepts(attn):
     _run_configure(_cfg(sequence_len=4096, attn_implementation=attn))
+
+
+def test_liger_declared_supported():
+    from axolotl.model_support.base import Supported
+
+    support = get_model_support("cohere_asr_v2")
+    assert isinstance(resolve_model_support(support).capabilities["liger"], Supported)
 
 
 def test_transcript_mode_defaults_to_verbatim():
