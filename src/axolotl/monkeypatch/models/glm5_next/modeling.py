@@ -147,7 +147,7 @@ def packed_indexer_forward(self, hidden_states, q_resid, attention_mask, positio
     device = hidden_states.device
     kpool = self.index_kpool
     # the indexer mask holds cumulative valid-token counts, not a boolean padding mask
-    attention_mask = attention_mask.diff(dim=-1)[..., -seq_len:] > 0
+    attention_mask = torch.atleast_2d(attention_mask).diff(dim=-1)[..., -seq_len:] > 0
     positions = torch.arange(seq_len, device=device)
     batch_idx = torch.arange(batch_size, device=device)[:, None, None]
     doc_start = positions - position_ids
