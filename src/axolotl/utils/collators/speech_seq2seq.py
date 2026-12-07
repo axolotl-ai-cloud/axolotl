@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from datasets import Dataset, IterableDataset
 from transformers import PreTrainedTokenizerBase, ProcessorMixin
 
@@ -18,7 +19,7 @@ from axolotl.utils.logging import get_logger
 
 LOG = get_logger(__name__)
 
-_PROCESSORS: dict[tuple[str, str | None], ProcessorMixin] = {}
+_PROCESSORS: dict[tuple[str, str | None], tuple[ProcessorMixin, int | None]] = {}
 
 
 def _import_audio_lib(name: str) -> Any:
@@ -90,7 +91,11 @@ class SpeechSeq2SeqCollator:
     language: str | None = None
     language_column: str | None = None
     punctuation: bool = True
+    prompt_options: dict[str, Any] = field(default_factory=dict)
+    decoder_start_token_id: int | None = None
     max_decoder_len: int | None = None
+    pad_to_multiple_of: int | None = None
+    pad_frames_to_multiple_of: int | None = None
     train_on_inputs: bool = False
     features_dtype: torch.dtype = torch.float32
     _prompts: dict[str, list[int]] = field(default_factory=dict, init=False)
@@ -108,6 +113,9 @@ class SpeechSeq2SeqCollator:
             )
         if self.tokenizer.eos_token_id is None or self.tokenizer.pad_token_id is None:
             raise ValueError("The tokenizer must define eos and pad tokens.")
+        self._special_ids = set(self.tokenizer.all_special_ids) - {
+            self.tokenizer.eos_token_id
+        }
         feature_extractor = self.processor.feature_extractor
         self.sampling_rate = feature_extractor.sampling_rate
         # longer clips get split into extra feature rows, desyncing them from the labels
@@ -148,16 +156,19 @@ class SpeechSeq2SeqCollator:
                     language=language, punctuation=self.punctuation
                 )
             )
-        # the template renders the whole decoder prompt, decoder start token included
+        # options go in a user text block, as the processors' transcription requests do
+        options = {**self.prompt_options, "type": "text", "language": language}
         prompt = self.processor.apply_chat_template(
-            [{"role": "user", "content": [{"type": "audio"}]}],
+            [{"role": "user", "content": [{"type": "audio"}, options]}],
             add_generation_prompt=True,
             tokenize=False,
-            language=language,
         )
         prompt_ids = self.tokenizer(prompt, add_special_tokens=False)["input_ids"]
         if not prompt_ids:
             raise ValueError("The processor's chat template rendered an empty prompt.")
+        start = self.decoder_start_token_id
+        if start is not None and prompt_ids[0] != start:
+            prompt_ids = [start] + prompt_ids
         return prompt_ids
 
     def _build_sequence(self, row: dict) -> tuple[list[int], list[int]]:
@@ -178,6 +189,12 @@ class SpeechSeq2SeqCollator:
                 text_ids, eos = text_ids[: max_text_len + 1], []
         seq = prompt + text_ids + eos
         labels = seq[1:]
+        # special tokens spelled out in a transcript (e.g. "<unk>") are not targets
+        special = self._special_ids
+        labels = labels[: len(prompt) - 1] + [
+            IGNORE_INDEX if token in special else token
+            for token in labels[len(prompt) - 1 :]
+        ]
         if not self.train_on_inputs:
             num_masked = len(prompt) - 1
             labels = [IGNORE_INDEX] * num_masked + labels[num_masked:]
@@ -218,14 +235,27 @@ class SpeechSeq2SeqCollator:
             *(self._build_sequence(row) for row in rows), strict=True
         )
         max_len = max(len(ids) for ids in decoder_input_ids)
+        if self.pad_to_multiple_of:
+            max_len += -max_len % self.pad_to_multiple_of
+            if self.max_decoder_len is not None:
+                max_len = min(max_len, self.max_decoder_len)
         pad_id = self.tokenizer.pad_token_id
+        input_features = features["input_features"]
+        attention_mask = features["attention_mask"]
+        if self.pad_frames_to_multiple_of:
+            extra = -input_features.shape[1] % self.pad_frames_to_multiple_of
+            padding_value = self.processor.feature_extractor.padding_value
+            input_features = F.pad(
+                input_features, (0, 0, 0, extra), value=padding_value
+            )
+            attention_mask = F.pad(attention_mask, (0, extra))
 
         def _pad(seqs, value):
             return torch.tensor([s + [value] * (max_len - len(s)) for s in seqs])
 
         return {
-            "input_features": features["input_features"].to(self.features_dtype),
-            "attention_mask": features["attention_mask"],
+            "input_features": input_features.to(self.features_dtype),
+            "attention_mask": attention_mask,
             "decoder_input_ids": _pad(decoder_input_ids, pad_id),
             "decoder_attention_mask": _pad(
                 [[1] * len(ids) for ids in decoder_input_ids], 0
@@ -245,19 +275,29 @@ def build_speech_seq2seq_collator(
         )
     cache_key = (cfg.processor_config, cfg.revision_of_model)
     if cache_key not in _PROCESSORS:
-        _PROCESSORS[cache_key] = load_processor(cfg, tokenizer)
+        processor = load_processor(cfg, tokenizer)
+        start = None
+        if getattr(processor, "chat_template", None):
+            from axolotl.loaders.utils import load_model_config
 
+            start = getattr(load_model_config(cfg), "decoder_start_token_id", None)
+        _PROCESSORS[cache_key] = (processor, start)
+    processor, decoder_start_token_id = _PROCESSORS[cache_key]
     asr = cfg.asr or DictDefault()
     return SpeechSeq2SeqCollator(
-        processor=_PROCESSORS[cache_key],
+        processor=processor,
         tokenizer=tokenizer,
         audio_column=asr.audio_column or "audio",
         text_column=asr.text_column or "text",
         language=asr.language,
         language_column=asr.language_column,
         punctuation=asr.punctuation is not False,
+        prompt_options=dict(asr.prompt_options or {}),
+        decoder_start_token_id=decoder_start_token_id,
         max_decoder_len=(cfg.eval_sequence_len if is_eval else None)
         or cfg.sequence_len,
+        pad_to_multiple_of=cfg.pad_to_multiple_of,
+        pad_frames_to_multiple_of=asr.pad_frames_to_multiple_of,
         train_on_inputs=bool(cfg.train_on_inputs),
         features_dtype=cfg.torch_dtype or torch.float32,
     )

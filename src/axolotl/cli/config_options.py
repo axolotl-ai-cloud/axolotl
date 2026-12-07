@@ -2049,6 +2049,18 @@ AXOLOTL_CONFIG_CLI_OPTIONS = (
         "Whether the decoder prompt requests punctuated, cased output. Ignored when the processor has a chat template.",
     ),
     (
+        ("--asr.prompt-options",),
+        "asr__prompt_options",
+        None,
+        "Extra decoder prompt options for processors with a chat template, added to the user text block next to `language`, e.g. {'transcript_mode': 'clean'}.",
+    ),
+    (
+        ("--asr.pad-frames-to-multiple-of",),
+        "asr__pad_frames_to_multiple_of",
+        "int",
+        "Pad each batch's audio features to a multiple of this many frames (with `pad_to_multiple_of` for the decoder), so torch_compile sees a few fixed shapes instead of one per clip length.",
+    ),
+    (
         ("--reward-model/--no-reward-model",),
         None,
         None,
