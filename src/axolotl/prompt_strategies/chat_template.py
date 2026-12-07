@@ -1537,7 +1537,13 @@ class ChatEncoderStrategy(ChatTemplateStrategy):
         self.split_thinking = split_thinking
         self.images = "images"
         # No template to analyze; keep the message keys the encoder reads.
-        prompter._chat_template_msg_variables = {"tool_calls", "tool_call_id"}
+        prompter._chat_template_msg_variables = {
+            "tool_calls",
+            "tool_call_id",
+            "reasoning_content",
+            "reasoning",
+            prompter.template_thinking_key,
+        }
 
         ignored = [
             name
@@ -1584,6 +1590,16 @@ class ChatEncoderStrategy(ChatTemplateStrategy):
                 f"{type(self.encoder).__name__} ignores per-turn training and "
                 "training_detail"
             )
+        thinking_key = self.prompter.template_thinking_key
+        if thinking_key not in ("reasoning_content", "reasoning"):
+            # the encoder reads reasoning only from these keys
+            turns = [
+                {
+                    ("reasoning_content" if key == thinking_key else key): value
+                    for key, value in turn.items()
+                }
+                for turn in turns
+            ]
         input_ids, labels = self.encoder.render_tokens_and_labels(
             turns, self._get_tools(prompt), **self.encoder_kwargs
         )
@@ -1772,6 +1788,11 @@ class StrategyLoader:
         strategy_cls = self._get_strategy_cls(cfg)
         prompter_cls = self._get_prompter_cls(cfg)
         if encoder is not None:
+            if strategy_cls is not ChatTemplateStrategy:
+                raise ValueError(
+                    f"{strategy_cls.__name__} does not support a tokenizer that ships "
+                    f"its own {type(encoder).__name__}"
+                )
             strategy_cls = ChatEncoderStrategy
             strategy_params["encoder"] = encoder
 

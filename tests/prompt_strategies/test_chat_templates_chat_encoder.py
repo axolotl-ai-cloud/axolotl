@@ -110,6 +110,38 @@ def test_reasoning_field_reaches_encoder(tokenizer):
     assert messages[1]["reasoning_content"] == "greet"
 
 
+@pytest.mark.parametrize(
+    ("ds_cfg", "key"),
+    [
+        ({"message_property_mappings": {"role": "from", "content": "value"}}, None),
+        ({"template_thinking_key": "thinking"}, "thinking"),
+    ],
+)
+def test_reasoning_reaches_encoder_under_custom_keys(tokenizer, ds_cfg, key):
+    """Mapped or renamed reasoning still reaches the encoder as ``reasoning_content``."""
+    strategy = load(tokenizer, _cfg(), ds_cfg)
+    if key is None:
+        turns = [
+            {"from": "user", "value": "Hi"},
+            {"from": "assistant", "value": "Hello", "reasoning_content": "greet"},
+        ]
+    else:
+        turns = [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello", key: "greet"},
+        ]
+    strategy.tokenize_prompt({"messages": turns})
+    messages, _, _ = _FakeQwen4ChatEncoder.calls[0]
+    assert messages[1]["reasoning_content"] == "greet"
+
+
+def test_kd_loader_refuses_a_chat_encoder(tokenizer):
+    from axolotl.integrations.kd.chat_template import load as kd_load
+
+    with pytest.raises(ValueError, match="Qwen4ChatEncoder"):
+        kd_load(tokenizer, _cfg(kd_temperature=1.0), {"path": "x", "type": "x"})
+
+
 def test_warns_on_settings_the_encoder_decides(tokenizer, monkeypatch):
     from axolotl.prompt_strategies import chat_template
 
