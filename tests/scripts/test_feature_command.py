@@ -1,5 +1,6 @@
 """Exercise whole-suite selection with real worker processes on CPU."""
 
+import importlib
 import json
 import os
 import subprocess
@@ -146,44 +147,51 @@ def test_workflows_publish_separate_baselines_and_refresh_explicitly():
     )
 
 
-def test_distributed_manifest_audit_and_partition():
-    manifest = json.loads((ROOT / "cicd/feature_suites.json").read_text())
-    suites = manifest["distributed"]
-    for spec in suites.values():
-        actual = set()
-        for path in spec["paths"]:
-            entry = ROOT / path
-            candidates = (
-                (
-                    p
-                    for p in entry.rglob("*.py")
-                    if p.match("test_*.py") or p.match("*_test.py")
-                )
-                if entry.is_dir()
-                else [entry]
-            )
-            actual.update(
-                p.relative_to(ROOT).as_posix()
-                for p in candidates
-                if not any(
-                    p.relative_to(ROOT).as_posix().startswith(exclude)
-                    for exclude in spec["exclude"]
-                )
-            )
-        assert sorted(actual) == spec["audited_tests"]
-        assert set(spec["features"]) <= manifest["features"].keys()
-    groups = [
-        "multigpu-cce",
-        "multigpu-general",
-        "multigpu-solo",
-        "multigpu-solo-rl",
-        "multigpu-patched",
-    ]
-    assigned = [path for group in groups for path in suites[group]["audited_tests"]]
-    expected = {
-        p.relative_to(ROOT).as_posix()
-        for p in (ROOT / "tests/e2e/multigpu").rglob("*.py")
-        if p.match("test_*.py") or p.match("*_test.py")
+def load_checker(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "cicd"))
+    return importlib.import_module("check_feature_suites")
+
+
+def test_distributed_manifest_audit_and_partition(monkeypatch):
+    errors = load_checker(monkeypatch).check(ROOT)
+    assert not errors, "\n".join(errors)
+
+
+def test_distributed_manifest_audit_names_each_edit(monkeypatch, tmp_path):
+    checker = load_checker(monkeypatch)
+    monkeypatch.setattr(checker, "LANE_SUITES", ("general",))
+    tests = tmp_path / "tests/e2e/multigpu"
+    (tests / "solo").mkdir(parents=True)
+    for name in ("test_a.py", "test_c.py"):
+        (tests / name).touch()
+    manifest = {
+        "features": {},
+        "distributed": {
+            "general": {
+                "paths": ["tests/e2e/multigpu/"],
+                "exclude": ["tests/e2e/multigpu/solo/"],
+                "features": [],
+                "audited_tests": [
+                    "tests/e2e/multigpu/test_a.py",
+                    "tests/e2e/multigpu/test_c.py",
+                ],
+            }
+        },
     }
-    assert set(assigned) == expected
-    assert len(assigned) == len(expected)
+    text = json.dumps(manifest, indent=2)
+    (tmp_path / "cicd").mkdir()
+    (tmp_path / "cicd/feature_suites.json").write_text(text)
+    assert checker.check(tmp_path) == []
+
+    (tests / "test_a.py").unlink()
+    (tests / "test_d.py").touch()
+    (tests / "solo/test_s.py").touch()
+    audit, lane = checker.check(tmp_path)
+    line = text.splitlines().index('        "tests/e2e/multigpu/test_a.py",') + 1
+    assert "suite 'general'" in audit
+    assert audit.splitlines()[1:] == [
+        f'  remove line {line}: "tests/e2e/multigpu/test_a.py",',
+        f'  add after line {line + 1}: "tests/e2e/multigpu/test_d.py"',
+        f"  add a comma to the end of line {line + 1}",
+    ]
+    assert lane.startswith("tests/e2e/multigpu/solo/test_s.py: no multi-GPU lane")
