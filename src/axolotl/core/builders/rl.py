@@ -238,6 +238,21 @@ class HFRLTrainerBuilder(TrainerBuilderBase):
             if blocklist_key in training_args_kwargs:
                 del training_args_kwargs[blocklist_key]
 
+        if self.cfg.rl in {
+            RLType.GRPO,
+            RLType.GDPO,
+            RLType.KTO,
+            RLType.EBFT,
+        } and any(
+            field.name == "model_init_kwargs"
+            for field in dataclasses.fields(training_args_cls)
+        ):
+            # TRL builds reference and reward models with from_pretrained, which
+            # kernelizes unless told otherwise
+            training_args_kwargs.setdefault(
+                "model_init_kwargs", {"use_kernels": bool(self.cfg.use_kernels)}
+            )
+
         plugin_manager = PluginManager.get_instance()
         plugin_training_args = plugin_manager.get_training_args(self.cfg)
         if plugin_training_args:

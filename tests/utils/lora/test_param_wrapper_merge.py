@@ -300,7 +300,9 @@ def test_real_moe_checkpoint_merge_matches_peft(tmp_path):
     merge_lora_sharded_efficient(
         tmp_path / "base", tmp_path / "adapter", tmp_path / "merged"
     )
-    merged = Qwen3MoeForCausalLM.from_pretrained(tmp_path / "merged").eval()
+    merged = Qwen3MoeForCausalLM.from_pretrained(
+        tmp_path / "merged", use_kernels=False
+    ).eval()
     for name, tensor in reference.state_dict().items():
         torch.testing.assert_close(merged.state_dict()[name], tensor, rtol=0, atol=1e-6)
     tokens = torch.arange(8).reshape(1, 8)

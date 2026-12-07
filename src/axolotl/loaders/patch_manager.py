@@ -137,6 +137,12 @@ class PatchManager:
 
     def apply_pre_model_load_patches(self):
         """Apply pre-model load patches based on config."""
+        from axolotl.integrations.kernels.plugin import _fix_sonicmoe_hub_version
+        from axolotl.monkeypatch.kernels_sigstore import patch_sigstore_trust_lock
+
+        patch_sigstore_trust_lock()
+        # `experts_implementation: sonicmoe` loads the kernel without the kernels plugin
+        _fix_sonicmoe_hub_version()
         self._deactivate_hf_async_load()
         self._apply_parallel_weight_conversion()
         self._apply_torchao_patches()

@@ -251,7 +251,7 @@ def test_sweep_time_and_call_args_feed_a_pasteable_profile(quack, tmp_path):
     assert len(fresh.benched) == len(GRID)
 
 
-def test_measured_winners_seed_only_stringified_keys(quack, tmp_path):
+def test_measured_winners_seed_stringified_and_raw_keys(quack, tmp_path):
     tuner = quack.tuner
     autotune_cache.install_timing_capture()
     winner = _call(tuner, 131072)
@@ -261,12 +261,9 @@ def test_measured_winners_seed_only_stringified_keys(quack, tmp_path):
     fresh = type(tuner)("gemm_gated_tuned", quack.module.__name__, _sweep)
     quack.module.gemm_gated_tuned = fresh
     applied = autotune_cache.load_quack_cache(autotune_cache.quack_cache_path(path))
-    if quack.vendored:
-        assert applied == 1
-        assert _call(fresh, 131072) == winner
-        assert fresh.benched == []
-    else:
-        assert applied == 0
+    assert applied == 1
+    assert _call(fresh, 131072) == winner
+    assert fresh.benched == []
 
 
 def test_report_reads_quack_disk_cache(tmp_path):

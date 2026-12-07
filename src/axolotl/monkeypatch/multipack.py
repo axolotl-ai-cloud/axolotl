@@ -93,7 +93,9 @@ def patch_remote(model_name):
     model_config = AutoConfig.from_pretrained(model_name, trust_remote_code=True)
     # we need to load the model here in order for modeling_* to be available
     with init_empty_weights():
-        AutoModelForCausalLM.from_pretrained(model_name, trust_remote_code=True)
+        AutoModelForCausalLM.from_pretrained(
+            model_name, trust_remote_code=True, use_kernels=False
+        )
     parts = model_config.__class__.__module__.split(".")
     parts[-1] = parts[-1].replace("configuration_", "modeling_", 1)
     module_name = ".".join(parts)

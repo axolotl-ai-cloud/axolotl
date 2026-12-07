@@ -358,7 +358,9 @@ def test_end_to_end_from_pretrained_load():
         json.dump(cfg_dict, open(os.path.join(d, "config.json"), "w"))
 
         register_gemma4_nvfp4_converters()
-        loaded = Gemma4TextModel.from_pretrained(d, dtype=torch.bfloat16).to(DEV)
+        loaded = Gemma4TextModel.from_pretrained(
+            d, dtype=torch.bfloat16, use_kernels=False
+        ).to(DEV)
         ex = loaded.layers[0].experts
 
         assert is_nvfp4_param(ex.gate_up_proj)

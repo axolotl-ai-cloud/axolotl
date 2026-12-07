@@ -123,9 +123,9 @@ def _make_base(path):
 
 def _model_with_lora(base, device):
     torch.manual_seed(19)
-    model = AutoModelForCausalLM.from_pretrained(base, torch_dtype=torch.bfloat16).to(
-        device
-    )
+    model = AutoModelForCausalLM.from_pretrained(
+        base, torch_dtype=torch.bfloat16, use_kernels=False
+    ).to(device)
     model = get_peft_model(
         model,
         LoraConfig(r=2, lora_alpha=2, lora_dropout=0.0, target_modules=["q_proj"]),
@@ -466,7 +466,7 @@ def main():
             merged = root / "merged"
             merge_lora_sharded_efficient(base, export, merged, device="cpu")
             merged_model = AutoModelForCausalLM.from_pretrained(
-                merged, torch_dtype=torch.bfloat16
+                merged, torch_dtype=torch.bfloat16, use_kernels=False
             ).to(torch.device("cuda", local_rank))
             merged_model.eval()
             actual_weight = merged_model.model.layers[0].self_attn.q_proj.weight

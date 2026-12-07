@@ -467,6 +467,7 @@ class AxolotlStridedEBFTTrainer(
                 feature_model_name,
                 torch_dtype=torch.bfloat16,
                 attn_implementation="eager",
+                use_kernels=False,
             )
             self._feature_device = torch.device(f"{device_type}:{actor_gpu}")
             self.feature_network.to(device=self._feature_device)

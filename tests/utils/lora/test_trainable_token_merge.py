@@ -114,7 +114,9 @@ def test_sharded_trainable_token_rows_match_peft_merge_and_preserve_other_rows(
         merged["model.embed_tokens.weight"][3],
         base_state["model.embed_tokens.weight"][3],
     )
-    reloaded = type(expected).from_pretrained(tmp_path / "merged").eval()
+    reloaded = (
+        type(expected).from_pretrained(tmp_path / "merged", use_kernels=False).eval()
+    )
     with torch.no_grad():
         inputs = torch.tensor([[3, 12, 5, 2]])
         torch.testing.assert_close(reloaded(inputs).logits, expected(inputs).logits)

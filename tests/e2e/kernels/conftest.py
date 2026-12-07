@@ -15,13 +15,17 @@ def sonicmoe_setup():
         load_sonicmoe_kernel,
     )
 
-    from axolotl.integrations.kernels.plugin import _check_sonicmoe_gpu_compat
+    from axolotl.integrations.kernels.plugin import (
+        _check_sonicmoe_gpu_compat,
+        _fix_sonicmoe_hub_version,
+    )
     from axolotl.integrations.kernels.quack_autotune_policy import (
         install_quack_key_policy,
     )
 
     if not is_sonicmoe_loadable():
         pytest.skip("sonic-moe kernel not loadable")
+    _fix_sonicmoe_hub_version()
     _check_sonicmoe_gpu_compat()
     load_sonicmoe_kernel()
     install_quack_key_policy("pow2", tune=False)
