@@ -8,6 +8,7 @@ from axolotl.loaders.patch_manager import PatchManager
 from axolotl.monkeypatch.models.recurrent_support import (
     PACKING_PATCHED,
     PACKING_UNSUPPORTED,
+    QSA_MODEL_TYPES,
     trains_on_packed_rows,
     validate_recurrent_model_config,
 )
@@ -102,10 +103,20 @@ def test_async_grpo_rejected_for_unpatched_recurrent_models(model_type):
         validate_recurrent_model_config(_async_cfg(model_type))
 
 
-@pytest.mark.parametrize("model_type", sorted(PACKING_PATCHED))
+@pytest.mark.parametrize("model_type", sorted(PACKING_PATCHED - QSA_MODEL_TYPES))
 def test_async_grpo_allowed_for_patched_recurrent_models(model_type):
     validate_recurrent_model_config(
         _async_cfg(model_type), _model_config(["linear_attention", "full_attention"])
+    )
+
+
+@pytest.mark.parametrize("model_type", sorted(QSA_MODEL_TYPES))
+def test_async_grpo_rejected_for_qsa_models(model_type):
+    with pytest.raises(ValueError, match="QSA top-k selection"):
+        validate_recurrent_model_config(_async_cfg(model_type))
+    validate_recurrent_model_config(_cfg(model_type, sample_packing=True))
+    validate_recurrent_model_config(
+        _cfg(model_type, rl="grpo", trl={"async_prefetch": False})
     )
 
 
