@@ -253,6 +253,27 @@ NON_REENTRANT_MODEL_TYPES = {
 }
 
 
+_GEMMA4_MODEL_TYPES = ("gemma4", "gemma4_text", "gemma4_unified", "gemma4_unified_text")
+
+
+def _validate_gemma4_flash_attention(cfg) -> None:
+    """Gemma 4's global layers have head_dim 512, past flash attention's 256 limit."""
+    from transformers.utils.generic import is_flash_attention_requested
+
+    if (
+        cfg.model_config_type in _GEMMA4_MODEL_TYPES
+        and is_flash_attention_requested(
+            requested_attention_implementation=cfg.attn_implementation
+        )
+        and not cfg.gemma4_hybrid_attn_impl
+    ):
+        raise ValueError(
+            "Gemma 4's global attention layers use head_dim 512, which flash attention does "
+            "not support. Set `gemma4_hybrid_attn_impl: true` to run flash attention on the "
+            "sliding-window layers and sdpa on the global ones."
+        )
+
+
 def resolve_reentrant(cfg):
     """Settle `activation_checkpointing.reentrant` for transformers' checkpointing."""
     if not hf_checkpointing_enabled(cfg):
@@ -469,6 +490,7 @@ def normalize_config(cfg):
     from axolotl.monkeypatch.multipack import validate_cu_seq_lens_packing
 
     validate_cu_seq_lens_packing(cfg)
+    _validate_gemma4_flash_attention(cfg)
 
     # figure out if the model is llama
     cfg.is_llama_derived_model = (
