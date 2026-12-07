@@ -5,7 +5,9 @@ trust_remote_code: true
 
 rl: grpo
 
-# `axolotl vllm-serve` reads this section; the bf16 weights (~106 GiB) need two 96 GB GPUs
+# experimental, not yet run end to end (see README)
+# `axolotl vllm-serve` reads this section; vLLM keeps the n-gram table in host RAM and the
+# second GPU leaves room for the KV cache
 vllm:
   host: 0.0.0.0
   port: 8000
@@ -28,10 +30,6 @@ trl:
   temperature: 1.0
   reward_funcs:
     - rewards.accuracy_reward
-    - rewards.format_reward
-  reward_weights:
-    - 1.0
-    - 0.5
 
 datasets:
   - path: openai/gsm8k

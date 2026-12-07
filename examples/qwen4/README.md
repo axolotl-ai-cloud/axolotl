@@ -26,11 +26,11 @@ This guide shows how to fine-tune it with Axolotl with multi-turn conversations 
 
 Let us know how it goes. Happy finetuning! 🚀
 
-### Async GRPO
+### Async GRPO (experimental)
 
-Async GRPO (`trl.async_prefetch: true`) packs each rollout as its own sequence, and Axolotl swaps TRL's tree attention for its own on Qwen4: TRL's kernel ignores the indexer's top-k picks, so the QSA layers would train as dense attention. Rollouts come from vLLM, which supports Qwen4-MoE from [vllm-project/vllm#71659](https://github.com/vllm-project/vllm/pull/71659) onward (after v0.34.0), so install a vLLM build that includes it.
+This path has not been run end to end yet. Async GRPO (`trl.async_prefetch: true`) packs each rollout as its own sequence, and Axolotl swaps TRL's tree attention for its own on Qwen4: TRL's kernel ignores the indexer's top-k picks, so the QSA layers would train as dense attention. Rollouts come from vLLM, which supports Qwen4-MoE from [vllm-project/vllm#71659](https://github.com/vllm-project/vllm/pull/71659) onward (after v0.34.0), so install a vLLM build that includes it.
 
-1. Create `rewards.py` in your working directory with the GSM8K reward functions from the [GRPO guide](https://docs.axolotl.ai/docs/grpo.html).
+1. Create `rewards.py` in your working directory with the GSM8K `accuracy_reward` and `prompt_transform` from the [GRPO guide](https://docs.axolotl.ai/docs/grpo.html). Skip its `format_reward`: it looks for `<think>` in the completion, which Qwen4's generation prompt already holds.
 
 2. Start vLLM and train:
 
@@ -40,7 +40,7 @@ Async GRPO (`trl.async_prefetch: true`) packs each rollout as its own sequence, 
     CUDA_VISIBLE_DEVICES=2 axolotl train examples/qwen4/35b-a3b-moe-grpo-async.yaml
     ```
 
-This config has not been run end to end yet. The LoRA targets leave out the routed experts, which vLLM's LoRA support for Qwen4 does not cover yet.
+vLLM keeps the n-gram table in host RAM by default, so plan for ~80 GiB of host RAM between vLLM and the trainer. vLLM's LoRA support for Qwen4 is unverified; the LoRA targets leave out the routed experts.
 
 ### Gated DeltaNet Linear Attention
 
