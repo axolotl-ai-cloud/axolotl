@@ -28,6 +28,9 @@ trl:
   num_generations: 8
   max_completion_length: 2048
   temperature: 1.0
+  # Qwen4's remote tokenizer returns text unless asked for the token ids rollouts need
+  chat_template_kwargs:
+    tokenize: true
   reward_funcs:
     - rewards.accuracy_reward
 

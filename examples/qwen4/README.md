@@ -30,7 +30,7 @@ Let us know how it goes. Happy finetuning! 🚀
 
 This path has not been run end to end yet. Async GRPO (`trl.async_prefetch: true`) packs each rollout as its own sequence, and Axolotl swaps TRL's tree attention for its own on Qwen4: TRL's kernel ignores the indexer's top-k picks, so the QSA layers would train as dense attention. Rollouts come from vLLM, which supports Qwen4-MoE from [vllm-project/vllm#71659](https://github.com/vllm-project/vllm/pull/71659) onward (after v0.34.0), so install a vLLM build that includes it.
 
-1. Create `rewards.py` in your working directory with the GSM8K `accuracy_reward` and `prompt_transform` from the [GRPO guide](https://docs.axolotl.ai/docs/grpo.html). Skip its `format_reward`: it looks for `<think>` in the completion, which Qwen4's generation prompt already holds.
+1. Create `rewards.py` in your working directory with the GSM8K `accuracy_reward` and `prompt_transform` from the [GRPO guide](https://docs.axolotl.ai/docs/grpo.html). Skip its `format_reward`: it looks for `<think>` in the completion, which Qwen4's generation prompt already holds. Reward functions receive each completion as one decoded string, reasoning included.
 
 2. Start vLLM and train:
 
@@ -71,6 +71,7 @@ lora_target_modules:
 ### TIPS
 
 - Qwen4's tokenizer tokenizes and labels conversations with Qwen's own chat encoder, so `chat_template`, `roles_to_train`, `train_on_eos` and `train_on_inputs` are ignored for text datasets.
+- For datasets without reasoning, set `chat_template_kwargs: {reasoning_effort: "off"}` as the text example does. At the default "high", every assistant turn trains an empty think block.
 - `ple_cpu_offload: true` saves 38.1 GiB of VRAM by keeping the n-gram table in host RAM for some minor throughput tradeoff. The training process then uses ~41 GiB of host RAM.
 - 8-bit LoRA (`adapter: lora`, `load_in_8bit: true`) peaks at ~80 GiB with offload at `micro_batch_size: 1`.
 - Read more on how to load your own dataset at [docs](https://docs.axolotl.ai/docs/dataset_loading.html).

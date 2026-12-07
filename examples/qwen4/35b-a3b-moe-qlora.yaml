@@ -19,6 +19,10 @@ datasets:
   - path: fozziethebeat/alpaca_messages_2k_test
     type: chat_template
 
+# this dataset has no reasoning; "off" leaves the empty think block untrained
+chat_template_kwargs:
+  reasoning_effort: "off"
+
 dataset_prepared_path: last_run_prepared
 val_set_size: 0.1
 output_dir: ./outputs/lora-out
