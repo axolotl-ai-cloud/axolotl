@@ -168,6 +168,17 @@ def choose_device(cfg):
         cfg.device_map = None
 
 
+def _is_native_bf16_gpu_available() -> bool:
+    if not is_torch_bf16_gpu_available():
+        return False
+    if torch.cuda.is_available():
+        try:
+            return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+        except TypeError:
+            return torch.cuda.get_device_capability()[0] >= 8
+    return True
+
+
 def resolve_dtype(cfg):
     if cfg.float32 and cfg.bf16 == "auto" and not cfg.fp16:
         # AMP stays explicit with FP32 weights: `bf16: auto` does not turn autocast on
@@ -175,7 +186,7 @@ def resolve_dtype(cfg):
     if (
         not cfg.fp16 and cfg.bf16 == "auto" and not cfg.use_ray
     ):  # if we use ray we want to defer this check to the worker node
-        if is_torch_bf16_gpu_available():
+        if _is_native_bf16_gpu_available():
             LOG.debug("bf16 support detected, enabling for this configuration.")
             cfg.bf16 = True
         else:
