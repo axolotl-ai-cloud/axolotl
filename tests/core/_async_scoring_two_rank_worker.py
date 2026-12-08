@@ -13,6 +13,9 @@ and truncation then give, in order:
 
 Unequal completion lengths and a scoring budget below a row's sequences make the
 ranks run feature forwards over chunks of different sizes, padded to one count.
+
+TRL packs rows by token budget only, so ``token_budget`` is the largest one sample
+needs: completions long enough that no two samples fit under it keep one per row.
 """
 
 import itertools
@@ -26,6 +29,7 @@ from async_test_utils import (
     StubTransfer,
     StubWorker,
     reference_tree_attention,
+    row_budget,
     stub_trl,
 )
 from datasets import Dataset
@@ -57,7 +61,7 @@ def samples(tokenizer, rows):
     calls = itertools.count()
 
     async def sample(prompt_ids, max_tokens):
-        ids = rng.integers(100, 1000, size=rng.integers(3, 9)).tolist()
+        ids = rng.integers(100, 1000, size=rng.integers(10, 15)).tolist()
         if next(calls) != TRUNCATED_CALL:
             ids.append(tokenizer.eos_token_id)
         return ids, [-1.0] * len(ids)
@@ -68,6 +72,13 @@ def samples(tokenizer, rows):
         for group_id, row in enumerate((rows * 3)[:10])
         for s in run_group(loop, group_id, row, sample, 3)
     ]
+
+
+def one_sample_per_row(rollouts) -> int:
+    budget = max(row_budget([sample], 1) for sample in rollouts)
+    pairs = itertools.combinations(rollouts, 2)
+    assert all(row_budget(list(pair), 2) > budget for pair in pairs), budget
+    return budget
 
 
 def scripted_rewards():
@@ -125,7 +136,7 @@ def main(output_dir):
         learning_rate=1e-3,
         bf16=False,
         use_cpu=True,
-        token_budget=64,
+        token_budget=one_sample_per_row(rollouts),
         scoring_token_budget=12,
         mask_truncated_completions=True,
         report_to=[],
