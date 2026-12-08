@@ -10,10 +10,10 @@ Thanks to the Cohere team for providing early access ahead of the release.
 
 ## Getting Started
 
-1. Install Axolotl with the `audio` extra:
+1. Install Axolotl from main following the [installation guide](https://docs.axolotl.ai/docs/installation.html#sec-edge-build), with the `audio` extra:
 
     ```bash
-    uv pip install 'axolotl[audio]'
+    uv pip install -e '.[audio]'
     ```
 
 2. Run one of the examples:
