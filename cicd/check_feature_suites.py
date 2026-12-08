@@ -48,18 +48,23 @@ def selected(root: Path, spec: dict) -> tuple[list[str], list[str]]:
 def entry_lines(text: str, suite: str) -> dict[str, int] | None:
     """Map each audited_tests entry of a distributed suite to its 1-based line."""
     lines = text.splitlines()
-    patterns = [
-        r'\s*"distributed"\s*:',
-        rf"\s*{re.escape(json.dumps(suite))}\s*:",
-        r'\s*"audited_tests"\s*:\s*\[\s*$',
-    ]
-    index = 0
-    for pattern in patterns:
-        index = next(
-            (i for i in range(index, len(lines)) if re.match(pattern, lines[i])), -1
+    start = 0
+    for pattern in (r'\s*"distributed"\s*:', rf"\s*{re.escape(json.dumps(suite))}\s*:"):
+        start = next(
+            (i for i in range(start, len(lines)) if re.match(pattern, lines[i])), -1
         )
-        if index < 0:
+        if start < 0:
             return None
+    indent = len(lines[start]) - len(lines[start].lstrip())
+    for index in range(start + 1, len(lines)):
+        line = lines[index]
+        # Back at the suite key's indent means its object closed without a multiline list.
+        if line.strip() and len(line) - len(line.lstrip()) <= indent:
+            return None
+        if re.match(r'\s*"audited_tests"\s*:\s*\[\s*$', line):
+            break
+    else:
+        return None
     entries = {"[": index + 1}
     for number in range(index + 1, len(lines)):
         match = re.fullmatch(r'\s*("(?:[^"\\]|\\.)*"),?\s*', lines[number])
@@ -99,12 +104,11 @@ def audit_suite(name: str, spec: dict, actual: list[str], text: str) -> str | No
         anchor = lines.get(max(before) if before else "[")
         where = f" after line {anchor}" if anchor else ""
         report.append(f"  add{where}: {entry(path, path == actual[-1])}")
-    if actual and audited:
-        last, previous = actual[-1], actual[-2] if len(actual) > 1 else None
-        if last in add and previous == audited[-1] and previous in lines:
-            report.append(f"  add a comma to the end of line {lines[previous]}")
-        elif last not in add and last != audited[-1] and last in lines:
-            report.append(f"  drop the comma from the end of line {lines[last]}")
+    if actual and audited and actual[-1] != audited[-1]:
+        if audited[-1] in kept and audited[-1] in lines:
+            report.append(f"  add a comma to the end of line {lines[audited[-1]]}")
+        if actual[-1] in kept and actual[-1] in lines:
+            report.append(f"  drop the comma from the end of line {lines[actual[-1]]}")
     return "\n".join(report)
 
 

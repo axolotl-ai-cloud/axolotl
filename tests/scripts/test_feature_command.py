@@ -195,3 +195,33 @@ def test_distributed_manifest_audit_names_each_edit(monkeypatch, tmp_path):
         f"  add a comma to the end of line {line + 1}",
     ]
     assert lane.startswith("tests/e2e/multigpu/solo/test_s.py: no multi-GPU lane")
+
+
+def test_distributed_manifest_audit_edits_stay_in_suite(monkeypatch, tmp_path):
+    checker = load_checker(monkeypatch)
+    monkeypatch.setattr(checker, "LANE_SUITES", ("general",))
+    for name in ("x/test_e.py", *(f"tests/e2e/multigpu/test_{c}.py" for c in "abc")):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).touch()
+
+    def suite(path, tests):
+        return {"paths": [path], "exclude": [], "features": [], "audited_tests": tests}
+
+    manifest = {
+        "features": {},
+        "distributed": {
+            "empty": suite("x/", []),
+            "general": suite("tests/e2e/multigpu/", ["tests/e2e/multigpu/test_a.py"]),
+        },
+    }
+    text = json.dumps(manifest, indent=2)
+    (tmp_path / "cicd").mkdir()
+    (tmp_path / "cicd/feature_suites.json").write_text(text)
+    empty, general = checker.check(tmp_path)
+    assert empty.splitlines()[1:] == ['  add: "x/test_e.py"']
+    line = text.splitlines().index('        "tests/e2e/multigpu/test_a.py"') + 1
+    assert general.splitlines()[1:] == [
+        f'  add after line {line}: "tests/e2e/multigpu/test_b.py",',
+        f'  add after line {line}: "tests/e2e/multigpu/test_c.py"',
+        f"  add a comma to the end of line {line}",
+    ]
