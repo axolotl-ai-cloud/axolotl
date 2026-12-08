@@ -239,25 +239,8 @@ class AxolotlTrainer(
         return epochs, steps
 
     def _run_epoch(self, model, epoch, train_dataloader, **kwargs):
+        samplers = self._set_sampler_epoch(train_dataloader, epoch)
         if getattr(self.args, "balance_labels", False) and not self.args.pretraining:
-            # Resume's SkipBatchSampler hides samplers from Accelerate's epoch forwarding.
-            pending = [train_dataloader]
-            visited = set()
-            samplers = []
-            while pending:
-                current = pending.pop()
-                if id(current) in visited:
-                    continue
-                visited.add(id(current))
-                if isinstance(
-                    current, (MultipackBatchSampler, LabelBalancedRandomSampler)
-                ):
-                    current.set_epoch(epoch)
-                    samplers.append(current)
-                for attribute in ("batch_sampler", "sampler"):
-                    child = getattr(current, attribute, None)
-                    if child is not None:
-                        pending.append(child)
             if "steps_in_epoch" in kwargs:
                 self._balanced_sampler_state = {
                     "version": 1,
@@ -320,6 +303,27 @@ class AxolotlTrainer(
         return super()._run_epoch(
             model=model, epoch=epoch, train_dataloader=train_dataloader, **kwargs
         )
+
+    @staticmethod
+    def _set_sampler_epoch(train_dataloader, epoch):
+        # Transformers forwards the epoch one wrapper deep, missing these behind resume's
+        # SkipBatchSampler + BatchSamplerShard, so they would replay a stale cached plan.
+        pending = [train_dataloader]
+        visited = set()
+        samplers = []
+        while pending:
+            current = pending.pop()
+            if id(current) in visited:
+                continue
+            visited.add(id(current))
+            if isinstance(current, (MultipackBatchSampler, LabelBalancedRandomSampler)):
+                current.set_epoch(epoch)
+                samplers.append(current)
+            for attribute in ("batch_sampler", "sampler"):
+                child = getattr(current, attribute, None)
+                if child is not None:
+                    pending.append(child)
+        return samplers
 
     @staticmethod
     def _balanced_sampler_settings(sampler):
