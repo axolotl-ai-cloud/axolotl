@@ -278,6 +278,9 @@ def _build_ep(dtype, rank, adapter, *, gradient_checkpointing):
         expert_parallel_backend="torch",
         use_scattermoe=True,
         activation_checkpointing={"enabled": gradient_checkpointing},
+        # the layout plan accepts EP only under FSDP2; at EP == world size the
+        # experts get no FSDP split, and this harness syncs the dense grads itself
+        fsdp_config={"fsdp_version": 2},
     )
     plugin = ExpertParallelPlugin()
     plugin.pre_model_load(cfg)
