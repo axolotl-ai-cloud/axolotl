@@ -340,6 +340,53 @@ def test_patched_create_causal_mask_returns_4d_for_real_config(
     assert cfg._attn_implementation == "flash_attention_2"
 
 
+@pytest.mark.parametrize("has_image", [False, True])
+def test_vision_sliding_mask_on_flash_drops_overlays(restore_gemma4_module, has_image):
+    """transformers 5.27 raises when flash gets mask overlays; the vision path's
+    sliding mask must come back as the plain FA2 padding mask instead."""
+    import torch
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+
+    from axolotl.monkeypatch.gemma4_hybrid_mask import patch_gemma4_hybrid_mask
+
+    patch_gemma4_hybrid_mask()
+    modeling_gemma4 = restore_gemma4_module
+
+    cfg = Gemma4TextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=32,
+        layer_types=["sliding_attention", "full_attention"],
+        sliding_window=4,
+        use_bidirectional_attention="vision",
+    )
+    cfg._attn_implementation = "flash_attention_2"
+
+    B, S = 1, 12
+    mm_token_type_ids = torch.zeros(B, S, dtype=torch.long)
+    if has_image:
+        mm_token_type_ids[0, 1:4] = 1
+    attention_mask = torch.ones(B, S, dtype=torch.long)
+    attention_mask[0, :2] = 0
+    masks = modeling_gemma4.create_masks_for_vision_model(
+        cfg,
+        torch.zeros(B, S, cfg.hidden_size),
+        attention_mask,
+        None,
+        torch.arange(S)[None],
+        block_sequence_ids=modeling_gemma4.get_block_sequence_ids_for_mask(
+            mm_token_type_ids, torch.device("cpu")
+        ),
+    )
+
+    assert masks["full_attention"].dim() == 4
+    assert torch.equal(masks["sliding_attention"].long(), attention_mask)
+    assert cfg._attn_implementation == "flash_attention_2"
+
+
 @pytest.fixture
 def restore_gemma4_hybrid_mask_both():
     """Snapshot ``create_causal_mask`` in BOTH the gemma4 and gemma4_unified
