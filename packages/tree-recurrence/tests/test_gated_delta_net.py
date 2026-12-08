@@ -11,7 +11,7 @@ import pytest
 import torch
 from tree_recurrence import Policy, install, reference, uninstall
 from tree_recurrence._hooks import hook_of
-from tree_recurrence.integrations import transformers as integration
+from tree_recurrence.integrations import _trl_compat, transformers as integration
 from tree_testing import assert_tree_matches_alone, branching_sequences
 
 transformers = pytest.importorskip("transformers")
@@ -174,15 +174,34 @@ def test_a_replaced_instance_forward_is_refused():
     assert support.mode == "none" and "replaced" in support.reason
 
 
-@pytest.fixture
-def fake_trl(monkeypatch):
-    """A stand-in for TRL's packing module with huggingface/trl#7686's
-    ``patch_tree_gdn``, which wraps a module's functions once per module."""
-    packing = types.ModuleType(integration.TRL_PACKING)
+# TRL 1.19: patch_tree_recurrent(model, layer_type) in trl.trainer.async_grpo_trainer;
+# TRL 1.18: patch_tree_gdn(model) there; TRL 1.17: in trl.experimental.async_grpo.packing
+TRL_LAYOUTS = {
+    "trl-1.19": (_trl_compat.TRAINER, "patch_tree_recurrent"),
+    "trl-1.18": (_trl_compat.TRAINER, "patch_tree_gdn"),
+    "trl-1.17": (_trl_compat.EXPERIMENTAL_PACKING, "patch_tree_gdn"),
+}
+
+
+def _only_fake_trl(monkeypatch, module_name):
+    """Stand ``module_name`` in for TRL, with the real modules out of the way."""
+    packing = types.ModuleType(module_name)
+    for name in _trl_compat.PACKING_MODULES:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setitem(sys.modules, module_name, packing)
+    return packing
+
+
+@pytest.fixture(params=sorted(TRL_LAYOUTS))
+def fake_trl(request, monkeypatch):
+    """A stand-in for TRL's tree patch, which wraps a module's functions once per
+    module, in either TRL layout. ``patch(model)`` calls it."""
+    module_name, patch_name = TRL_LAYOUTS[request.param]
+    packing = _only_fake_trl(monkeypatch, module_name)
     packing._PATCHED = set()
     packing.calls = 0
 
-    def patch_tree_gdn(model):
+    def patch_tree(model):
         packing.calls += 1
         module = sys.modules[type(model).__module__]
         if module in packing._PATCHED:
@@ -195,9 +214,19 @@ def fake_trl(monkeypatch):
         packing._PATCHED.add(module)
         return True
 
-    patch_tree_gdn.__module__ = integration.TRL_PACKING
-    packing.patch_tree_gdn = patch_tree_gdn
-    monkeypatch.setitem(sys.modules, integration.TRL_PACKING, packing)
+    if patch_name == "patch_tree_recurrent":
+
+        def patch(model, layer_type):
+            assert layer_type == "linear_attention"
+            return patch_tree(model)
+
+        packing.patch = lambda model: patch(model, "linear_attention")
+    else:
+        patch = patch_tree
+        packing.patch = patch
+    patch.__module__ = module_name
+    packing.patch_name = patch_name
+    setattr(packing, patch_name, patch)
     originals = {name: getattr(modeling, name) for name in GDN_FUNCTIONS}
     yield packing
     for name, original in originals.items():
@@ -206,7 +235,7 @@ def fake_trl(monkeypatch):
 
 def test_a_module_trl_patched_is_left_to_trl(fake_trl):
     model = qwen3_5()
-    fake_trl.patch_tree_gdn(model)
+    fake_trl.patch(model)
     support = install(model)
     assert support.mode == "tree"
     assert support.owners == {"Qwen3_5GatedDeltaNet": "trl"}
@@ -217,7 +246,7 @@ def test_trl_does_not_patch_a_module_patched_here(fake_trl):
     model = qwen3_5()
     install(model)
     assert modeling in fake_trl._PATCHED
-    assert fake_trl.patch_tree_gdn(model)
+    assert fake_trl.patch(model)
     assert hook_of(modeling, "torch_chunk_gated_delta_rule") is not None
     uninstall(model)
     assert modeling not in fake_trl._PATCHED
@@ -233,14 +262,14 @@ def test_trl_backend(fake_trl):
 
 
 def test_trl_backend_without_triton(fake_trl, monkeypatch, caplog):
-    """TRL 1.17's kernels import Triton when patching: without it, ours stay on."""
+    """TRL's kernels import Triton when patching: without it, ours stay on."""
     model = qwen3_5()
     install(model)
 
-    def patch_tree_gdn(model):
+    def patch(*args):
         raise ModuleNotFoundError("No module named 'triton'")
 
-    monkeypatch.setattr(fake_trl, "patch_tree_gdn", patch_tree_gdn)
+    monkeypatch.setattr(fake_trl, fake_trl.patch_name, patch)
     support = install(model, backends={"gated_delta_net": "trl"})
     assert support.owners == {"Qwen3_5GatedDeltaNet": "tree_recurrence"}
     assert hook_of(modeling, "torch_chunk_gated_delta_rule") is not None
@@ -249,12 +278,12 @@ def test_trl_backend_without_triton(fake_trl, monkeypatch, caplog):
     assert_tree_matches_alone(model, branching_sequences())
 
 
-def test_trl_backend_without_trl_support(monkeypatch, caplog):
-    packing = types.ModuleType(integration.TRL_PACKING)  # TRL 1.16: no patch_tree_gdn
-    monkeypatch.setitem(sys.modules, integration.TRL_PACKING, packing)
+@pytest.mark.parametrize("module_name", sorted(_trl_compat.PACKING_MODULES))
+def test_trl_backend_without_trl_support(monkeypatch, caplog, module_name):
+    _only_fake_trl(monkeypatch, module_name)  # no tree patch
     support = install(qwen3_5(), backends={"gated_delta_net": "trl"})
     assert support.owners == {"Qwen3_5GatedDeltaNet": "tree_recurrence"}
-    assert "patch_tree_gdn" in caplog.text
+    assert "TRL's tree patch" in caplog.text
 
 
 def test_unknown_backend():

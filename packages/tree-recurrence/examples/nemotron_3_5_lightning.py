@@ -50,12 +50,17 @@ def main() -> None:
     from datasets import load_dataset
     from peft import LoraConfig
     from tree_recurrence.integrations.trl import guarded_flops, tree_recurrent_models
-    from trl.experimental.async_grpo import (
-        AsyncGRPOConfig,
-        AsyncGRPOTrainer,
-        async_grpo_trainer,
-    )
     from trl.rewards import accuracy_reward
+
+    try:  # TRL 1.18+
+        from trl import AsyncGRPOConfig, AsyncGRPOTrainer
+        from trl.trainer import async_grpo_trainer
+    except ImportError:  # TRL 1.17
+        from trl.experimental.async_grpo import (
+            AsyncGRPOConfig,
+            AsyncGRPOTrainer,
+            async_grpo_trainer,
+        )
 
     parser = argparse.ArgumentParser(description="Async GRPO on Nemotron 3.5 Lightning")
     parser.add_argument("--model", default=MODEL)

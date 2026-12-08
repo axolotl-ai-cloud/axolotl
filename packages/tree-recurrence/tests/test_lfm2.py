@@ -8,7 +8,13 @@ import importlib
 import pytest
 import torch
 from tree_recurrence import install, uninstall
-from tree_testing import assert_tree_matches_alone, branching_sequences, pack
+from tree_testing import (
+    assert_tree_matches_alone,
+    branching_sequences,
+    pack,
+    patch_like_trl,
+    stand_in_trl,
+)
 
 pytest.importorskip("transformers")
 
@@ -91,6 +97,32 @@ def test_layer_forward_is_restored():
     assert not any("forward" in vars(m) for m in model.modules())
     uninstall(model)
     assert modeling.Lfm2DecoderLayer.forward is forward
+
+
+@pytest.mark.parametrize("model_type", list(FAMILIES))
+def test_a_module_trl_patched_is_left_to_trl(monkeypatch, model_type):
+    """TRL 1.19's patch_tree_recurrent took the module's causal_conv1d_fn first."""
+    modeling, model = build(model_type)
+    layer = getattr(modeling, f"{FAMILIES[model_type][0]}DecoderLayer")
+    forward = layer.forward
+    trl = stand_in_trl(monkeypatch)
+    patch_like_trl(monkeypatch, trl, modeling, ("causal_conv1d_fn",))
+    support = install(model)
+    assert support.mode == "tree", support.reason
+    assert set(support.owners.values()) == {"trl"}
+    assert layer.forward is forward
+    uninstall(model)
+    assert modeling in trl._PATCHED
+
+
+def test_a_module_patched_here_stays_here_with_trl_loaded(monkeypatch):
+    modeling, model = build("lfm2")
+    trl = stand_in_trl(monkeypatch)
+    assert install(model).owners == {"Lfm2ShortConv": "tree_recurrence"}
+    assert modeling in trl._PATCHED
+    assert install(model).owners == {"Lfm2ShortConv": "tree_recurrence"}
+    uninstall(model)
+    assert modeling not in trl._PATCHED
 
 
 def test_without_hooks_packed_samples_leak():

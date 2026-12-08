@@ -7,10 +7,14 @@ tree-packed samples as it scores them alone."""
 
 from __future__ import annotations
 
+import sys
+import types
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import torch
+from tree_recurrence.integrations import _trl_compat
 
 TREE_ATTENTION = "tree_reference"
 
@@ -268,3 +272,31 @@ def assert_tree_matches_alone(
             msg=lambda message, name=name: f"{name}: {message}",
         )
     return packed
+
+
+def stand_in_trl(monkeypatch) -> types.ModuleType:
+    """A stand-in for TRL 1.19's ``trl.trainer.async_grpo_trainer``, with its record
+    of patched modules, in place of any real TRL module."""
+    for name in _trl_compat.PACKING_MODULES:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    trainer: Any = types.ModuleType(_trl_compat.TRAINER)
+    trainer._PATCHED = set()
+    monkeypatch.setitem(sys.modules, _trl_compat.TRAINER, trainer)
+    return trainer
+
+
+def patch_like_trl(monkeypatch, trainer, modeling, names) -> None:
+    """Wrap ``names`` in ``modeling`` as TRL 1.19's ``patch_tree_recurrent`` does,
+    with a wrapper of TRL's module, and record the module as patched."""
+
+    def follow_tree(op):
+        def wrapper(*args, **kwargs):
+            return op(*args, **kwargs)
+
+        wrapper.__module__ = trainer.__name__
+        return wrapper
+
+    for name in names:
+        if hasattr(modeling, name):
+            monkeypatch.setattr(modeling, name, follow_tree(getattr(modeling, name)))
+    trainer._PATCHED.add(modeling)

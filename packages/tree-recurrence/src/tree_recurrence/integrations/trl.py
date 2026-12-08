@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Axolotl AI
 
-"""Tree packing with TRL's experimental ``AsyncGRPOTrainer``.
+"""Tree packing with TRL's ``AsyncGRPOTrainer`` (TRL 1.17 to 1.19).
 
 TRL packs each rank's samples into a prefix trie (``TreeRow``) and passes the model
 the ``tree_*`` kwargs the hooks read. Besides ``install``, a trainer needs:
@@ -10,15 +10,17 @@ the ``tree_*`` kwargs the hooks read. Besides ``install``, a trainer needs:
   constructor and right away refuses the recurrent layers it does not patch itself;
   while the trainer is built, this installs the hooks on the model TRL loads and
   hides its ``layer_types``;
-- ``guarded_flops``: TRL's FLOPs estimate fails on some MoE configs;
+- ``guarded_flops``: TRL's FLOPs estimate fails on some MoE configs before 1.18;
 - ``tree_kwargs_from_batch``: a collated batch's tree as forward kwargs, from either
   TRL format;
 - ``hidden_layer_types``: TRL refuses a model with non-attention ``layer_types``
-  (TRL 1.17 takes Gated DeltaNet ones); once ``install`` reports ``tree`` or
-  ``chains``, hide them while TRL builds its trainer;
-- for ``chains``: ``ChainRow`` and the chain batchers, which make every sample its
-  own chain (they import TRL), and ``sample_boundaries``, a chain row's samples as
-  the varlen kwargs stock layers read.
+  other than those it patches itself (Gated DeltaNet on TRL 1.17 and 1.18; Gated
+  DeltaNet, Mamba2 and short conv from 1.19); once ``install`` reports ``tree`` or ``chains``,
+  hide them while TRL builds its trainer;
+- for ``chains``: ``ChainRow`` and the chain batchers (``ChainTokenBudgetBatcher``,
+  and ``ChainFixedCountBatcher`` on TRL 1.17, which still has ``FixedCountBatcher``),
+  which make every sample its own chain (they import TRL), and ``sample_boundaries``,
+  a chain row's samples as the varlen kwargs stock layers read.
 """
 
 from __future__ import annotations
@@ -108,9 +110,9 @@ def sample_boundaries(tree: Mapping[str, Any]) -> dict[str, Any]:
 def hidden_layer_types(model: torch.nn.Module) -> Iterator[None]:
     """Hide ``layer_types`` from the trainer's ``__init__``.
 
-    TRL rejects the recurrent layers it does not patch itself (TRL 1.16 all of them,
-    TRL 1.17 all but Gated DeltaNet), since they cannot follow its trie by themselves;
-    ``install`` has made them follow it, or chose chains. The check is the only reader
+    TRL rejects the recurrent layers it does not patch itself, since they cannot
+    follow its trie by themselves; ``install`` has made them follow it, or chose
+    chains. The check is the only reader
     of ``layer_types`` while TRL builds the trainer.
     """
     text_config = model.config.get_text_config()
@@ -130,7 +132,9 @@ def tree_recurrent_models(policy: Policy | None = None) -> Iterator[list[Support
     Yields the ``Support`` of each model loaded meanwhile. A model whose recurrent
     layers cannot follow a trie is refused, as TRL would refuse it.
     """
-    from trl.experimental.async_grpo import async_grpo_trainer
+    from tree_recurrence.integrations._trl_compat import trainer_module
+
+    async_grpo_trainer: Any = trainer_module()
 
     load = async_grpo_trainer.create_model_from_path
     supports: list[Support] = []
@@ -158,9 +162,9 @@ def tree_recurrent_models(policy: Policy | None = None) -> Iterator[list[Support
 def guarded_flops(
     compute_flops_per_token: Callable[..., int],
 ) -> Callable[..., int]:
-    """TRL's FLOPs estimate (1.16 and 1.17) reads ``decoder_sparse_step`` from every
-    MoE config (huggingface/trl#7069). Where the config has none, the MFU metrics read
-    0 instead of the run ending at its first log."""
+    """TRL's FLOPs estimate before 1.18 read ``decoder_sparse_step`` from every MoE
+    config (huggingface/trl#7069). Where the config has none, the MFU metrics read 0
+    instead of the run ending at its first log."""
 
     def flops_per_token(config, seq_len):
         try:

@@ -22,6 +22,7 @@ From PyPI, with the transformers and TRL integrations:
 pip install "tree-recurrence[transformers,trl]"
 ```
 
+The `trl` extra takes TRL 1.17 to 1.19 (`trl>=1.17,<1.20`); 0.1.5 dropped TRL 1.16.
 The core alone (`pip install tree-recurrence`) has the plan, the driver and the
 kernel references. From source, the package lives in the axolotl repository:
 
@@ -94,14 +95,17 @@ APIs, so all of this is tested on CPU against samples run alone.
 
 ## With TRL
 
-TRL's `AsyncGRPOTrainer` (1.16 or 1.17) loads the model inside its constructor and
-refuses recurrent layers right away: TRL 1.16 every one, TRL 1.17 all but Gated
-DeltaNet. Build it under `tree_recurrent_models`, which installs the hooks on the
-model TRL loads and hides its `layer_types` until the trainer is built:
+TRL's `AsyncGRPOTrainer` (1.17 to 1.19) loads the model inside its constructor and
+refuses recurrent layers right away, all but the ones it patches itself: Gated
+DeltaNet on TRL 1.17 and 1.18; from 1.19 also Mamba2 and LFM2's short convs, and only in a
+model with one of those kinds. Build it under `tree_recurrent_models`, which installs
+the hooks on the model TRL loads and hides its `layer_types` until the trainer is
+built. The package finds TRL's async GRPO where the installed TRL keeps it
+(`trl.experimental.async_grpo` on 1.17, `trl.trainer.async_grpo_trainer` from 1.18):
 
 ```python
 from tree_recurrence.integrations.trl import tree_recurrent_models
-from trl.experimental.async_grpo import AsyncGRPOConfig, AsyncGRPOTrainer
+from trl import AsyncGRPOConfig, AsyncGRPOTrainer  # trl.experimental.async_grpo on 1.17
 
 config = AsyncGRPOConfig(output_dir="out", model_init_kwargs={"use_kernels": True})
 with tree_recurrent_models() as supports:
@@ -109,11 +113,10 @@ with tree_recurrent_models() as supports:
 trainer.train()
 ```
 
-For `chains` support, `ChainRow`, `ChainTokenBudgetBatcher` and
-`ChainFixedCountBatcher` make every sample its own chain. `tree_kwargs_from_batch`
-turns a collated batch of either format into forward kwargs. `guarded_flops` works
-around TRL's FLOPs estimate failing on some MoE configs (huggingface/trl#7069, still
-in 1.17).
+For `chains` support, `ChainRow` and `ChainTokenBudgetBatcher` (and, on TRL 1.17,
+`ChainFixedCountBatcher`) make every sample its own chain. `tree_kwargs_from_batch` turns a collated batch of either format into
+forward kwargs. `guarded_flops` works around TRL's FLOPs estimate failing on some MoE
+configs before TRL 1.18 (huggingface/trl#7069).
 
 Examples, each runnable on its own:
 
@@ -128,10 +131,10 @@ Examples, each runnable on its own:
   a few steps on two H200s on Modal, from a checkout (`modal run
   examples/modal_async_grpo.py --example lfm2_5_8b_a1b`).
 
-TRL 1.17 has its own Gated DeltaNet tree kernel, `patch_tree_gdn`
-(huggingface/trl#7686; Triton, so CUDA only), and applies it to models whose only
-recurrent layers are Gated DeltaNet (Qwen3.5). Each modeling module has one owner: a
-module TRL patched first is left to TRL, and a module patched here is recorded in
+TRL has its own Gated DeltaNet tree kernel, `patch_tree_recurrent(model,
+"linear_attention")` (Triton, so CUDA only; `patch_tree_gdn` in TRL 1.17 and 1.18), and
+applies it to models whose only recurrent layers are Gated DeltaNet (Qwen3.5). Each
+modeling module has one owner: a module TRL patched first is left to TRL, and a module patched here is recorded in
 TRL's patched set, so TRL does not wrap it again. Under `tree_recurrent_models` the
 hooks install first, so Gated DeltaNet runs here; `install(model,
 backends={"gated_delta_net": "trl"})` hands it to TRL when TRL has it.
