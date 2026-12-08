@@ -1635,7 +1635,7 @@ def test_dream_generation_config_resolves_remote_utils_through_peft(monkeypatch)
     assert config.max_new_tokens == 3
 
 
-def test_axolotl_subclass_built_first_keeps_grouped_mm_experts():
+def test_axolotl_subclass_built_first_keeps_the_default_experts():
     from axolotl.model_support.diffusion_gemma.modeling import (
         AxolotlDiffusionGemmaForBlockDiffusion,
     )
@@ -1651,7 +1651,7 @@ def test_axolotl_subclass_built_first_keeps_grouped_mm_experts():
 
     first = cls(fresh_config)
 
-    assert first.config._experts_implementation == "grouped_mm"
+    assert first.config._experts_implementation == "auto"
     assert "_can_set_experts_implementation_cached_value" not in vars(cls)
     cls(_tiny_model().config)
 
