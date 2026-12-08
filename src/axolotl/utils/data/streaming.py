@@ -17,6 +17,7 @@ from axolotl.utils.data.packing import process_pretraining_datasets_for_packing
 from axolotl.utils.logging import get_logger
 from axolotl.utils.samplers import MultipackBatchSampler, get_dataset_lengths
 from axolotl.utils.samplers.utils import get_dataset_label_counts
+from axolotl.utils.tokenization import get_fast_encoder
 
 LOG = get_logger(__name__)
 
@@ -28,7 +29,8 @@ def encode_streaming(
     text_column: str = "text",
     concatenate: bool = True,
 ) -> Dict[str, List]:
-    res = tokenizer(
+    encoder = get_fast_encoder(tokenizer) or tokenizer
+    res = encoder(
         examples[text_column],
         truncation=True,
         max_length=max_tokens - 2,
