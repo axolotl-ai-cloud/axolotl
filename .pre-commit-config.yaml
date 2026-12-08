@@ -43,3 +43,10 @@ repos:
         language: system
         files: ^src/axolotl/(utils/schemas/.*\.py|cli/config_options\.py)$
         pass_filenames: false
+    -   id: check-feature-suites
+        name: check distributed feature suites list every multi-GPU test
+        entry: python cicd/check_feature_suites.py
+        language: python
+        # pre-commit never passes deleted paths, so a files: filter misses removed tests
+        always_run: true
+        pass_filenames: false
