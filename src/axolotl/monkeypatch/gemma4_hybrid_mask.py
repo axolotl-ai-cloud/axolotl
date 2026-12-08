@@ -173,6 +173,8 @@ def _patch_module_create_causal_mask(module: Any) -> bool:
         )
         return False
 
+    from transformers.utils.generic import is_flash_attention_requested
+
     original = module.create_causal_mask
 
     def hybrid_create_causal_mask(config: Any, *args: Any, **kwargs: Any):
@@ -186,6 +188,13 @@ def _patch_module_create_causal_mask(module: Any) -> bool:
         sliding-window factory still reads FA2 from it).
         """
         if kwargs.get("and_mask_function") is not None:
+            if is_flash_attention_requested(config):
+                # flash applies the sliding window itself; transformers>=5.27 raises on overlays
+                kwargs = {
+                    **kwargs,
+                    "or_mask_function": None,
+                    "and_mask_function": None,
+                }
             return original(config, *args, **kwargs)
         sdpa_config = copy.copy(config)
         sdpa_config._attn_implementation = "sdpa"
