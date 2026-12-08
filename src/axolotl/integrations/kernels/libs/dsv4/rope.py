@@ -110,9 +110,10 @@ class _RoPE(torch.autograd.Function):
 def apply_rotary_pos_emb_triton(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int = 1
 ) -> torch.Tensor:
-    """Drop-in for ``apply_rotary_pos_emb``. ``x``: [B, H, S, D]; ``cos``/``sin``:
-    [B, S, rope_dim//2]. ``unsqueeze_dim`` is accepted for signature parity (the
-    reference broadcasts cos/sin over the head axis; this kernel indexes it directly)."""
+    """Drop-in for ``apply_rotary_pos_emb``. ``x``: [B, H, S, D] (``unsqueeze_dim=1``)
+    or [B, S, H, D] (``unsqueeze_dim=2``); ``cos``/``sin``: [B, S, rope_dim//2]."""
+    if unsqueeze_dim == 2:
+        return apply_rotary_pos_emb_triton(x.transpose(1, 2), cos, sin).transpose(1, 2)
     # rotary cos/sin are typically fp32; match them to x's compute dtype.
     if cos.dtype != x.dtype:
         cos = cos.to(x.dtype)
