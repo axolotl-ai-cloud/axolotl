@@ -29,6 +29,15 @@ SEQ_IDX_INJECTED = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _unpatch_kernelize():
+    # use_kernels=True installs the process-wide kernelize patch
+    yield
+    from axolotl.monkeypatch.kernelize_fixes import unpatch_kernelize_fixes
+
+    unpatch_kernelize_fixes()
+
+
 def _manager(model_type, **overrides):
     cfg = DictDefault(
         {
