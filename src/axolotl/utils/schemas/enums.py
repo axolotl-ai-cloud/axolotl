@@ -139,6 +139,7 @@ class CustomSupportedOptimizers(str, Enum):
     came_pytorch = "came_pytorch"
     muon = "muon"
     muon_8bit = "muon_8bit"
+    normuon = "normuon"
     dion = "dion"
     sinkgd = "sinkgd"
     polora = "polora"
