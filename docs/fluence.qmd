@@ -1,0 +1,64 @@
+---
+title: "Fluence"
+description: "Run Axolotl training on a Fluence GPU VM"
+---
+
+[Fluence](https://fluence.ai/?utm_source=axolotl&utm_medium=directory&utm_campaign=gpu_guide) is a GPU cloud that rents on-demand GPU virtual machines by the hour. This guide runs a short LoRA training job on a Fluence GPU VM with the Axolotl Docker image.
+
+## Setup
+
+1. Sign in or create an account at [console.fluence.ai](https://console.fluence.ai/?utm_source=axolotl&utm_medium=directory&utm_campaign=gpu_guide) with email, Google or GitHub.
+2. Add balance to your account. Charges come out of the balance, are billed per minute, and have a 20 minute minimum. The console shows the amount you need to launch.
+3. Add your SSH public key under **Settings → SSH keys → Add new SSH key**. If you don't have a key, run `ssh-keygen -t ed25519` and copy the output of `cat ~/.ssh/id_ed25519.pub`.
+
+## Start an instance
+
+1. In the console, open **GPU cloud → Marketplace** and select the **VM** tab. Search for a GPU by name, for example `4090`, and expand its row to see the offers.
+2. Pick an offer with a GPU that has at least 24 GB of memory. An RTX 4090 is enough for the example below, which used under 10 GB. Check the hourly price on the offer, then click **Launch**.
+3. On the **Create GPU instance** page, choose an operating system. The default, Ubuntu 24.04 with CUDA 13.3, has Docker and the NVIDIA Container Toolkit preinstalled. Select your SSH key and click **Launch**.
+4. Wait until the instance shows `Running` under **GPU cloud → Instances**. This takes about 2 minutes.
+
+Open the instance page. Under **Connection** the console shows the SSH command, including the user and port. Connect with it, then check the GPU:
+
+```bash
+ssh -p PORT USER@INSTANCE_IP
+nvidia-smi
+```
+
+## A first run
+
+Docker needs `sudo` on these VMs. The command below pulls the Axolotl image (about 28 GB, around 6 minutes on a fresh VM), mounts an output folder so the adapter stays on the VM, and trains the example LoRA config:
+
+```bash
+mkdir -p ~/outputs
+sudo docker run --gpus all --ipc=host --rm \
+  -v ~/outputs:/workspace/axolotl/outputs \
+  axolotlai/axolotl:main-latest \
+  axolotl train examples/llama-3/lora-1b.yml
+```
+
+The example configs are already in the image, so you don't need to fetch them. The full example trains for one epoch. To check your setup first, add `--max-steps 20` to the `axolotl train` command. On an RTX 4090 that took about 4 minutes.
+
+The example uses `NousResearch/Llama-3.2-1B` and a public dataset, so it needs no Hugging Face token. For gated models, pass a token with `-e HF_TOKEN=YOUR_TOKEN` after `--rm`.
+
+The adapter is written to `~/outputs/lora-out`.
+
+## Copy the result and clean up
+
+The container runs as root, so the files in `~/outputs` belong to root. On the VM, change the owner:
+
+```bash
+sudo chown -R $USER:$USER ~/outputs
+```
+
+Then, in a new terminal on your computer, copy the adapter:
+
+```bash
+scp -P PORT -r USER@INSTANCE_IP:outputs/lora-out .
+```
+
+Then terminate the instance. Open it under **GPU cloud → Instances**, choose **Manage instance → Terminate**, and type the instance name to confirm. Billing stops when you terminate, and the disk is deleted with the instance, so copy your files first.
+
+## Several GPUs
+
+Rent an offer with more GPUs on one machine and follow the [multi-GPU guide](multi-gpu.qmd).
