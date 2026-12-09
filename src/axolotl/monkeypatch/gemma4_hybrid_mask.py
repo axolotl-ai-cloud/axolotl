@@ -42,8 +42,13 @@ and indexes a ``B*S``-row tensor::
       key_layer = _index_first_axis(key_layer, indices_k)
     torch.AcceleratorError: CUDA error: device-side assert triggered
 
-So the wrapper passes ``and_mask_function`` calls straight through: only the
-global mask is forced to SDPA.
+So the wrapper passes ``and_mask_function`` calls through on the caller's config:
+only the global mask is forced to SDPA. Flash attention takes no mask overlays
+(``create_causal_mask`` raises when handed one), so on a flash config
+the overlays are dropped: the FA2 layers enforce the window through their own
+``sliding_window``, and the blockwise image overlay is empty when no image tokens are
+present. Config validation rejects the hybrid with ``processor_type``, so no image
+tokens reach it; checking each batch would sync the GPU on every forward.
 
 ``gemma4_unified`` reproduces the same mixed sliding/global architecture
 (``global_head_dim=512``) in its own ``modeling_gemma4_unified`` namespace,
@@ -58,6 +63,8 @@ from __future__ import annotations
 import copy
 import importlib
 from typing import Any
+
+from transformers.utils.generic import is_flash_attention_requested
 
 from axolotl.utils.logging import get_logger
 
@@ -186,6 +193,9 @@ def _patch_module_create_causal_mask(module: Any) -> bool:
         sliding-window factory still reads FA2 from it).
         """
         if kwargs.get("and_mask_function") is not None:
+            if is_flash_attention_requested(config):
+                for overlay in _MASK_OVERLAYS:
+                    kwargs.pop(overlay, None)
             return original(config, *args, **kwargs)
         sdpa_config = copy.copy(config)
         sdpa_config._attn_implementation = "sdpa"
@@ -200,6 +210,28 @@ def _patch_module_create_causal_mask(module: Any) -> bool:
         module.__name__,
     )
     return True
+
+
+_MASK_OVERLAYS = ("or_mask_function", "and_mask_function", "block_sequence_ids")
+
+
+def _patch_module_generate_masks(module: Any) -> None:
+    """Drop ``block_sequence_ids`` from ``create_masks_for_generate`` under flash.
+
+    ``gemma4_unified`` passes it on every forward (all ``-1`` without image tokens), and
+    flash attention rejects it as a mask overlay.
+    """
+    generate = getattr(module, "create_masks_for_generate", None)
+    if generate is None or hasattr(generate, "_axolotl_original"):
+        return
+
+    def flash_generate_masks(config: Any, *args: Any, **kwargs: Any):
+        if is_flash_attention_requested(config):
+            kwargs.pop("block_sequence_ids", None)
+        return generate(config, *args, **kwargs)
+
+    flash_generate_masks._axolotl_original = generate  # type: ignore[attr-defined]
+    module.create_masks_for_generate = flash_generate_masks
 
 
 def _patch_use_gqa_head_dim_guard() -> bool:
@@ -261,6 +293,7 @@ def patch_gemma4_hybrid_mask() -> bool:
             )
             continue
         if _patch_module_create_causal_mask(module):
+            _patch_module_generate_masks(module)
             patched_any = True
 
     if not patched_any:
@@ -275,7 +308,7 @@ def patch_gemma4_hybrid_mask() -> bool:
 
 
 def unpatch_gemma4_hybrid_mask() -> None:
-    """Restore the original ``create_causal_mask`` in every namespace. Tests."""
+    """Restore the originals of every wrapped mask builder in every namespace. Tests."""
     global _PATCH_APPLIED
     if not _PATCH_APPLIED:
         return
@@ -293,8 +326,8 @@ def unpatch_gemma4_hybrid_mask() -> None:
             module = importlib.import_module(module_path)
         except ImportError:
             continue
-        current = getattr(module, "create_causal_mask", None)
-        original = getattr(current, "_axolotl_original", None)
-        if original is not None:
-            module.create_causal_mask = original
+        for name in ("create_causal_mask", "create_masks_for_generate"):
+            original = getattr(getattr(module, name, None), "_axolotl_original", None)
+            if original is not None:
+                setattr(module, name, original)
     _PATCH_APPLIED = False

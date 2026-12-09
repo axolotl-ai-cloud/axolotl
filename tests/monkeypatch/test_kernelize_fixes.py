@@ -222,39 +222,30 @@ def test_set_use_kernels_leaves_weights_alone(kernelize_patch, build):
     assert all(torch.equal(before[k], after[k]) for k in before)
 
 
-def test_device_map_indices_reach_kernelize_as_devices():
-    """transformers 5.25 reads ``.type`` off the first ``device_map`` value, which
-    crashed every DDP rank but rank 0 on ``{"": local_rank}``."""
+def test_kernelize_takes_an_accelerator_index_device_map(monkeypatch):
+    """DDP loads with ``device_map={"": local_rank}``; transformers' kernelize must
+    resolve the integer index to a device on every rank."""
     import torch
-
-    from axolotl.monkeypatch.kernelize_fixes import _kernelize_with_device_indices
-
-    seen = []
-    kernelize = _kernelize_with_device_indices(
-        lambda model, *, device_map=None, mode=None: seen.append(device_map)
-    )
-    kernelize(None, device_map={"": 1})
-    kernelize(None, device_map={"a": "cpu", "b": torch.device("cuda", 0)})
-    kernelize(None, mode="x")
-
-    (index_map, kept, none) = seen
-    assert isinstance(index_map[""], torch.device) and index_map[""].index == 1
-    assert kept == {"a": "cpu", "b": torch.device("cuda", 0)}
-    assert none is None
-
-
-def test_patch_wraps_both_transformers_kernelize_bindings(kernelize_patch):
-    from transformers import modeling_utils
     from transformers.integrations import hub_kernels
 
-    from axolotl.monkeypatch import kernelize_fixes
+    if torch.accelerator.current_accelerator() is None:
+        pytest.skip("torch.device(int) needs an accelerator backend")
+    seen = []
+    monkeypatch.setattr(
+        hub_kernels,
+        "_kernels_kernelize",
+        lambda model, *, device, mode, use_fallback: seen.append(device),
+    )
+    model = torch.nn.Linear(2, 2)
+    model.kernels_mode = None
+    model.kernel_config = None
 
-    original = kernelize_fixes._ORIG_HF_KERNELIZE
-    assert hub_kernels.kernelize is modeling_utils.kernelize
-    assert hub_kernels.kernelize is not original
-    kernelize_fixes.unpatch_kernelize_fixes()
-    assert hub_kernels.kernelize is original and modeling_utils.kernelize is original
-    kernelize_fixes.patch_kernelize_fixes()
+    hub_kernels.kernelize(model, device_map={"": 1})
+
+    # an integer index resolves to the current accelerator (cuda, xpu, mps)
+    expected = torch.device(1)
+    assert model._kernels_device == expected and expected.index == 1
+    assert seen == [expected.type]
 
 
 def test_qwen3_5_packing_patch_drops_the_hub_gdn_layer(kernelize_patch, monkeypatch):

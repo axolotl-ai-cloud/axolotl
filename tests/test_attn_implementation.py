@@ -433,6 +433,12 @@ class TestGemma4HybridMode:
                 {"gemma4_hybrid_attn_impl": True, "attn_implementation": "sdpa"}
             )
 
+    def test_processor_type_raises(self):
+        with pytest.raises(ValueError, match="text-only"):
+            self._normalize(
+                {"gemma4_hybrid_attn_impl": True, "processor_type": "AutoProcessor"}
+            )
+
 
 class TestSamplePackingValidation:
     """`sample_packing` warns only for backends that can't isolate documents.

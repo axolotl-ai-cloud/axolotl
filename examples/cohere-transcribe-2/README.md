@@ -10,19 +10,13 @@ Thanks to the Cohere team for providing early access ahead of the release.
 
 ## Getting Started
 
-1. Install Axolotl with the `audio` extra:
+1. Install Axolotl from main following the [installation guide](https://docs.axolotl.ai/docs/installation.html#sec-edge-build), with the `audio` extra:
 
     ```bash
-    uv pip install 'axolotl[audio]'
+    uv pip install -e '.[audio]'
     ```
 
-2. Install Transformers at the commit that adds Cohere Transcribe 2:
-
-    ```bash
-    uv pip install git+https://github.com/huggingface/transformers.git@581cb5576f975c0d36a1d05a23ea41d0b5b7cc16
-    ```
-
-3. Run one of the examples:
+2. Run one of the examples:
 
     ```bash
     # LoRA (no checkpointing): 1x96GB @ 17.1 GiB

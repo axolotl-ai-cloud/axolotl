@@ -10,13 +10,7 @@ Thanks to the team at MistralAI for giving us early access to prepare for this r
 
 2. Install [Cut Cross Entropy](https://docs.axolotl.ai/docs/custom_integrations.html#cut-cross-entropy) to reduce training VRAM usage
 
-3. Install transformers from main
-
-  ```bash
-  uv pip install git+https://github.com/huggingface/transformers.git
-  ```
-
-4. Run one of the example configs:
+3. Run one of the example configs:
 
   ```bash
   # text-only

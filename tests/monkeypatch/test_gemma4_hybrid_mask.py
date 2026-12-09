@@ -24,15 +24,31 @@ pytest.importorskip(
 )
 
 
+_WRAPPED_MASK_BUILDERS = ("create_causal_mask", "create_masks_for_generate")
+
+
+def _snapshot(module):
+    return {
+        name: getattr(module, name)
+        for name in _WRAPPED_MASK_BUILDERS
+        if hasattr(module, name)
+    }
+
+
+def _restore(module, saved):
+    for name, value in saved.items():
+        setattr(module, name, value)
+
+
 @pytest.fixture
 def restore_gemma4_module():
-    """Snapshot ``modeling_gemma4.create_causal_mask`` and restore after
+    """Snapshot the mask builders of ``modeling_gemma4`` and restore after
     each test so patch state doesn't leak across the suite."""
     from transformers.models.gemma4 import modeling_gemma4
 
-    saved = modeling_gemma4.create_causal_mask
+    saved = _snapshot(modeling_gemma4)
     yield modeling_gemma4
-    modeling_gemma4.create_causal_mask = saved
+    _restore(modeling_gemma4, saved)
     # Reset the module-level flag so the next test can re-install cleanly.
     from axolotl.monkeypatch import gemma4_hybrid_mask
 
@@ -353,14 +369,14 @@ def restore_gemma4_hybrid_mask_both():
 
     from axolotl.monkeypatch import gemma4_hybrid_mask
 
-    saved_gemma4 = modeling_gemma4.create_causal_mask
-    saved_unified = modeling_unified.create_causal_mask
+    saved_gemma4 = _snapshot(modeling_gemma4)
+    saved_unified = _snapshot(modeling_unified)
     gemma4_hybrid_mask._PATCH_APPLIED = False
     try:
         yield modeling_unified
     finally:
-        modeling_gemma4.create_causal_mask = saved_gemma4
-        modeling_unified.create_causal_mask = saved_unified
+        _restore(modeling_gemma4, saved_gemma4)
+        _restore(modeling_unified, saved_unified)
         gemma4_hybrid_mask._PATCH_APPLIED = False
 
 
@@ -405,3 +421,101 @@ def test_gqa_guard_accepts_both_transformers_signatures():
         assert isinstance(guarded(*args), bool)
     finally:
         sdpa_mod.use_gqa_in_sdpa = unwrapped
+
+
+# ---------------------------------------------------------------------------
+# Flash attention takes no mask overlays: transformers raises when it is handed
+# one. The vision-mask path (taken on every Gemma 4 batch, since the trainer
+# injects ``mm_token_type_ids``) passes overlays for the sliding layers, so the
+# patch drops them. Image tokens are ruled out by config validation.
+# ---------------------------------------------------------------------------
+
+
+def _flash_text_config():
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+
+    cfg = Gemma4TextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        global_head_dim=64,
+        layer_types=["sliding_attention", "full_attention"],
+        sliding_window=8,
+    )
+    cfg._attn_implementation_internal = "flash_attention_2"
+    return cfg
+
+
+def _packed_mask_kwargs(cfg):
+    import torch
+
+    position_ids = torch.cat([torch.arange(8), torch.arange(8)])[None].expand(2, -1)
+    return {
+        "config": cfg,
+        "inputs_embeds": torch.zeros(2, 16, cfg.hidden_size),
+        "attention_mask": None,
+        "cache": None,
+        "position_ids": position_ids,
+    }
+
+
+def test_text_only_vision_masks_under_flash(restore_gemma4_module):
+    import torch
+
+    modeling_gemma4 = restore_gemma4_module
+    from axolotl.monkeypatch.gemma4_hybrid_mask import patch_gemma4_hybrid_mask
+
+    patch_gemma4_hybrid_mask()
+    cfg = _flash_text_config()
+    mm_token_type_ids = torch.zeros(2, 16, dtype=torch.long)
+    block_sequence_ids = modeling_gemma4.get_block_sequence_ids_for_mask(
+        mm_token_type_ids, device="cpu"
+    )
+
+    masks = modeling_gemma4.create_masks_for_vision_model(
+        block_sequence_ids=block_sequence_ids, **_packed_mask_kwargs(cfg)
+    )
+
+    # Global layers get the SDPA block-diagonal mask, flash sliding layers no mask
+    assert masks["sliding_attention"] is None
+    full = masks["full_attention"]
+    assert full.shape == (2, 1, 16, 16)
+    assert not full[0, 0, 8, :8].any()
+    assert full[0, 0, 8, 8]
+
+
+def test_unified_text_only_masks_under_flash(restore_gemma4_hybrid_mask_both):
+    import torch
+
+    modeling_unified = restore_gemma4_hybrid_mask_both
+    from axolotl.monkeypatch.gemma4_hybrid_mask import patch_gemma4_hybrid_mask
+
+    patch_gemma4_hybrid_mask()
+    cfg = _flash_text_config()
+
+    masks = modeling_unified.create_masks_for_generate(
+        block_sequence_ids=torch.full((2, 16), -1), **_packed_mask_kwargs(cfg)
+    )
+
+    assert masks["sliding_attention"] is None
+
+
+def test_unpatch_restores_mask_builders(restore_gemma4_module):
+    modeling_gemma4 = restore_gemma4_module
+    from axolotl.monkeypatch.gemma4_hybrid_mask import (
+        patch_gemma4_hybrid_mask,
+        unpatch_gemma4_hybrid_mask,
+    )
+
+    before = _snapshot(modeling_gemma4)
+    patch_gemma4_hybrid_mask()
+    assert (
+        modeling_gemma4.create_masks_for_generate
+        is not before["create_masks_for_generate"]
+    )
+    unpatch_gemma4_hybrid_mask()
+    assert _snapshot(modeling_gemma4) == before

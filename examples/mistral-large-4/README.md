@@ -6,23 +6,17 @@ Thanks to the team at MistralAI for giving us early access to prepare for this r
 
 ## Getting started
 
-1. Install Axolotl following the [installation guide](https://docs.axolotl.ai/docs/installation.html).
+1. Install Axolotl from main following the [installation guide](https://docs.axolotl.ai/docs/installation.html#sec-edge-build).
 
 2. Install [Cut Cross Entropy](https://docs.axolotl.ai/docs/custom_integrations.html#cut-cross-entropy) to reduce training VRAM usage.
 
-3. Install transformers from main
-
-    ```bash
-    uv pip install git+https://github.com/huggingface/transformers.git
-    ```
-
-4. (Optional) For vision only:
+3. (Optional) For vision only:
 
     ```bash
     uv pip install 'mistral-common[opencv]>=1.13.0'
     ```
 
-5. Run the example config:
+4. Run the example config:
 
     ```bash
     # text-only, 8xB200
@@ -33,7 +27,7 @@ Thanks to the team at MistralAI for giving us early access to prepare for this r
     axolotl train examples/mistral-large-4/nvfp4-lora-vision.yml
     ```
 
-6. Merge the adapter into the checkpoint. The merged model keeps the NVFP4/FP8 formats and is written to `<output_dir>/merged`:
+5. Merge the adapter into the checkpoint. The merged model keeps the NVFP4/FP8 formats and is written to `<output_dir>/merged`:
 
     ```bash
     axolotl merge-lora examples/mistral-large-4/nvfp4-lora-text.yml --lora-model-dir="./outputs/mistral-large-4-nvfp4-lora"
