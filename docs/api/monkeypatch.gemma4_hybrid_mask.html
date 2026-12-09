@@ -1012,8 +1012,13 @@ and indexes a <code>B*S</code>-row tensor::</p>
 <pre><code>File "transformers/modeling_flash_attention_utils.py", in _upad_input
   key_layer = _index_first_axis(key_layer, indices_k)
 torch.AcceleratorError: CUDA error: device-side assert triggered</code></pre>
-<p>So the wrapper passes <code>and_mask_function</code> calls straight through: only the
-global mask is forced to SDPA.</p>
+<p>So the wrapper passes <code>and_mask_function</code> calls through on the caller’s config:
+only the global mask is forced to SDPA. Flash attention takes no mask overlays
+(<code>create_causal_mask</code> raises when handed one), so on a flash config
+the overlays are dropped: the FA2 layers enforce the window through their own
+<code>sliding_window</code>, and the blockwise image overlay is empty when no image tokens are
+present. Config validation rejects the hybrid with <code>processor_type</code>, so no image
+tokens reach it; checking each batch would sync the GPU on every forward.</p>
 <p><code>gemma4_unified</code> reproduces the same mixed sliding/global architecture
 (<code>global_head_dim=512</code>) in its own <code>modeling_gemma4_unified</code> namespace,
 so both namespaces are patched when present.</p>
@@ -1039,7 +1044,7 @@ forward pass runs.</p>
 </tr>
 <tr class="odd">
 <td><a href="#axolotl.monkeypatch.gemma4_hybrid_mask.unpatch_gemma4_hybrid_mask">unpatch_gemma4_hybrid_mask</a></td>
-<td>Restore the original <code>create_causal_mask</code> in every namespace. Tests.</td>
+<td>Restore the originals of every wrapped mask builder in every namespace. Tests.</td>
 </tr>
 </tbody>
 </table>
@@ -1061,7 +1066,7 @@ capability. True -&gt; ‘auto’ (flash only on packed rows, the proven win).</
 <section id="axolotl.monkeypatch.gemma4_hybrid_mask.unpatch_gemma4_hybrid_mask" class="level3">
 <h3 class="anchored" data-anchor-id="axolotl.monkeypatch.gemma4_hybrid_mask.unpatch_gemma4_hybrid_mask">unpatch_gemma4_hybrid_mask</h3>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb5"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a>monkeypatch.gemma4_hybrid_mask.unpatch_gemma4_hybrid_mask()</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<p>Restore the original <code>create_causal_mask</code> in every namespace. Tests.</p>
+<p>Restore the originals of every wrapped mask builder in every namespace. Tests.</p>
 
 
 </section>

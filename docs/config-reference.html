@@ -2446,8 +2446,8 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
 <span id="cb1-1463"><a href="#cb1-1463" aria-hidden="true" tabindex="-1"></a></span>
 <span id="cb1-1464"><a href="#cb1-1464" aria-hidden="true" tabindex="-1"></a><span class="co"># Use hybrid attention for Gemma 4: flash_attention_2 for sliding window layers and sdpa</span></span>
 <span id="cb1-1465"><a href="#cb1-1465" aria-hidden="true" tabindex="-1"></a><span class="co"># for global (full_attention) layers. Global layers have head_dim=512 which exceeds</span></span>
-<span id="cb1-1466"><a href="#cb1-1466" aria-hidden="true" tabindex="-1"></a><span class="co"># flash attention's supported size. Text-only: flash attention ignores the bidirectional</span></span>
-<span id="cb1-1467"><a href="#cb1-1467" aria-hidden="true" tabindex="-1"></a><span class="co"># image-token mask, so leave it off for vision training.</span></span>
+<span id="cb1-1466"><a href="#cb1-1466" aria-hidden="true" tabindex="-1"></a><span class="co"># flash attention's supported size. Text-only: flash attention cannot apply the</span></span>
+<span id="cb1-1467"><a href="#cb1-1467" aria-hidden="true" tabindex="-1"></a><span class="co"># bidirectional image-token mask, so it cannot be combined with processor_type.</span></span>
 <span id="cb1-1468"><a href="#cb1-1468" aria-hidden="true" tabindex="-1"></a><span class="fu">gemma4_hybrid_attn_impl</span><span class="kw">:</span><span class="at"> bool | None</span></span>
 <span id="cb1-1469"><a href="#cb1-1469" aria-hidden="true" tabindex="-1"></a></span>
 <span id="cb1-1470"><a href="#cb1-1470" aria-hidden="true" tabindex="-1"></a><span class="co"># Generic capability for attention layers with head_dim &gt; 256 (which flash/cuDNN SDPA</span></span>
