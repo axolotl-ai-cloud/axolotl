@@ -1359,7 +1359,7 @@ def scattermoe_experts_forward_ep(
 
 _SCATTERMOE_PATCHED = False
 
-# transformers' default experts implementation; applies the FP8 experts' `*_scale_inv`
+# the transformers experts implementation that applies the FP8 experts' `*_scale_inv`
 _STOCK_FP8_EXPERTS = "grouped_mm"
 
 
