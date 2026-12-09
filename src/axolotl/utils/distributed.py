@@ -515,6 +515,6 @@ def build_parallelism_config(cfg):
     )
     if pc_kwargs:
         parallelism_config = ParallelismConfig(**pc_kwargs)
-        device_mesh = parallelism_config.build_device_mesh("cuda")
+        device_mesh = parallelism_config.build_device_mesh(get_device_type().type)
         return parallelism_config, device_mesh
     return None, None

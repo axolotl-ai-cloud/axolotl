@@ -101,7 +101,7 @@ def _write_tensor(stream, tensor):
         piece = data[start : start + _WRITE_BYTES]
         staged = _staging(torch.uint8, piece.numel())
         staged.copy_(piece, non_blocking=True)
-        torch.cuda.current_stream(piece.device).synchronize()
+        torch.accelerator.current_stream(piece.device).synchronize()
         stream.write(memoryview(staged.numpy()))
 
 
