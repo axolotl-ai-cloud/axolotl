@@ -240,8 +240,10 @@ def test_kernelize_takes_an_accelerator_index_device_map(monkeypatch):
 
     hub_kernels.kernelize(model, device_map={"": 1})
 
-    assert model._kernels_device == torch.device("cuda", 1)
-    assert seen == ["cuda"]
+    # an integer index resolves to the current accelerator (cuda, xpu, mps)
+    expected = torch.device(1)
+    assert model._kernels_device == expected and expected.index == 1
+    assert seen == [expected.type]
 
 
 def test_qwen3_5_packing_patch_drops_the_hub_gdn_layer(kernelize_patch, monkeypatch):
