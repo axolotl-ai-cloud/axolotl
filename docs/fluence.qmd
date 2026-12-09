@@ -14,7 +14,7 @@ description: "Run Axolotl training on a Fluence GPU VM"
 ## Start an instance
 
 1. In the console, open **GPU cloud → Marketplace** and select the **VM** tab. Search for a GPU by name, for example `4090`, and expand its row to see the offers.
-2. Pick an offer with a GPU that has at least 24 GB of memory. An RTX 4090 is enough for the example below, which used under 10 GB. Check the hourly price on the offer, then click **Launch**.
+2. Pick an offer with an Ampere or newer NVIDIA GPU that has at least 24 GB of memory, such as an RTX 3090, RTX 4090 or A100. An RTX 4090 is enough for the example below, which used under 10 GB. Check the hourly price on the offer, then click **Launch**.
 3. On the **Create GPU instance** page, choose an operating system. The default, Ubuntu 24.04 with CUDA 13.3, has Docker and the NVIDIA Container Toolkit preinstalled. Select your SSH key and click **Launch**.
 4. Wait until the instance shows `Running` under **GPU cloud → Instances**. This takes about 2 minutes.
 
