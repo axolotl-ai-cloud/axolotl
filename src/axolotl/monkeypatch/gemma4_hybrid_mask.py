@@ -47,8 +47,8 @@ only the global mask is forced to SDPA. Flash attention takes no mask overlays
 (``create_causal_mask`` raises when handed one), so on a flash config
 the overlays are dropped: the FA2 layers enforce the window through their own
 ``sliding_window``, and the blockwise image overlay is empty when no image tokens are
-present. Batches that do carry image tokens raise instead of silently losing the
-bidirectional image mask (see :func:`_require_no_vision_blocks`).
+present. Config validation rejects the hybrid with ``processor_type``, so no image
+tokens reach it; checking each batch would sync the GPU on every forward.
 
 ``gemma4_unified`` reproduces the same mixed sliding/global architecture
 (``global_head_dim=512``) in its own ``modeling_gemma4_unified`` namespace,
@@ -215,52 +215,23 @@ def _patch_module_create_causal_mask(module: Any) -> bool:
 _MASK_OVERLAYS = ("or_mask_function", "and_mask_function", "block_sequence_ids")
 
 
-def _require_no_vision_blocks(config: Any, block_sequence_ids: Any) -> bool:
-    """Whether ``block_sequence_ids`` must be dropped for a flash ``config``.
+def _patch_module_generate_masks(module: Any) -> None:
+    """Drop ``block_sequence_ids`` from ``create_masks_for_generate`` under flash.
 
-    Raises if any token belongs to an image block: flash attention cannot apply the
-    bidirectional image mask, and dropping it would silently train on a causal one.
+    ``gemma4_unified`` passes it on every forward (all ``-1`` without image tokens), and
+    flash attention rejects it as a mask overlay.
     """
-    if block_sequence_ids is None or not is_flash_attention_requested(config):
-        return False
-    if bool((block_sequence_ids >= 0).any()):
-        raise ValueError(
-            "gemma4_hybrid_attn_impl runs the sliding-window layers under flash attention, "
-            "which cannot apply Gemma 4's bidirectional attention over image tokens. The "
-            "hybrid is text-only: turn it off (and use sdpa or flex_attention) for vision "
-            "training."
-        )
-    return True
-
-
-def _patch_module_vision_masks(module: Any) -> None:
-    """Guard the vision-mask entry points of one namespace against image tokens under flash.
-
-    ``gemma4`` builds its masks in ``create_masks_for_vision_model`` whenever
-    ``mm_token_type_ids`` is passed; ``gemma4_unified`` always hands ``block_sequence_ids``
-    to ``create_masks_for_generate``. Text-only batches go through unchanged apart from
-    the overlays dropped for flash (see ``hybrid_create_causal_mask``).
-    """
-    vision = getattr(module, "create_masks_for_vision_model", None)
-    if vision is not None and not hasattr(vision, "_axolotl_original"):
-
-        def guarded_vision_masks(config: Any, *args: Any, **kwargs: Any):
-            _require_no_vision_blocks(config, kwargs.get("block_sequence_ids"))
-            return vision(config, *args, **kwargs)
-
-        guarded_vision_masks._axolotl_original = vision  # type: ignore[attr-defined]
-        module.create_masks_for_vision_model = guarded_vision_masks
-
     generate = getattr(module, "create_masks_for_generate", None)
-    if generate is not None and not hasattr(generate, "_axolotl_original"):
+    if generate is None or hasattr(generate, "_axolotl_original"):
+        return
 
-        def guarded_generate_masks(config: Any, *args: Any, **kwargs: Any):
-            if _require_no_vision_blocks(config, kwargs.get("block_sequence_ids")):
-                kwargs.pop("block_sequence_ids")
-            return generate(config, *args, **kwargs)
+    def flash_generate_masks(config: Any, *args: Any, **kwargs: Any):
+        if is_flash_attention_requested(config):
+            kwargs.pop("block_sequence_ids", None)
+        return generate(config, *args, **kwargs)
 
-        guarded_generate_masks._axolotl_original = generate  # type: ignore[attr-defined]
-        module.create_masks_for_generate = guarded_generate_masks
+    flash_generate_masks._axolotl_original = generate  # type: ignore[attr-defined]
+    module.create_masks_for_generate = flash_generate_masks
 
 
 def _patch_use_gqa_head_dim_guard() -> bool:
@@ -322,7 +293,7 @@ def patch_gemma4_hybrid_mask() -> bool:
             )
             continue
         if _patch_module_create_causal_mask(module):
-            _patch_module_vision_masks(module)
+            _patch_module_generate_masks(module)
             patched_any = True
 
     if not patched_any:
@@ -355,11 +326,7 @@ def unpatch_gemma4_hybrid_mask() -> None:
             module = importlib.import_module(module_path)
         except ImportError:
             continue
-        for name in (
-            "create_causal_mask",
-            "create_masks_for_vision_model",
-            "create_masks_for_generate",
-        ):
+        for name in ("create_causal_mask", "create_masks_for_generate"):
             original = getattr(getattr(module, name, None), "_axolotl_original", None)
             if original is not None:
                 setattr(module, name, original)

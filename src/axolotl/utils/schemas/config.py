@@ -942,7 +942,7 @@ class AxolotlInputConfig(
             "description": "Use hybrid attention for Gemma 4: flash_attention_2 for sliding window layers "
             "and sdpa for global (full_attention) layers. Global layers have head_dim=512 which "
             "exceeds flash attention's supported size. Text-only: flash attention cannot apply the "
-            "bidirectional image-token mask, so batches with image tokens raise."
+            "bidirectional image-token mask, so it cannot be combined with processor_type."
         },
     )
 
@@ -1705,6 +1705,12 @@ class AxolotlInputConfig(
         # `_apply_gemma_hybrid_attention`). Default it in when the user didn't
         # pick a backend; reject any incompatible explicit choice.
         if data.get("gemma4_hybrid_attn_impl"):
+            if data.get("processor_type"):
+                raise ValueError(
+                    "gemma4_hybrid_attn_impl is text-only: flash attention cannot apply "
+                    "Gemma 4's bidirectional image-token mask. Turn it off (and use sdpa "
+                    "or flex_attention) for multimodal training."
+                )
             if not attn_impl and not set_flags:
                 data["attn_implementation"] = "flash_attention_2"
                 attn_impl = "flash_attention_2"

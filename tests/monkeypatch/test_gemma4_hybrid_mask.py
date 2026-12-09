@@ -24,11 +24,7 @@ pytest.importorskip(
 )
 
 
-_WRAPPED_MASK_BUILDERS = (
-    "create_causal_mask",
-    "create_masks_for_vision_model",
-    "create_masks_for_generate",
-)
+_WRAPPED_MASK_BUILDERS = ("create_causal_mask", "create_masks_for_generate")
 
 
 def _snapshot(module):
@@ -431,7 +427,7 @@ def test_gqa_guard_accepts_both_transformers_signatures():
 # Flash attention takes no mask overlays: transformers raises when it is handed
 # one. The vision-mask path (taken on every Gemma 4 batch, since the trainer
 # injects ``mm_token_type_ids``) passes overlays for the sliding layers, so the
-# patch drops them for text-only batches and refuses batches with image tokens.
+# patch drops them. Image tokens are ruled out by config validation.
 # ---------------------------------------------------------------------------
 
 
@@ -492,26 +488,6 @@ def test_text_only_vision_masks_under_flash(restore_gemma4_module):
     assert full[0, 0, 8, 8]
 
 
-def test_image_tokens_under_flash_raise(restore_gemma4_module):
-    import torch
-
-    modeling_gemma4 = restore_gemma4_module
-    from axolotl.monkeypatch.gemma4_hybrid_mask import patch_gemma4_hybrid_mask
-
-    patch_gemma4_hybrid_mask()
-    cfg = _flash_text_config()
-    mm_token_type_ids = torch.zeros(2, 16, dtype=torch.long)
-    mm_token_type_ids[0, 2:5] = 1
-    block_sequence_ids = modeling_gemma4.get_block_sequence_ids_for_mask(
-        mm_token_type_ids, device="cpu"
-    )
-
-    with pytest.raises(ValueError, match="gemma4_hybrid_attn_impl"):
-        modeling_gemma4.create_masks_for_vision_model(
-            block_sequence_ids=block_sequence_ids, **_packed_mask_kwargs(cfg)
-        )
-
-
 def test_unified_text_only_masks_under_flash(restore_gemma4_hybrid_mask_both):
     import torch
 
@@ -528,7 +504,7 @@ def test_unified_text_only_masks_under_flash(restore_gemma4_hybrid_mask_both):
     assert masks["sliding_attention"] is None
 
 
-def test_unpatch_restores_vision_mask_builders(restore_gemma4_module):
+def test_unpatch_restores_mask_builders(restore_gemma4_module):
     modeling_gemma4 = restore_gemma4_module
     from axolotl.monkeypatch.gemma4_hybrid_mask import (
         patch_gemma4_hybrid_mask,
@@ -538,8 +514,8 @@ def test_unpatch_restores_vision_mask_builders(restore_gemma4_module):
     before = _snapshot(modeling_gemma4)
     patch_gemma4_hybrid_mask()
     assert (
-        modeling_gemma4.create_masks_for_vision_model
-        is not (before["create_masks_for_vision_model"])
+        modeling_gemma4.create_masks_for_generate
+        is not before["create_masks_for_generate"]
     )
     unpatch_gemma4_hybrid_mask()
     assert _snapshot(modeling_gemma4) == before
