@@ -302,7 +302,9 @@ class AxolotlGRPOContextParallelTrainer(AxolotlGRPOTrainer):
 
         prompts = [x["prompt"] for x in inputs]
         prompts_text = [
-            maybe_apply_chat_template(example, self.processing_class)["prompt"]
+            maybe_apply_chat_template(
+                example, self.processing_class, **self.chat_template_kwargs
+            )["prompt"]
             for example in inputs
         ]
         prompt_inputs = self.processing_class(
@@ -534,7 +536,9 @@ class AxolotlGRPOContextParallelTrainer(AxolotlGRPOTrainer):
                             for p, c in zip(prompts, completions, strict=False)
                         ]
                         texts = [
-                            apply_chat_template(x, reward_processing_class)["text"]
+                            apply_chat_template(
+                                x, reward_processing_class, **self.chat_template_kwargs
+                            )["text"]
                             for x in messages
                         ]
                     else:
