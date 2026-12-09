@@ -228,6 +228,8 @@ def test_kernelize_takes_an_accelerator_index_device_map(monkeypatch):
     import torch
     from transformers.integrations import hub_kernels
 
+    if torch.accelerator.current_accelerator() is None:
+        pytest.skip("torch.device(int) needs an accelerator backend")
     seen = []
     monkeypatch.setattr(
         hub_kernels,
