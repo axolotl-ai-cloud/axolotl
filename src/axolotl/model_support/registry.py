@@ -18,6 +18,8 @@ MODEL_SUPPORT_ENTRY_POINT_GROUP = "axolotl.model_support"
 _BUILTIN_MODULES = (
     "axolotl.model_support.bailing_hybrid",
     "axolotl.model_support.beam",
+    "axolotl.model_support.cohere_asr",
+    "axolotl.model_support.cohere_asr_v2",
     "axolotl.model_support.cohere_compass",
     "axolotl.model_support.diffusion_gemma",
     "axolotl.model_support.dream",
@@ -33,7 +35,9 @@ _BUILTIN_MODULES = (
     "axolotl.model_support.nemotron_twotower",
     "axolotl.model_support.paddleocr_vl",
     "axolotl.model_support.qwen3_5_moe",
+    "axolotl.model_support.qwen4",
     "axolotl.model_support.qwen4_exp",
+    "axolotl.model_support.qwen4_moe",
 )
 
 _REGISTRY: dict[str, ModelSupport] = {}

@@ -54,9 +54,9 @@ SERVER = "http://localhost:8000"
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
-    .uv_pip_install("vllm==0.30.0")
+    .uv_pip_install("vllm==0.34.0")
     .uv_pip_install(
-        "trl==1.17.1",
+        "trl==1.19.0",
         "peft",
         "kernels==0.17.2",
         "math-verify[antlr4_13_2]",

@@ -85,24 +85,26 @@ def main():
             patch_kernelize_fixes()
             model = model.to(torch.bfloat16)
             reference = reference.to(torch.bfloat16)
-            from transformers.integrations.hub_kernels import (
-                kernelize,
-                register_kernel_mapping_transformers,
-            )
-
-            register_kernel_mapping_transformers()
             if os.environ.get("RM_FLA") != "1":
-                kernelize(model)
-                kernelize(reference)
+                # kernelizes in the mode of model.training (here TRAINING)
+                model.set_use_kernels(True)
+                reference.set_use_kernels(True)
             if (
                 os.environ.get("RM_MODEL") == "mamba2"
                 and os.environ.get("RM_FLA") != "1"
             ):
-                from transformers.models.mamba2.modeling_mamba2 import (
-                    mamba2_split_conv1d_scan_combined as fused,
-                )
-
-                assert fused.forward.__func__ is not type(fused).forward
+                # kernelize swaps each mixer's own copy, not the module-level function
+                for kernelized in (model, reference):
+                    fused = [
+                        module._kernel_funcs["mamba_split_conv1d_scan_combined"]
+                        for module in kernelized.modules()
+                        if "mamba_split_conv1d_scan_combined"
+                        in getattr(module, "_kernel_funcs", {})
+                    ]
+                    assert fused
+                    assert all(
+                        f.forward.__module__.startswith("_mamba_ssm") for f in fused
+                    )
         if os.environ.get("RM_LORA") == "1":
             from peft import LoraConfig, get_peft_model
 

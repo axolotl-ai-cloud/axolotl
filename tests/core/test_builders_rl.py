@@ -140,6 +140,24 @@ class TestHFRLTrainerBuilder:
         assert training_arguments.desirable_weight == 1.0
         assert training_arguments.undesirable_weight == 1.0
 
+    @pytest.mark.parametrize("use_kernels", [None, True])
+    def test_trl_built_models_follow_use_kernels(
+        self, kto_cfg, model, tokenizer, use_kernels
+    ):
+        kto_cfg.use_kernels = use_kernels
+        builder = HFRLTrainerBuilder(kto_cfg, model, tokenizer)
+        training_arguments, _ = builder._build_training_arguments(100)
+
+        assert training_arguments.model_init_kwargs == {
+            "use_kernels": bool(use_kernels)
+        }
+
+    def test_dpo_leaves_model_init_kwargs_unset(self, dpo_cfg, model, tokenizer):
+        builder = HFRLTrainerBuilder(dpo_cfg, model, tokenizer)
+        training_arguments, _ = builder._build_training_arguments(100)
+
+        assert training_arguments.model_init_kwargs is None
+
     def _write_rewards_file(self, rewards_dir: Path):
         """
         Writes reward function to local tmp path to be loaded on trainer building
@@ -224,6 +242,7 @@ def rand_reward_func(prompts, completions) -> list[float]:
         assert training_arguments.num_generations == 4
         assert training_arguments.multi_objective_aggregation == "normalize_then_sum"
         assert not hasattr(training_arguments, "beta")
+        assert training_arguments.model_init_kwargs == {"use_kernels": False}
 
     def test_dpo_vision_dataset_uses_processor(
         self, dpo_cfg, model, tokenizer, processor

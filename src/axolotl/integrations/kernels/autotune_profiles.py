@@ -338,6 +338,9 @@ def _install_quack(autotuner: Any, profiles: list[dict[str, Any]]) -> bool:
     benchmarks even one pruned candidate, so ``_bench`` is short-circuited for it). ``allow``
     filters whatever quack's own validity pruning (or ``configs``) left.
     """
+    from axolotl.integrations.kernels.quack_autotune_policy import add_measured_configs
+
+    add_measured_configs(autotuner)
     resolved = []
     for profile in profiles:
         _validate_quack_match(profile)

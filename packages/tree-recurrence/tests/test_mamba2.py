@@ -10,9 +10,16 @@ import importlib
 import pytest
 import torch
 from tree_recurrence import install, reference, uninstall
+from tree_recurrence._hooks import hook_of
 from tree_recurrence.components import channels_first_conv
 from tree_recurrence.integrations import transformers as integration
-from tree_testing import assert_tree_matches_alone, branching_sequences, pack
+from tree_testing import (
+    assert_tree_matches_alone,
+    branching_sequences,
+    pack,
+    patch_like_trl,
+    stand_in_trl,
+)
 
 pytest.importorskip("transformers")
 
@@ -233,6 +240,51 @@ def test_mamba2_causal_lm_hands_the_tree_on():
     uninstall(model)
     assert modeling.Mamba2ForCausalLM.forward is forward
     assert "forward" not in vars(model.backbone)
+
+
+MAMBA2_FUNCTIONS = (
+    "causal_conv1d_fn",
+    "mamba2_chunk_scan",
+    "mamba2_split_conv1d_scan_combined",
+)
+
+
+@pytest.mark.parametrize("model_type", list(FAMILIES))
+def test_a_module_trl_patched_is_left_to_trl(monkeypatch, model_type):
+    """TRL 1.19's patch_tree_recurrent took the module first: its wrappers are not
+    wrapped again, and its record keeps the module after uninstall."""
+    modeling, model = build(model_type)
+    trl = stand_in_trl(monkeypatch)
+    patch_like_trl(monkeypatch, trl, modeling, MAMBA2_FUNCTIONS)
+    wrappers = {name: vars(modeling).get(name) for name in MAMBA2_FUNCTIONS}
+    support = install(model)
+    assert support.mode == "tree", support.reason
+    assert set(support.owners.values()) == {"trl"}
+    assert {name: vars(modeling).get(name) for name in MAMBA2_FUNCTIONS} == wrappers
+    assert not any(hook_of(modeling, name) for name in MAMBA2_FUNCTIONS)
+    uninstall(model)
+    assert modeling in trl._PATCHED
+
+
+def test_mamba2_causal_lm_hands_the_tree_on_to_trl(monkeypatch):
+    modeling, model = build("mamba2")
+    forward = modeling.Mamba2ForCausalLM.forward
+    trl = stand_in_trl(monkeypatch)
+    patch_like_trl(monkeypatch, trl, modeling, MAMBA2_FUNCTIONS)
+    assert install(model).owners == {"Mamba2Mixer": "trl"}
+    assert modeling.Mamba2ForCausalLM.forward is not forward
+    uninstall(model)
+    assert modeling.Mamba2ForCausalLM.forward is forward
+
+
+def test_a_module_patched_here_stays_here_with_trl_loaded(monkeypatch):
+    modeling, model = build("nemotron_h")
+    trl = stand_in_trl(monkeypatch)
+    assert install(model).owners == {"NemotronHMamba2Mixer": "tree_recurrence"}
+    assert modeling in trl._PATCHED
+    assert install(model).owners == {"NemotronHMamba2Mixer": "tree_recurrence"}
+    uninstall(model)
+    assert modeling not in trl._PATCHED
 
 
 def test_without_hooks_packed_samples_leak():

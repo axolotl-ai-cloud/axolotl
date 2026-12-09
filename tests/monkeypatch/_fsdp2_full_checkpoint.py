@@ -722,7 +722,10 @@ def check_mixtral_full_model_export(mesh, root):
         )
         assert sum(".experts." in name for name in exported) == 12
         reloaded = MixtralForCausalLM.from_pretrained(
-            directory, attn_implementation="eager", experts_implementation="eager"
+            directory,
+            attn_implementation="eager",
+            experts_implementation="eager",
+            use_kernels=False,
         )
         for name, value in reloaded.state_dict().items():
             torch.testing.assert_close(value, expected[name], rtol=0, atol=0)

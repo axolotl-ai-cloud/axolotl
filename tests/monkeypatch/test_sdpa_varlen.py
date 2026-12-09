@@ -128,7 +128,7 @@ def test_varlen_matches_flash_attention_2_e2e():
             intermediate_size=1024,
             vocab_size=256,
             head_dim=64,
-            _attn_implementation=impl,
+            attn_implementation=impl,
         )
         torch.manual_seed(1)
         return LlamaModel(cfg).to(DEV).to(torch.bfloat16).eval()
@@ -253,7 +253,7 @@ def test_varlen_engages_in_training_forward():
                 intermediate_size=512,
                 vocab_size=256,
                 head_dim=32,
-                _attn_implementation="sdpa",
+                attn_implementation="sdpa",
             )
             torch.manual_seed(0)
             model = LlamaModel(cfg).to(DEV).to(torch.bfloat16).eval()

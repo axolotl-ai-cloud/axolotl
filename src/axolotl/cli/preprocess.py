@@ -84,6 +84,7 @@ def do_preprocess(cfg: DictDefault, cli_args: PreprocessCliArgs) -> None:
                     AutoModelForCausalLM.from_pretrained(
                         model_name,
                         trust_remote_code=cfg.trust_remote_code or False,
+                        use_kernels=False,
                     )
                 except Exception as exc:
                     LOG.warning(

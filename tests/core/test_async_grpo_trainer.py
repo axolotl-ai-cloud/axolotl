@@ -1023,7 +1023,9 @@ def _cpu_trainer(
     )
     model_id = "HuggingFaceTB/SmolLM2-135M-Instruct"
     tokenizer = AutoTokenizer.from_pretrained(model_id)
-    model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float32)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_id, dtype=torch.float32, use_kernels=False
+    )
     model = get_peft_model(model, LoraConfig(r=8, target_modules=["q_proj", "v_proj"]))
 
     prompt = [{"role": "user", "content": "What is 2+2?"}]
@@ -1093,6 +1095,32 @@ def _cpu_trainer(
 
 def _drained(stale_after_s):
     raise RuntimeError("waited for rollouts past the run's prompts")
+
+
+def test_the_qsa_route_outlasts_trl_init(
+    download_smollm2_135m_instruct_model, tmp_path, monkeypatch
+):
+    """TRL's __init__ registers its own tree attention; a QSA model's route must win."""
+    from transformers import AttentionInterface
+    from tree_recurrence import Support
+
+    from axolotl.core.trainers.async_grpo import trainer as trainer_module
+    from axolotl.core.trainers.async_grpo.trl_compat import TREE_ATTENTION
+
+    monkeypatch.setattr(trainer_module, "QSA_MODEL_TYPES", frozenset({"llama"}))
+    monkeypatch.setattr(
+        trainer_module, "packing_support", lambda model: Support("chains", "test")
+    )
+    monkeypatch.setattr(
+        AttentionInterface, "_global_mapping", dict(AttentionInterface._global_mapping)
+    )
+
+    _cpu_trainer(tmp_path, monkeypatch, old_log_probs=lambda g: 0.0)
+
+    assert (
+        AttentionInterface._global_mapping[TREE_ATTENTION]
+        is trainer_module._qsa_tree_attention
+    )
 
 
 @pytest.mark.parametrize(

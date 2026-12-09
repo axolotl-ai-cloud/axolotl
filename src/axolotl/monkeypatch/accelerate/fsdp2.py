@@ -413,7 +413,8 @@ def fsdp2_load_full_state_dict(
         else:
             # Non-sharded parameters
             if _accelerator.is_main_process:
-                sharded_param = full_tensor.to(_accelerator.device)
+                # NCCL rejects non-contiguous tensors, e.g. an expanded buffer
+                sharded_param = full_tensor.to(_accelerator.device).contiguous()
             else:
                 # broadcast manually
                 sharded_param = torch.empty_like(
@@ -423,7 +424,8 @@ def fsdp2_load_full_state_dict(
                 )
             dist.broadcast(sharded_param, src=0)
 
-        if offload_to_cpu:
+        # FSDP's offload policy only moves the parameters it manages back to the device in forward
+        if offload_to_cpu and hasattr(sharded_meta_param, "device_mesh"):
             sharded_param = sharded_param.cpu()
 
         if isinstance(sharded_meta_param, nn.Parameter):
@@ -648,6 +650,46 @@ def fsdp2_apply_ac(accelerator, model: torch.nn.Module) -> torch.nn.Module:
             wrapped = offload_wrapper(wrapped)
         model.set_submodule(name, wrapped)
     return model
+
+
+def _checkpointed_layers_to_skip(
+    model: torch.nn.Module, policy
+) -> dict[torch.nn.Module, torch.nn.Module]:
+    """Layers whose activation-checkpoint wrapper gets the FSDP unit instead, so FSDP's
+    hooks stay outside the checkpointed (and compiled) region, mapped to that wrapper.
+    A layer also registered elsewhere keeps its own unit."""
+    references: dict[torch.nn.Module, int] = {}
+    for parent in model.modules():
+        for child in parent._modules.values():
+            if child is not None:
+                references[child] = references.get(child, 0) + 1
+    return {
+        module._checkpoint_wrapped_module: module
+        for module in model.modules()
+        if hasattr(module, "_checkpoint_wrapped_module")
+        and policy(module)
+        and references.get(module._checkpoint_wrapped_module) == 1
+    }
+
+
+def _outermost_wrapper(
+    module: torch.nn.Module, wrappers: dict[torch.nn.Module, torch.nn.Module]
+) -> torch.nn.Module:
+    """The wrapper that takes ``module``'s FSDP unit, through nested wrappers such as
+    activation offload around activation checkpointing."""
+    while module in wrappers:
+        module = wrappers[module]
+    return module
+
+
+def _root_fully_shard_kwargs(model: torch.nn.Module, fsdp2_kwargs: dict) -> dict:
+    """Leave ``reshard_after_forward`` to torch for a trained root, which keeps it gathered
+    after forward: backward starts with the root (embedding, head, final norm), so
+    resharding it costs an all-gather that cannot overlap compute. A frozen model never
+    runs backward and would only hold the gathered root between forwards."""
+    if not any(param.requires_grad for param in model.parameters()):
+        return fsdp2_kwargs
+    return {k: v for k, v in fsdp2_kwargs.items() if k != "reshard_after_forward"}
 
 
 def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
@@ -994,11 +1036,22 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
                 direct_read=set(nf4_unwrapped_children) | set(tied_no_wrap),
             )
             root_kwargs = {**fsdp2_kwargs, "mp_policy": root_policy}
+        checkpointed_layers = (
+            _checkpointed_layers_to_skip(model, auto_wrap_policy)
+            if auto_wrap_policy is not None
+            else {}
+        )
+        # the wrapper takes the layer's unit, so it takes the layer's override too
+        override_units = {
+            _outermost_wrapper(module, checkpointed_layers): policy
+            for module, policy in override_units.items()
+        }
 
         if auto_wrap_policy is not None or override_units:
             for module in get_module_children_bottom_up(model)[:-1]:
                 if (
-                    module in nf4_unwrapped_children
+                    module in checkpointed_layers
+                    or module in nf4_unwrapped_children
                     or module in tied_no_wrap
                     or module in head_no_wrap
                 ):
@@ -1024,7 +1077,7 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
                         )
 
         carve_trainable_dtype(model, fsdp2_kwargs, pinned=no_carve)
-        fully_shard(model, **root_kwargs)
+        fully_shard(model, **_root_fully_shard_kwargs(model, root_kwargs))
 
     if log_bias_dtype_mismatch:
         LOG.warning(
@@ -1182,9 +1235,9 @@ def patch_move_missing_keys_meta_for_fsdp():
     fine-tune (rank-0 real DTensors vs non-rank-0 meta). LoRA/qLoRA carry no base optimizer state,
     so the gather never touches these params.
 
-    Trainable params created after the load (the adapters) must NOT stay on meta on non-rank-0 —
-    accelerate keys its FSDP2 optimizer param remap on ``data_ptr()``, which is 0 for every meta
-    tensor; see ``axolotl.loaders.utils.materialize_trainable_meta_params``."""
+    Trainable params created after the load (the adapters) must NOT stay on meta on non-rank-0:
+    each rank draws its own expert-parallel adapter into them; see
+    ``axolotl.loaders.utils.materialize_trainable_meta_params``."""
     from transformers import PreTrainedModel
     from transformers.integrations import (
         is_deepspeed_zero3_enabled,

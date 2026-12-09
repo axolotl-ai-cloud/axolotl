@@ -4,6 +4,7 @@ import sys
 import types
 
 import pytest
+import torch
 
 from axolotl.monkeypatch.models import causal_conv1d_hub
 
@@ -71,3 +72,20 @@ def test_skips_models_without_a_causal_conv(fake_model, monkeypatch):
     _package_installed(monkeypatch, False)
     assert not causal_conv1d_hub.patch_causal_conv1d("llama")
     assert not causal_conv1d_hub.patch_causal_conv1d("no_such_model")
+
+
+def test_falls_back_for_a_kwarg_the_kernel_lacks(fake_model, monkeypatch):
+    module, calls = fake_model
+
+    # mirrors kernels' Func module
+    class Reference(torch.nn.Module):
+        def forward(self, x, weight, bias=None, activation=None, dilation=1, **kw):
+            return "reference"
+
+    module.causal_conv1d_fn = Reference()
+    _package_installed(monkeypatch, False)
+    for _ in range(2):
+        assert causal_conv1d_hub.patch_causal_conv1d("fake_hybrid")
+    assert module.causal_conv1d_fn("x", "w", dilation=3) == "reference"
+    assert module.causal_conv1d_fn("x", "w", dilation=1) == "hub"
+    assert len(calls) == 1

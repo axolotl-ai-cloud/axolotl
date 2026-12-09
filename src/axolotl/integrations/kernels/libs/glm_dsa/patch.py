@@ -113,6 +113,13 @@ def _seq_idx_from_position_ids(position_ids):
     return (position_ids == 0).to(torch.int32).cumsum(-1)
 
 
+def _indexer_mask(attention_mask, seq_len):
+    """Boolean [B,S,T] indexer mask from transformers' cumulative valid-token counts [B,T+1]."""
+    valid = attention_mask.diff(dim=-1)[:, -seq_len:] > 0
+    causal = torch.ones(seq_len, seq_len, dtype=torch.bool, device=valid.device).tril()
+    return causal & valid[:, None, :]
+
+
 def effective_weight(linear) -> torch.Tensor:
     """The weight the projection actually applies, differentiable wrt trainable params:
     full-parameter -> ``linear.weight``; PEFT-LoRA -> ``base.weight + scaling·(Bᵀ? )`` delta so the
@@ -189,7 +196,7 @@ def _glm_dsa_attention_forward(
     packed = seq_q is not None
     if self.indexer is not None:
         idx_mask = (
-            attention_mask[:, 0, :, :]
+            _indexer_mask(attention_mask, S)
             if (attention_mask is not None and not cp and not packed)
             else None
         )
@@ -211,9 +218,14 @@ def _glm_dsa_attention_forward(
                 hidden_states,
                 q_resid,
                 position_embeddings,
-                idx_mask,
-                position_ids,
-                past_key_values=past_key_values,
+                attention_mask,
+                cache=past_key_values,
+            )
+            # a row with no picks (padding) would otherwise be fully masked
+            topk_indices[..., 0] = torch.where(
+                (topk_indices < 0).all(-1),
+                torch.arange(S, device=topk_indices.device),
+                topk_indices[..., 0],
             )
     else:
         if prev_topk_indices is None:

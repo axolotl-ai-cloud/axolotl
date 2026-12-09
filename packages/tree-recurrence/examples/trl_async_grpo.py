@@ -5,9 +5,9 @@
 
 TRL's ``AsyncGRPOTrainer`` packs each rank's rollouts into a prefix trie, so the
 prompt a group's completions share is forwarded once. TRL refuses models with
-recurrent layers it does not patch itself (TRL 1.16 all of them; TRL 1.17 all but
-Gated DeltaNet, which its own Triton kernels follow), since they would scan across
-the packed samples. ``tree_recurrent_models`` installs ``tree_recurrence`` on the
+recurrent layers it does not patch itself (TRL 1.17 and 1.18 patch Gated DeltaNet; TRL 1.19
+also Mamba2 and LFM2's short convs, one kind per model), since they would scan
+across the packed samples. ``tree_recurrent_models`` installs ``tree_recurrence`` on the
 model TRL loads, which makes those layers follow the trie, and keeps the model's
 ``layer_types`` from TRL's check until the trainer is built.
 
@@ -36,8 +36,12 @@ def main() -> None:
     import tree_recurrence
     from datasets import load_dataset
     from tree_recurrence.integrations.trl import tree_recurrent_models
-    from trl.experimental.async_grpo import AsyncGRPOConfig, AsyncGRPOTrainer
     from trl.rewards import accuracy_reward
+
+    try:  # TRL 1.18+
+        from trl import AsyncGRPOConfig, AsyncGRPOTrainer
+    except ImportError:  # TRL 1.17
+        from trl.experimental.async_grpo import AsyncGRPOConfig, AsyncGRPOTrainer
 
     parser = argparse.ArgumentParser(description="Async GRPO with tree_recurrence")
     parser.add_argument("--model", default="Qwen/Qwen3.5-2B")

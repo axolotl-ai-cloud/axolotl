@@ -775,6 +775,12 @@ AXOLOTL_CONFIG_CLI_OPTIONS = (
         "If true, will target all linear modules",
     ),
     (
+        ("--lora-exclude-modules",),
+        None,
+        None,
+        "Modules LoRA must not wrap, passed to PEFT's `exclude_modules`: a list of module names (matched exactly or as a dotted suffix) or a regex that must match the full module name.",
+    ),
+    (
         ("--lora-modules-to-save",),
         None,
         None,
@@ -1042,7 +1048,7 @@ AXOLOTL_CONFIG_CLI_OPTIONS = (
         ("--use-kernels/--no-use-kernels",),
         None,
         None,
-        "Use custom kernels, e.g. MegaBlocks.",
+        "Kernelize supported layers with Hugging Face Hub kernels (transformers `use_kernels`). Off unless set; the kernels plugin turns it on when it is unset.",
     ),
     (
         ("--model-quantization-config",),
@@ -2017,6 +2023,48 @@ AXOLOTL_CONFIG_CLI_OPTIONS = (
         "export__llama_cpp_dir",
         "str",
         "Path to a built llama.cpp checkout. Falls back to $LLAMA_CPP_DIR.",
+    ),
+    (
+        ("--asr.audio-column",),
+        "asr__audio_column",
+        "str",
+        "Dataset column holding the audio: a `datasets.Audio` feature, a {'array', 'sampling_rate'} dict, raw bytes, or a file path.",
+    ),
+    (
+        ("--asr.text-column",),
+        "asr__text_column",
+        "str",
+        "Dataset column holding the transcript.",
+    ),
+    (
+        ("--asr.language",),
+        "asr__language",
+        "str",
+        "Language code used in the decoder prompt for rows without a `language_column` value, e.g. 'en'.",
+    ),
+    (
+        ("--asr.language-column",),
+        "asr__language_column",
+        "str",
+        "Optional dataset column holding a per-row language code. Falls back to `language` when empty.",
+    ),
+    (
+        ("--asr.punctuation/--no-asr.punctuation",),
+        "asr__punctuation",
+        None,
+        "Whether the decoder prompt requests punctuated, cased output. Ignored when the processor has a chat template.",
+    ),
+    (
+        ("--asr.prompt-options",),
+        "asr__prompt_options",
+        None,
+        "Extra decoder prompt options for processors with a chat template, added to the user text block next to `language`, e.g. {'transcript_mode': 'clean'}.",
+    ),
+    (
+        ("--asr.pad-frames-to-multiple-of",),
+        "asr__pad_frames_to_multiple_of",
+        "int",
+        "Pad each batch's audio features to a multiple of this many frames (with `pad_to_multiple_of` for the decoder), so torch_compile sees a few fixed shapes instead of one per clip length.",
     ),
     (
         ("--reward-model/--no-reward-model",),

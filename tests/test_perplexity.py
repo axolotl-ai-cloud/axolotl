@@ -17,7 +17,7 @@ def metric(tokenizer):
 @fixture()
 def model():
     return AutoModelForCausalLM.from_pretrained(
-        MODEL_NAME, trust_remote_code=True, dtype="float32"
+        MODEL_NAME, trust_remote_code=True, dtype="float32", use_kernels=False
     )
 
 

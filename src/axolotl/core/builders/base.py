@@ -681,9 +681,9 @@ class TrainerBuilderBase(abc.ABC):
                     set_lru_cache(False)
             if self.cfg.torch_compile_regional:
                 # In-place regional compile sends every module through the one shared
-                # nn.Module._call_impl frame, so each module class is a recompile.
+                # nn.Module._call_impl frame, so each module class and input shape is a recompile.
                 torch._dynamo.config.recompile_limit = max(
-                    torch._dynamo.config.recompile_limit, 64
+                    torch._dynamo.config.recompile_limit, 256
                 )
             training_args_kwargs["torch_compile"] = self.cfg.torch_compile
             if self.cfg.torch_compile_backend:

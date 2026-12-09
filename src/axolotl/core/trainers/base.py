@@ -229,8 +229,7 @@ class AxolotlTrainer(
             trial,
         )
         if (
-            getattr(self.args, "balance_labels", False)
-            and not self.args.pretraining
+            self._resumes_from_state_epoch()
             and resume_from_checkpoint is not None
             and self.state.epoch is not None
         ):
@@ -238,26 +237,15 @@ class AxolotlTrainer(
             epochs = int(self.state.epoch)
         return epochs, steps
 
+    def _resumes_from_state_epoch(self) -> bool:
+        return (
+            getattr(self.args, "balance_labels", False)
+            or getattr(self.args, "sample_packing", False)
+        ) and not self.args.pretraining
+
     def _run_epoch(self, model, epoch, train_dataloader, **kwargs):
+        samplers = self._set_sampler_epoch(train_dataloader, epoch)
         if getattr(self.args, "balance_labels", False) and not self.args.pretraining:
-            # Resume's SkipBatchSampler hides samplers from Accelerate's epoch forwarding.
-            pending = [train_dataloader]
-            visited = set()
-            samplers = []
-            while pending:
-                current = pending.pop()
-                if id(current) in visited:
-                    continue
-                visited.add(id(current))
-                if isinstance(
-                    current, (MultipackBatchSampler, LabelBalancedRandomSampler)
-                ):
-                    current.set_epoch(epoch)
-                    samplers.append(current)
-                for attribute in ("batch_sampler", "sampler"):
-                    child = getattr(current, attribute, None)
-                    if child is not None:
-                        pending.append(child)
             if "steps_in_epoch" in kwargs:
                 self._balanced_sampler_state = {
                     "version": 1,
@@ -317,9 +305,40 @@ class AxolotlTrainer(
                 kwargs["steps_trained_in_current_epoch"] = (
                     self._validated_balanced_offset(skipped, kwargs["steps_in_epoch"])
                 )
+        elif (
+            self._resumes_from_state_epoch()
+            and kwargs.get("resume_from_checkpoint") is not None
+            and epoch == kwargs["epochs_trained"]
+            and not self.args.ignore_data_skip
+            and self.state.epoch is not None
+        ):
+            kwargs["steps_trained_in_current_epoch"] = self._packed_resume_offset(
+                epoch, kwargs["steps_in_epoch"]
+            )
         return super()._run_epoch(
             model=model, epoch=epoch, train_dataloader=train_dataloader, **kwargs
         )
+
+    @staticmethod
+    def _set_sampler_epoch(train_dataloader, epoch):
+        # Transformers forwards the epoch one wrapper deep, missing these behind resume's
+        # SkipBatchSampler + BatchSamplerShard, so they would replay a stale cached plan.
+        pending = [train_dataloader]
+        visited = set()
+        samplers = []
+        while pending:
+            current = pending.pop()
+            if id(current) in visited:
+                continue
+            visited.add(id(current))
+            if isinstance(current, (MultipackBatchSampler, LabelBalancedRandomSampler)):
+                current.set_epoch(epoch)
+                samplers.append(current)
+            for attribute in ("batch_sampler", "sampler"):
+                child = getattr(current, attribute, None)
+                if child is not None:
+                    pending.append(child)
+        return samplers
 
     @staticmethod
     def _balanced_sampler_settings(sampler):
@@ -365,6 +384,25 @@ class AxolotlTrainer(
                 "Set ignore_data_skip: true to resume without restoring the previous data position."
             )
         return rounded
+
+    def _packed_resume_offset(self, epoch, steps_in_epoch):
+        # An earlier packed epoch may have run short of len(), so global_step
+        # modulo the steps per epoch no longer locates the in-epoch position.
+        offset = (self.state.epoch - epoch) * steps_in_epoch
+        try:
+            return self._validated_balanced_offset(offset, steps_in_epoch)
+        except ValueError:
+            accumulation = self.args.gradient_accumulation_steps
+            skipped = int(offset) // accumulation * accumulation
+            LOG.warning(
+                "Packed resume position (%.3f batches into epoch %d) is not an optimizer-step "
+                "boundary, so data-parallel size, batch size or accumulation steps likely "
+                "changed. Skipping %d batches; the previous data order is not restored.",
+                offset,
+                epoch,
+                skipped,
+            )
+            return skipped
 
     def _data_parallel_size(self) -> int:
         replicas = getattr(self.args, "world_size", 1)
@@ -844,31 +882,12 @@ class AxolotlTrainer(
                 num_items_in_batch=num_items_in_batch,
             )
 
-        sp_group = self._deepspeed_sequence_parallel_group()
-        if sp_group is None or not model.training:
-            return super().compute_loss(
-                model,
-                inputs,
-                return_outputs=return_outputs,
-                num_items_in_batch=num_items_in_batch,
-            )
-        # transformers' Ulysses loss assumes gradients are averaged over SP ranks; ZeRO sums them
-        result = super().compute_loss(
-            model, inputs, return_outputs=return_outputs, num_items_in_batch=None
+        return super().compute_loss(
+            model,
+            inputs,
+            return_outputs=return_outputs,
+            num_items_in_batch=num_items_in_batch,
         )
-        loss, outputs = result if return_outputs else (result, None)
-        loss = loss / self.accelerator.parallelism_config.sp_size
-        return (loss, outputs) if return_outputs else loss
-
-    @override
-    def training_step(self, *args, **kwargs):
-        loss = super().training_step(*args, **kwargs)
-        pc = getattr(self.accelerator, "parallelism_config", None)
-        if self._deepspeed_sequence_parallel_group() is not None and torch.is_tensor(
-            loss
-        ):
-            loss = loss * pc.sp_size  # undo compute_loss's gradient scaling for logging
-        return loss
 
     @override
     def _prepare_context_parallel_inputs(self, model, inputs):

@@ -85,8 +85,8 @@ implementation.
 ### FSDP2 mixed-precision policy {#sec-fsdp2-mp-policy}
 
 Under FSDP2 every unit (each decoder layer and the root model) gets one
-`MixedPrecisionPolicy` derived from `bf16`/`fp16`: parameters gathered,
-gradients reduced and outputs cast to that dtype. `fsdp_config.mixed_precision_policy`
+`MixedPrecisionPolicy` derived from `bf16`/`fp16`: parameters gathered and
+gradients reduced in that dtype, outputs left in the dtype they were computed in. `fsdp_config.mixed_precision_policy`
 as a mapping changes it. Unset fields keep the derived value, so a mapping changes
 only what it names; the string form (`mixed_precision_policy: bf16`) is accepted but
 has no effect.
@@ -117,10 +117,10 @@ fsdp_config:
   norm: the head is never a unit of its own, because fused heads (TRL DPO/KTO/GRPO,
   cut cross entropy, Liger) read its weight directly, so select it with `$root`.
 - A parent unit's `output_dtype` re-casts what its children return. TRL's DPO
-  computes FP32 log-probs inside the model's forward, and the root's default
-  `output_dtype: bfloat16` rounds them to BF16, unlike a single-GPU run.
-  `output_dtype: float32` at the top level, or the `$root` override above, keeps them
-  FP32.
+  computes FP32 log-probs inside the model's forward; the root sets no `output_dtype`
+  by default, so they stay FP32, as in a single-GPU run. `output_dtype: bfloat16` on
+  the root (top level or `$root`) rounds them to BF16. `output_dtype: float32` on the
+  root casts whatever the model returns, logits included, to FP32.
 - Overrides cannot select modules already sharded on their own by `fp32_norms`
   or expert parallelism. With `lora_fp32_gradients`, top-level `param_dtype` and
   `reduce_dtype` are config errors.

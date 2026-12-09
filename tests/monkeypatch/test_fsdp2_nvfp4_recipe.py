@@ -67,17 +67,13 @@ def test_full_state_broadcast_preserves_buffer_and_parameter_roles(monkeypatch):
 
     source = State()
     target = State().to("meta")
-    real_device = torch.device
-    monkeypatch.setattr(
-        fsdp2.torch,
-        "device",
-        lambda name: real_device("cpu") if name == "cuda" else real_device(name),
-    )
     monkeypatch.setattr(fsdp2.dist, "broadcast", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(fsdp2, "log_gpu_memory_usage", lambda *_args, **_kwargs: None)
 
     fsdp2.fsdp2_load_full_state_dict(
-        SimpleNamespace(is_main_process=True), target, source.state_dict()
+        SimpleNamespace(is_main_process=True, device=torch.device("cpu")),
+        target,
+        source.state_dict(),
     )
 
     assert target.trainable.requires_grad
@@ -108,17 +104,13 @@ def test_full_state_broadcast_into_activation_checkpointed_model(monkeypatch):
     apply_activation_checkpointing(
         target, check_fn=lambda m: isinstance(m, torch.nn.Linear)
     )
-    real_device = torch.device
-    monkeypatch.setattr(
-        fsdp2.torch,
-        "device",
-        lambda name: real_device("cpu") if name == "cuda" else real_device(name),
-    )
     monkeypatch.setattr(fsdp2.dist, "broadcast", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(fsdp2, "log_gpu_memory_usage", lambda *_args, **_kwargs: None)
 
     fsdp2.fsdp2_load_full_state_dict(
-        SimpleNamespace(is_main_process=True), target, source.state_dict()
+        SimpleNamespace(is_main_process=True, device=torch.device("cpu")),
+        target,
+        source.state_dict(),
     )
 
     wrapped = target[0]._checkpoint_wrapped_module

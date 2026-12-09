@@ -176,4 +176,14 @@ def indexer_topk(
             causal = causal | (seq_k[:, None, :] != seq_q[:, :, None])
         scores = scores.masked_fill(causal, float("-inf"))
     topk = min(index_topk, T)
-    return scores.topk(topk, dim=-1).indices.to(torch.int32)
+    values, indices = scores.topk(topk, dim=-1)
+    # a pick past the allowed keys (e.g. left padding) would land on a masked key
+    unpicked = values == float("-inf")
+    indices = indices.masked_fill(unpicked, -1)
+    # a row with no allowed key (padding) would otherwise be fully masked
+    indices[..., 0] = torch.where(
+        unpicked.all(-1),
+        q_offset + torch.arange(S, device=indices.device),
+        indices[..., 0],
+    )
+    return indices.to(torch.int32)

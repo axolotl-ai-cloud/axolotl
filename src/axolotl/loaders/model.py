@@ -4,6 +4,7 @@ Model loader class implementation for loading, configuring, and patching various
 
 from __future__ import annotations
 
+import itertools
 import math
 import os
 from collections.abc import Iterator
@@ -37,6 +38,7 @@ from transformers import (
     PreTrainedModel,
     PreTrainedTokenizerBase,
 )
+from transformers.integrations.accelerate import expand_device_map
 from transformers.integrations.deepspeed import (
     HfTrainerDeepSpeedConfig,
     is_deepspeed_zero3_enabled,
@@ -213,6 +215,37 @@ def should_skip_peft_embedding_upcast(cfg: DictDefault) -> bool:
 def no_split_module_classes(model) -> list[str]:
     """Module class names a device map must keep on one device (transformers stores them as a set)."""
     return sorted(getattr(model, "_no_split_modules", None) or ())
+
+
+def warn_replicated_experts_under_tp(model, tp_size: int) -> bool:
+    """Warn when tensor parallelism left routed experts whole on every TP rank.
+
+    transformers 5.25 moved routed experts from the MoE TP plans to an EP plan, so
+    `tensor_parallel_size` no longer shards them: the math is unchanged, but each TP
+    rank holds every expert.
+    """
+    from torch.distributed.tensor import DTensor
+
+    from axolotl.integrations.expert_parallel.shard import _detect_experts_modules
+
+    replicated = sorted(
+        {
+            type(module).__name__
+            for _, module in _detect_experts_modules(model)
+            if not isinstance(module.down_proj, DTensor)
+        }
+    )
+    if not replicated:
+        return False
+    LOG.warning(
+        "tensor_parallel_size=%d does not shard the routed experts of %s: transformers "
+        "keeps MoE experts out of tensor-parallel plans, so every TP rank holds a full "
+        "copy of them (results are unaffected, memory is not saved). To split the "
+        "experts across GPUs, use `expert_parallel_size` instead of tensor parallelism.",
+        tp_size,
+        ", ".join(replicated),
+    )
+    return True
 
 
 class ModelLoader:
@@ -419,6 +452,9 @@ class ModelLoader:
             self.model_kwargs["use_kernels"] = self.cfg.use_kernels
             if "allow_all_kernels" not in self.model_kwargs:
                 self.model_kwargs["allow_all_kernels"] = self.cfg.use_kernels
+        else:
+            # from_pretrained kernelizes by default; keep hub kernels opt-in
+            self.model_kwargs.setdefault("use_kernels", False)
         self._set_quantization_config()
         self._set_attention_config()
         self._check_model_requirements()
@@ -610,8 +646,10 @@ class ModelLoader:
             self.model.tie_weights()
 
     def _adjust_model_config(self):
+        # enc-dec position tables are fixed at build time; raising the config desyncs them
         if (
             hasattr(self.model, "config")
+            and not getattr(self.model.config, "is_encoder_decoder", False)
             and hasattr(self.model.config, "max_position_embeddings")
             and self.model.config.max_position_embeddings
             and self.cfg.sequence_len > self.model.config.max_position_embeddings
@@ -872,8 +910,8 @@ class ModelLoader:
         return lora_config
 
     def _materialize_trainable_meta_params(self):
-        """Non-rank-0 loads onto meta and PEFT follows the base layer's device; the optimizer is
-        built before `accelerator.prepare`, which remaps its params by `data_ptr()` (0 on meta)."""
+        """Non-rank-0 loads onto meta and PEFT follows the base layer's device; the adapter
+        draw that follows needs real storage on every rank."""
         if not (
             self.cfg.fsdp_config and self.cfg.fsdp_config.cpu_ram_efficient_loading
         ):
@@ -1084,6 +1122,9 @@ class ModelLoader:
             elif "npu" in str(cur_device):
                 self.model_kwargs["device_map"] = "npu:0"
 
+            if self.cfg.ple_cpu_offload:
+                self._map_no_placement_params_to_cpu()
+
         # TODO: can we put the reference model on it's own gpu? I think we have to move
         # logits around to calculate loss
         # if cfg.rl:
@@ -1094,6 +1135,85 @@ class ModelLoader:
         #             )
         #         else:
         #             model_kwargs["device_map"] = "cuda:" + str(torch.cuda.current_device())
+
+    def _model_loader_class(self):
+        """The class ``_build_model`` loads the model with outside its staged paths."""
+        if (
+            self.model_type
+            and self.model_type != "AutoModelForCausalLM"
+            and not self.cfg.trust_remote_code
+            and not self.cfg.gptq
+        ):
+            # Use model type from transformers
+            return getattr(transformers, self.model_type)
+        # Use auto model loader (handles gptq and default cases)
+        return self.auto_model_loader
+
+    def _map_no_placement_params_to_cpu(self):
+        """Leave the ``_no_placement_params`` out of a single-device map so they load into
+        host RAM: transformers concatenates a sharded no-placement table on CPU, then moves
+        it wherever the map places its name, and ``{"": 0}`` places every name.
+
+        Every other module is named, all on the one device, so transformers attaches no
+        dispatch hooks.
+        """
+        device_map = self.model_kwargs.get("device_map")
+        if device_map in (None, "auto"):
+            device_map = {"": int(os.environ.get("LOCAL_RANK", 0))}
+        if not isinstance(device_map, dict) or set(device_map) != {""}:
+            return
+        device = device_map[""]
+        loader_cls = self._model_loader_class()
+        with init_empty_weights():
+            if loader_cls is self.auto_model_loader:
+                model_canvas = loader_cls.from_config(
+                    self.model_config,
+                    trust_remote_code=self.cfg.trust_remote_code or False,
+                )
+            else:
+                model_canvas = loader_cls._from_config(self.model_config)
+        suffixes = getattr(model_canvas, "_no_placement_params", None) or []
+        skipped = {
+            name
+            for name, _ in model_canvas.named_parameters()
+            if any(name.endswith(suffix) for suffix in suffixes)
+        }
+        if not skipped:
+            return
+
+        covering: dict[str, int | str] = {}
+
+        def cover(module, prefix):
+            # transformers matches map keys as unanchored prefixes, so a key such as
+            # `layers.1` would also claim `layers.10.*`: never emit a prefix of a skip
+            for name, child in module.named_children():
+                key = prefix + name
+                if any(target.startswith(key) for target in skipped):
+                    cover(child, f"{key}.")
+                else:
+                    covering[key] = device
+            for name, _ in itertools.chain(
+                module.named_parameters(recurse=False),
+                module.named_buffers(recurse=False),
+            ):
+                key = prefix + name
+                if not any(target.startswith(key) for target in skipped):
+                    covering[key] = device
+
+        cover(model_canvas, "")
+        names = [name for name, _ in model_canvas.named_parameters()]
+        names += [name for name, _ in model_canvas.named_buffers()]
+        on_cpu = {
+            name
+            for name, placed in expand_device_map(covering, names).items()
+            if placed == "cpu"
+        }
+        if on_cpu != skipped:
+            raise ValueError(
+                f"ple_cpu_offload could not build a device map that keeps only "
+                f"{sorted(skipped)} in host RAM"
+            )
+        self.model_kwargs["device_map"] = covering
 
     def _set_quantization_config(self):
         """Set up quantization config (bitsandbytes, awq, gptq, etc.)"""
@@ -1194,6 +1314,12 @@ class ModelLoader:
             if self.cfg.model_config_type == "falcon_h1":
                 # output projection cannot be quantized for Falcon-H1 models
                 bnb_config["llm_int8_skip_modules"] = ["out_proj"]
+            if self.cfg.model_config_type == "cohere_asr_v2":
+                from axolotl.utils.nf4 import architecture_skip_modules
+
+                bnb_config["llm_int8_skip_modules"] = list(
+                    architecture_skip_modules(self.cfg.model_config_type)
+                )
             self.model_kwargs["quantization_config"] = BitsAndBytesConfig(
                 **bnb_config,
             )
@@ -1451,17 +1577,7 @@ class ModelLoader:
             _ = self._configure_zero3_memory_efficient_loading()
             self._native_nvfp4_zero3_loading = _ is not None
 
-            if (
-                self.model_type
-                and self.model_type != "AutoModelForCausalLM"
-                and not self.cfg.trust_remote_code
-                and not self.cfg.gptq
-            ):
-                # Use model type from transformers
-                model_loader_class = getattr(transformers, self.model_type)
-            else:
-                # Use auto model loader (handles gptq and default cases)
-                model_loader_class = self.auto_model_loader
+            model_loader_class = self._model_loader_class()
 
             self.model_kwargs["dtype"] = self.model_kwargs["torch_dtype"]
             if self.cfg.reinit_weights:
@@ -1489,6 +1605,7 @@ class ModelLoader:
             if self.model._tp_size != self.cfg.tensor_parallel_size:
                 self.model._tp_size = self.cfg.tensor_parallel_size
                 self.model._device_mesh = self.model_kwargs["device_mesh"]
+            warn_replicated_experts_under_tp(self.model, self.cfg.tensor_parallel_size)
 
         if self.cfg.experimental_skip_move_to_device is not None:
             skip_move_to_device = self.cfg.experimental_skip_move_to_device

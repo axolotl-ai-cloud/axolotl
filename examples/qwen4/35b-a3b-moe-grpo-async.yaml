@@ -1,0 +1,85 @@
+base_model: Qwen/Qwen4-35B-A3B
+# pins the weights and Qwen's remote tokenizer/processor code
+revision_of_model: 849378c8db0d4537b7c6731738147378729d8920
+trust_remote_code: true
+
+rl: grpo
+
+# experimental (see README)
+# `axolotl vllm-serve` reads this section; vLLM keeps the n-gram table in host RAM and the
+# second GPU leaves room for the KV cache
+vllm:
+  host: 0.0.0.0
+  port: 8000
+  tensor_parallel_size: 2
+  gpu_memory_utilization: 0.85
+  dtype: auto
+  max_model_len: 4096
+
+trl:
+  use_vllm: true
+  async_prefetch: true
+  loss_type: cispo
+  vllm_server_host: 0.0.0.0
+  vllm_server_port: 8000
+  vllm_server_timeout: 600
+  # required with a quantized base: merged weights cannot be folded into 4-bit ones
+  vllm_lora_sync: true
+  num_generations: 8
+  max_completion_length: 2048
+  temperature: 1.0
+  # Qwen4's remote tokenizer returns text unless asked for the token ids rollouts need
+  chat_template_kwargs:
+    tokenize: true
+  reward_funcs:
+    - rewards.accuracy_reward
+
+datasets:
+  - path: openai/gsm8k
+    name: main
+    type: rewards.prompt_transform
+    split: train
+
+skip_prepare_dataset: true
+val_set_size: 0
+output_dir: ./outputs/qwen4-35b-a3b-grpo-async
+
+load_in_4bit: true
+quantize_moe_experts: true
+# keeps the 20.5B n-gram table (38.1 GiB) in host RAM; needs ~45 GB free system RAM
+ple_cpu_offload: true
+
+adapter: qlora
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0
+lora_target_modules:
+  - linear_attn.in_proj_qkv
+  - linear_attn.in_proj_z
+  - linear_attn.in_proj_b
+  - linear_attn.in_proj_a
+  - linear_attn.out_proj
+  - shared_expert.up_proj
+  - shared_expert.down_proj
+  - shared_expert.gate_proj
+  - q_proj
+  - v_proj
+  - k_proj
+  - o_proj
+
+sequence_len: 4096
+micro_batch_size: 1
+gradient_accumulation_steps: 4
+max_steps: 200
+optimizer: adamw_bnb_8bit
+lr_scheduler: constant
+learning_rate: 1.0e-5
+
+bf16: auto
+tf32: false
+activation_checkpointing: true
+logging_steps: 1
+save_steps: 50
+
+# QSA's top-k mask needs sdpa or eager
+attn_implementation: sdpa

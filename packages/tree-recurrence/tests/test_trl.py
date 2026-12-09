@@ -4,6 +4,7 @@
 """The TRL adapter against TRL's own packing: kwargs from collated batches in either
 format, chain rows and batchers, and ``layer_types`` hidden from TRL's check."""
 
+import collections
 import dataclasses
 import math
 
@@ -18,20 +19,31 @@ from tree_recurrence.integrations.trl import (
 )
 from tree_testing import branching_sequences, pack
 
-pytest.importorskip("trl.experimental.async_grpo")
+pytest.importorskip("trl")
+from tree_recurrence.integrations import trl as trl_integration  # noqa: E402
+from tree_recurrence.integrations._trl_compat import (  # noqa: E402
+    async_grpo_attr,
+    in_trainer_module,
+    packing_module,
+)
 from tree_recurrence.integrations.trl import (  # noqa: E402
-    ChainFixedCountBatcher,
     ChainRow,
     ChainTokenBudgetBatcher,
 )
-from trl.experimental.async_grpo import packing  # noqa: E402
-from trl.experimental.async_grpo.async_rollout_worker import RolloutSample  # noqa: E402
-from trl.experimental.async_grpo.packing import TreeRow  # noqa: E402
+
+# TRL 1.18+ keeps async GRPO in trl.trainer; TRL 1.17 in trl.experimental
+NEW_TRL = in_trainer_module()
+packing = packing_module(load=True)
+TreeRow = async_grpo_attr("TreeRow")
+if NEW_TRL:
+    from trl.trainer.async_grpo_trainer import RolloutSample
+else:
+    from trl.experimental.async_grpo.async_rollout_worker import RolloutSample
 
 
 def unsampled(n_tokens):
     """The per-token sampler record of a sample drawn without top-k/top-p truncation or
-    sampler log-probs, for the fields this TRL's ``RolloutSample`` has (TRL 1.17)."""
+    sampler log-probs, for the fields this TRL's ``RolloutSample`` has."""
     fields = {
         "sampling_mask": [[] for _ in range(n_tokens)],
         "sampler_ids": np.full((n_tokens, 0), -1, dtype=np.int64),
@@ -172,7 +184,10 @@ def test_chain_rows_share_nothing():
     assert boundaries["max_length_q"] == max(plan.lengths)
 
 
-@pytest.mark.parametrize("batcher", ["token_budget", "fixed_count"])
+BATCHERS = ["token_budget"] + ([] if NEW_TRL else ["fixed_count"])
+
+
+@pytest.mark.parametrize("batcher", BATCHERS)
 def test_chain_batchers(batcher):
     data = samples(branching_sequences())
     if batcher == "token_budget":
@@ -180,7 +195,9 @@ def test_chain_batchers(batcher):
             data, num_processes=2, token_budget=40, metrics={}
         )
     else:
-        batches = ChainFixedCountBatcher(data, num_processes=2, microbatch_size=6)
+        batches = trl_integration.ChainFixedCountBatcher(
+            data, num_processes=2, microbatch_size=6
+        )
     rows = [row for micro_batch in batches for row in micro_batch]
     assert rows and all(isinstance(row, ChainRow) for row in rows)
     for row in rows:
@@ -201,3 +218,22 @@ def test_hidden_layer_types():
     with hidden_layer_types(model):
         assert config.layer_types is None
     assert config.layer_types == ["linear_attention", "full_attention"]
+
+
+def test_the_fixed_count_batcher_follows_trl():
+    """``ChainFixedCountBatcher`` exists exactly where TRL has ``FixedCountBatcher``."""
+    has = async_grpo_attr("FixedCountBatcher") is not None
+    assert has is (not NEW_TRL)
+    assert hasattr(trl_integration, "ChainFixedCountBatcher") is has
+
+
+def test_an_oversize_sample_is_counted_under_trl_s_metric():
+    """TRL 1.18 renamed the batchers' ``*_total`` metrics ``*_count``."""
+    data = samples(branching_sequences())
+    metrics: collections.defaultdict = collections.defaultdict(list)
+    batches = ChainTokenBudgetBatcher(
+        data, num_processes=2, token_budget=4, metrics=metrics
+    )
+    assert list(batches) == []
+    name = "count" if NEW_TRL else "total"
+    assert dict(metrics) == {f"batch/dropped_oversize_{name}": [1.0] * len(data)}

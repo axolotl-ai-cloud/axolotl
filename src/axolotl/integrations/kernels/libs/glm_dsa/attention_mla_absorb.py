@@ -159,7 +159,8 @@ def _absorb_fwd_kernel(
         idx = tl.load(
             IDX + b * si_b + s * si_s + offs_t * si_t, mask=tmask, other=0
         ).to(tl.int64)
-        valid = tmask & (idx <= s_global)
+        valid = tmask & (idx >= 0) & (idx <= s_global)
+        idx = tl.where(idx >= 0, idx, 0)  # -1 marks no pick; keep its address in bounds
         if HAS_DOC:
             seqk = tl.load(SEQK + b * ssk_b + idx * ssk_s, mask=tmask, other=-1)
             valid = valid & (seqk == seqq_s)
@@ -305,7 +306,8 @@ def _absorb_bwd_kernel(
         idx = tl.load(
             IDX + b * si_b + s * si_s + offs_t * si_t, mask=tmask, other=0
         ).to(tl.int64)
-        valid = tmask & (idx <= s_global)
+        valid = tmask & (idx >= 0) & (idx <= s_global)
+        idx = tl.where(idx >= 0, idx, 0)  # -1 marks no pick; keep its address in bounds
         if HAS_DOC:
             seqk = tl.load(SEQK + b * ssk_b + idx * ssk_s, mask=tmask, other=-1)
             valid = valid & (seqk == seqq_s)

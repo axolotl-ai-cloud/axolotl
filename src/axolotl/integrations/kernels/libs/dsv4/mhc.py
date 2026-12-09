@@ -609,7 +609,7 @@ def hyperconnection_forward(
     base = base.to(dtype) if base.dtype != dtype else base
     *lead, _, hidden = hidden_streams.shape
     streams_flat = hidden_streams.reshape(-1, hc * hidden)
-    mixes = _rmsnorm_linear(streams_flat, fn, input_norm.eps)
+    mixes = _rmsnorm_linear(streams_flat, fn, input_norm.variance_epsilon)
     pre, post, comb = sinkhorn_mix(mixes, scale, base, hc, iters, eps, post_mult)
     collapsed = (
         _Collapse.apply(pre, hidden_streams.reshape(-1, hc, hidden))

@@ -12,9 +12,10 @@ import torch
 from accelerate.data_loader import (
     BatchSamplerShard,
     DataLoaderShard,
+    prepare_data_loader,
     skip_first_batches,
 )
-from torch.utils.data import BatchSampler, RandomSampler
+from torch.utils.data import BatchSampler, DataLoader, RandomSampler
 from transformers import Trainer, TrainerCallback, TrainingArguments
 
 from axolotl.core.trainers.base import AxolotlTrainer
@@ -198,6 +199,182 @@ def test_actual_checkpoint_resume(
     torch.testing.assert_close(
         restored.model.weight, original.model.weight, rtol=0, atol=0
     )
+
+
+def make_prepared_packed_loader(rank, replicas=2):
+    dataset = IndexDataset()
+    sampler = MultipackBatchSampler(
+        RandomSampler(dataset),
+        batch_size=1,
+        batch_max_len=16,
+        lengths=np.full(len(dataset), 4),
+        bin_size=4,
+        num_processes=1,
+        seed=42,
+    )
+    # As in production: len() caches a plan from the global RNG before Accelerate
+    # swaps in its seedable sampler, which then decides each epoch's plan.
+    len(sampler)
+    loader = DataLoader(dataset, batch_sampler=sampler, collate_fn=tensor_collator)
+    return prepare_data_loader(
+        loader,
+        num_processes=replicas,
+        process_index=rank,
+        even_batches=False,
+        use_seedable_sampler=True,
+        data_seed=42,
+    )
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("checkpoint_epoch", [0, 1])
+def test_unbalanced_packed_resume_behind_shard_wrappers(
+    tmp_path, rank, checkpoint_epoch, monkeypatch
+):
+    monkeypatch.setenv("ACCELERATE_USE_CPU", "true")
+    # 259 samples of 4 tokens pack into 65 bins of 16: 32 per rank, 16 steps per epoch.
+    save_step = checkpoint_epoch * 16 + 3
+    max_steps = save_step + 3
+
+    class ResumeTrainer(AxolotlTrainer):
+        def get_train_dataloader(self):
+            return make_prepared_packed_loader(rank)
+
+    def make_trainer(output_dir):
+        return ResumeTrainer(
+            model=TraceModel(),
+            args=ResumeTrainingArguments(
+                output_dir=str(output_dir),
+                use_cpu=True,
+                max_steps=max_steps,
+                gradient_accumulation_steps=2,
+                per_device_train_batch_size=1,
+                save_steps=save_step,
+                logging_strategy="no",
+                report_to="none",
+                disable_tqdm=True,
+                dataloader_pin_memory=False,
+            ),
+            train_dataset=IndexDataset(),
+        )
+
+    original = make_trainer(tmp_path / "original")
+
+    class SaveTrace(TrainerCallback):
+        count = None
+
+        def on_save(self, args, state, control, **kwargs):
+            if state.global_step == save_step:
+                self.count = len(original.model.trace)
+
+    saved = SaveTrace()
+    original.add_callback(saved)
+    original.train()
+    restored = make_trainer(tmp_path / "restored")
+    restored.train(
+        resume_from_checkpoint=str(tmp_path / "original" / f"checkpoint-{save_step}")
+    )
+    assert saved.count == 2 * save_step
+    assert restored.model.trace == original.model.trace[saved.count :]
+    assert len(restored.model.trace) == 6
+    torch.testing.assert_close(
+        restored.model.weight, original.model.weight, rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("save_step", [34, 47])
+@pytest.mark.parametrize("ignore_data_skip", [False, True])
+def test_unbalanced_packed_resume_after_short_epoch(
+    tmp_path, rank, save_step, ignore_data_skip, monkeypatch
+):
+    monkeypatch.setenv("ACCELERATE_USE_CPU", "true")
+    generate_batches = MultipackBatchSampler.generate_batches
+
+    def short_second_epoch(self, set_stats=False):
+        batches = generate_batches(self, set_stats=set_stats)
+        # 63 of the 65 bins len() promised: 31 batches per rank, so epoch 1 takes 15
+        # optimizer steps instead of 16 and leaves one micro-batch to epoch 2's first.
+        return batches[:63] if self.epoch == 1 else batches
+
+    monkeypatch.setattr(MultipackBatchSampler, "generate_batches", short_second_epoch)
+    max_steps = save_step + 3
+
+    class ResumeTrainer(AxolotlTrainer):
+        def get_train_dataloader(self):
+            return make_prepared_packed_loader(rank)
+
+    def make_trainer(output_dir, **kwargs):
+        return ResumeTrainer(
+            model=TraceModel(),
+            args=ResumeTrainingArguments(
+                output_dir=str(output_dir),
+                use_cpu=True,
+                max_steps=max_steps,
+                gradient_accumulation_steps=2,
+                per_device_train_batch_size=1,
+                sample_packing=True,
+                save_steps=save_step,
+                logging_strategy="no",
+                report_to="none",
+                disable_tqdm=True,
+                dataloader_pin_memory=False,
+                **kwargs,
+            ),
+            train_dataset=IndexDataset(),
+        )
+
+    original = make_trainer(tmp_path / "original")
+
+    class SaveTrace(TrainerCallback):
+        def __init__(self):
+            self.epoch_starts = []
+            self.count = self.epoch = None
+
+        def on_epoch_begin(self, args, state, control, **kwargs):
+            self.epoch_starts.append(len(original.model.trace))
+
+        def on_save(self, args, state, control, **kwargs):
+            if state.global_step == save_step:
+                self.count = len(original.model.trace)
+                self.epoch = int(state.epoch)
+
+    saved = SaveTrace()
+    original.add_callback(saved)
+    original.train()
+    assert saved.epoch_starts[:3] == [0, 32, 63]
+    # 34 sits 3 steps into epoch 2; 47 ends epoch 2, so the resume starts epoch 3.
+    assert saved.epoch == (2 if save_step == 34 else 3)
+    restored = make_trainer(tmp_path / "restored", ignore_data_skip=ignore_data_skip)
+    restored.train(
+        resume_from_checkpoint=str(tmp_path / "original" / f"checkpoint-{save_step}")
+    )
+    start = saved.epoch_starts[saved.epoch] if ignore_data_skip else saved.count
+    assert len(restored.model.trace) == 6
+    assert restored.model.trace == original.model.trace[start : start + 6]
+    if not ignore_data_skip:
+        assert start + 6 == len(original.model.trace)
+        torch.testing.assert_close(
+            restored.model.weight, original.model.weight, rtol=0, atol=0
+        )
+
+
+def test_packed_resume_offset_gate_and_changed_epoch_length():
+    trainer = object.__new__(AxolotlTrainer)
+    for packing, pretraining, expected in (
+        (True, False, True),
+        (False, False, False),
+        (True, True, False),
+    ):
+        trainer.args = SimpleNamespace(sample_packing=packing, pretraining=pretraining)
+        assert trainer._resumes_from_state_epoch() is expected
+
+    trainer.args = SimpleNamespace(gradient_accumulation_steps=4)
+    trainer.state = SimpleNamespace(epoch=2 + 12 / 32)
+    assert trainer._packed_resume_offset(2, 32) == 12
+    # A resized data-parallel group rescales the epoch off a step boundary.
+    assert trainer._packed_resume_offset(2, 24) == 8
+    assert trainer._packed_resume_offset(2, 20) == 4
 
 
 @pytest.mark.parametrize("kind", ["packed", "padded", "flattened"])

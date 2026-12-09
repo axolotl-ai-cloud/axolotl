@@ -69,8 +69,10 @@ def test_schema(min_base_cfg, policy, extra, error):
     assert validate_config(cfg).fsdp_config.mixed_precision_policy == policy
 
 
-BASE = MixedPrecisionPolicy(BF16, BF16, BF16)
+# accelerate's bf16 FSDP2 policy: no output_dtype, so outputs keep the dtype computed
+BASE = MixedPrecisionPolicy(BF16, BF16)
 TOP_FP32_OUT = {"output_dtype": "float32"}
+ROOT_BF16_OUT = {"overrides": [{"modules": ["$root"], "output_dtype": "bfloat16"}]}
 
 
 @pytest.mark.parametrize(
@@ -78,20 +80,28 @@ TOP_FP32_OUT = {"output_dtype": "float32"}
     [
         (BASE, False, None, None, None, None),
         (BASE, True, None, None, None, None),
-        (BASE, False, {}, (BF16, BF16, BF16, True), [], (BF16, BF16, BF16, True)),
+        (BASE, False, {}, (BF16, BF16, None, True), [], (BF16, BF16, None, True)),
         (
             BASE,
             False,
             ROOT_FP32_OUT,
-            (BF16, BF16, BF16, True),
+            (BF16, BF16, None, True),
             [(BF16, BF16, FP32, True)],
             (BF16, BF16, FP32, True),
         ),
         (
             BASE,
+            False,
+            ROOT_BF16_OUT,
+            (BF16, BF16, None, True),
+            [(BF16, BF16, BF16, True)],
+            (BF16, BF16, BF16, True),
+        ),
+        (
+            BASE,
             True,
             ROOT_FP32_OUT,
-            (None, FP32, BF16, True),
+            (None, FP32, None, True),
             [(None, FP32, FP32, True)],
             (None, FP32, FP32, True),
         ),
@@ -99,7 +109,7 @@ TOP_FP32_OUT = {"output_dtype": "float32"}
             BASE,
             False,
             TOP_FP32_OUT,
-            (BF16, BF16, BF16, True),
+            (BF16, BF16, None, True),
             [],
             (BF16, BF16, FP32, True),
         ),
@@ -107,7 +117,7 @@ TOP_FP32_OUT = {"output_dtype": "float32"}
             BASE,
             True,
             TOP_FP32_OUT,
-            (None, FP32, BF16, True),
+            (None, FP32, None, True),
             [],
             (None, FP32, FP32, True),
         ),
@@ -121,8 +131,8 @@ TOP_FP32_OUT = {"output_dtype": "float32"}
                     {"modules": ["b"], "output_dtype": "float16"},
                 ],
             },
-            (BF16, BF16, BF16, True),
-            [(FP32, BF16, BF16, True), (BF16, BF16, torch.float16, True)],
+            (BF16, BF16, None, True),
+            [(FP32, BF16, None, True), (BF16, BF16, torch.float16, True)],
             (FP32, BF16, FP32, True),
         ),
         (
@@ -132,7 +142,7 @@ TOP_FP32_OUT = {"output_dtype": "float32"}
                 **TOP_FP32_OUT,
                 "overrides": [{"modules": ["$root"], "output_dtype": "native"}],
             },
-            (BF16, BF16, BF16, True),
+            (BF16, BF16, None, True),
             [(BF16, BF16, None, True)],
             (BF16, BF16, None, True),
         ),
@@ -147,9 +157,9 @@ TOP_FP32_OUT = {"output_dtype": "float32"}
                     {"modules": ["a"], "param_dtype": "bfloat16"},
                 ],
             },
-            (FP32, BF16, BF16, False),
-            [(FP32, None, BF16, False), (BF16, BF16, BF16, False)],
-            (FP32, BF16, BF16, False),
+            (FP32, BF16, None, False),
+            [(FP32, None, None, False), (BF16, BF16, None, False)],
+            (FP32, BF16, None, False),
         ),
         (
             MixedPrecisionPolicy(),
@@ -165,6 +175,7 @@ TOP_FP32_OUT = {"output_dtype": "float32"}
         "unset_lora",
         "empty",
         "root_override",
+        "root_bf16_output",
         "root_override_lora",
         "top_level_output",
         "top_level_output_lora",
@@ -257,7 +268,7 @@ def _wrap(mapping, fp32_norms=None):
     return units, logits.dtype, plugin.mixed_precision_policy, applied
 
 
-DEFAULT = (BF16, BF16, BF16, True)
+DEFAULT = (BF16, BF16, None, True)
 
 
 @pytest.mark.parametrize(
@@ -274,7 +285,7 @@ DEFAULT = (BF16, BF16, BF16, True)
             },
             {
                 "": (BF16, BF16, FP32, True),
-                "model.layers.0.mlp": (FP32, BF16, BF16, True),
+                "model.layers.0.mlp": (FP32, BF16, None, True),
                 "model.layers.0": (BF16, BF16, None, True),
                 "model.layers.1": (BF16, BF16, None, True),
             },
@@ -289,12 +300,24 @@ DEFAULT = (BF16, BF16, BF16, True)
         ),
         (
             {"param_dtype": "float32"},
-            {"": (FP32, BF16, BF16, True), "model.layers.0": (FP32, BF16, BF16, True)},
+            {"": (FP32, BF16, None, True), "model.layers.0": (FP32, BF16, None, True)},
+            FP32,
+            (FP32, BF16, None, True),
+        ),
+        (
+            ROOT_BF16_OUT,
+            {"": (BF16, BF16, BF16, True), "model.layers.0": DEFAULT},
             BF16,
-            (FP32, BF16, BF16, True),
+            DEFAULT,
         ),
     ],
-    ids=["no_mapping", "overrides", "top_level_output", "top_level_param"],
+    ids=[
+        "no_mapping",
+        "overrides",
+        "top_level_output",
+        "top_level_param",
+        "root_bf16_output",
+    ],
 )
 def test_wrap(gloo, mapping, expected, logits_dtype, applied_default):
     units, dtype, plugin_policy, applied = _wrap(mapping)

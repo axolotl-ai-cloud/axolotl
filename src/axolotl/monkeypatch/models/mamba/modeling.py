@@ -46,7 +46,7 @@ _FAMILIES = {
         "prefix": "FalconMamba",
         "seq_idx_kernels": (),
         "conv": "causal_conv1d_fn",
-        "fused": "mamba_inner_fn",
+        "fused": None,
         "scan": "mamba_selective_scan",
     },
     "mamba2": {
@@ -184,7 +184,9 @@ def _unfused_packed_scan(mod, mixer, segments: PackedSegments, family: dict):
     A conv kernel that takes ``seq_idx`` resets on its own and is left alone.
     """
     fused, scan, conv = family["fused"], family["scan"], family["conv"]
-    originals = {name: getattr(mod, name) for name in (fused, scan, conv)}
+    originals = {
+        name: getattr(mod, name) for name in (fused, scan, conv) if name is not None
+    }
 
     @functools.wraps(originals[scan])
     def packed_scan(u, delta, A, B, C, D=None, z=None, delta_bias=None, **kwargs):
@@ -200,7 +202,8 @@ def _unfused_packed_scan(mod, mixer, segments: PackedSegments, family: dict):
 
     # returning None is the stock "no fused kernel" signal; the forward then
     # continues on the unfused branch
-    setattr(mod, fused, lambda *args, **kwargs: None)
+    if fused is not None:
+        setattr(mod, fused, lambda *args, **kwargs: None)
     setattr(mod, scan, packed_scan)
     if kernel_accepts(kernelized_copy(mixer, originals[conv]), "seq_idx") is not True:
         setattr(mod, conv, packed_conv)

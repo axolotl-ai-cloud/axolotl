@@ -26,28 +26,28 @@ class _Trainer(DistributedParallelMixin):
         return None
 
 
-def _model_that_forbids_parameter_walks():
-    model = nn.Linear(2, 2)
-    model.parameters = MagicMock(side_effect=AssertionError("parameters() walked"))
-    return model
-
-
-def test_default_path_skips_parameter_walk():
+def test_default_path_hands_the_parameters_to_accelerate_unwalked():
     trainer = _Trainer()
-    model = _model_that_forbids_parameter_walks()
-    with (
-        patch.object(Trainer, "_clip_grad_norm", return_value=torch.tensor(1.0)),
-        patch.object(Trainer, "_get_grad_norm", return_value=torch.tensor(2.0)),
+    trainer.accelerator.clip_grad_norm_.return_value = torch.tensor(1.0)
+    model = nn.Linear(2, 2)
+    params = object()
+    model.parameters = MagicMock(return_value=params)
+    with patch.object(
+        Trainer, "_get_grad_norm", side_effect=lambda _model, norm: norm + 1
     ):
         assert trainer._clip_grad_norm(model).item() == 1.0
         assert trainer._get_grad_norm(model).item() == 2.0
+    assert trainer.accelerator.clip_grad_norm_.call_args_list == [
+        ((params, 1.0),),
+        ((params, float("inf")),),
+    ]
 
 
 def test_cpu_offload_path_still_walks_parameters():
     trainer = _Trainer(offload=True)
+    trainer.accelerator.clip_grad_norm_.return_value = torch.tensor(1.0)
     model = nn.Linear(2, 2)
     with (
-        patch.object(Trainer, "_clip_grad_norm", return_value=torch.tensor(1.0)),
         patch.object(Trainer, "_get_grad_norm", return_value=torch.tensor(2.0)),
         patch(
             "axolotl.utils.gradient_clipping.has_cpu_offloaded_dtensor_gradients",

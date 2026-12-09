@@ -1,4 +1,10 @@
 examples:
+  # December 2026
+  - name: cohere-transcribe-2
+    title: Cohere Transcribe 2
+  - name: qwen4
+    title: Qwen 4
+
   # October 2026
   - name: mistral-large-4
     title: Mistral Large 4

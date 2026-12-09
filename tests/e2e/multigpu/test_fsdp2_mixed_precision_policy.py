@@ -1,4 +1,4 @@
-"""A root `output_dtype: float32` keeps TRL DPO log-probs fp32 under FSDP2."""
+"""The root unit's `output_dtype` decides whether TRL DPO log-probs stay fp32 under FSDP2."""
 
 import os
 from pathlib import Path
@@ -26,11 +26,12 @@ def _logged(run_dir: str, tag: str) -> list[float]:
 @pytest.mark.parametrize(
     "mixed_precision_policy, bf16_exact",
     [
-        (None, True),
+        (None, False),
+        ({"overrides": [{"modules": ["$root"], "output_dtype": "bfloat16"}]}, True),
         ({"overrides": [{"modules": ["$root"], "output_dtype": "float32"}]}, False),
         ({"output_dtype": "float32"}, False),
     ],
-    ids=["default", "root_fp32_output", "top_level_fp32_output"],
+    ids=["default", "root_bf16_output", "root_fp32_output", "top_level_fp32_output"],
 )
 def test_dpo_lora_root_output_dtype(temp_dir, mixed_precision_policy, bf16_exact):
     fsdp_config = {

@@ -305,7 +305,7 @@ class TestActivationOffloading:
 
         torch.manual_seed(0)
         model = AutoModelForCausalLM.from_pretrained(
-            "HuggingFaceTB/SmolLM2-135M", dtype=torch.bfloat16
+            "HuggingFaceTB/SmolLM2-135M", dtype=torch.bfloat16, use_kernels=False
         ).to("cuda")
         model.train()
         model.gradient_checkpointing_enable(

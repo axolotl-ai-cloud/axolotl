@@ -152,6 +152,7 @@ def load_sharded_model(
             dtype=torch.float32,
             _attn_implementation=model_config._attn_implementation,
             trust_remote_code=cfg.trust_remote_code,
+            use_kernels=bool(cfg.use_kernels),
         )
         dtype = torch_dtype if not cfg.float32 else None
         model.to(dtype=dtype, device="cpu" if low_memory else cfg.local_rank)

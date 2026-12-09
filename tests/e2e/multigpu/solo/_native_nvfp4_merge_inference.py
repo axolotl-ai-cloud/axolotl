@@ -32,7 +32,9 @@ def main():
     unset_hf_deepspeed_config()
     merge_lora_sharded_efficient(args.base, args.adapter, args.merged, device="cpu")
     model = (
-        AutoModelForCausalLM.from_pretrained(args.merged, torch_dtype=torch.bfloat16)
+        AutoModelForCausalLM.from_pretrained(
+            args.merged, torch_dtype=torch.bfloat16, use_kernels=False
+        )
         .cuda()
         .eval()
     )

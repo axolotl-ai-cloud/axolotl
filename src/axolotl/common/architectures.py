@@ -15,6 +15,7 @@ MOE_ARCH_BLOCK = {
     "qwen3_5_moe": "Qwen3_5MoeSparseMoeBlock",
     "qwen3_vl_moe": "Qwen3VLMoeTextSparseMoeBlock",
     "qwen4_exp_text": "Qwen4ExpTextSparseMoeBlock",
+    "qwen4_moe_text": "Qwen4MoeTextSparseMoeBlock",
     "deepseek_v2": "DeepseekV2MoE",
     "deepseek_v3": "DeepseekV3MoE",
     "mistral4": "Mistral4MoE",

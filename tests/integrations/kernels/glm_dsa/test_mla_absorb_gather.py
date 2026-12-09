@@ -149,3 +149,46 @@ def test_gather_docmask_matches_dense_under_packing():
     # doc mask must actually change the result vs causal-only (no seq)
     on = mla_absorb_attn(q.clone(), k.clone(), idx, scale, 0)
     assert (og.float() - on.float())[:, :, no_dup, :].abs().max().item() > 1e-2
+
+
+def _distinct_causal_topk_with_sentinels(B, S, TOPK, device):
+    """Each query's latest distinct causal keys, then -1 where fewer than TOPK exist."""
+    idx = torch.full((B, S, TOPK), -1, dtype=torch.int32, device=device)
+    for s in range(S):
+        keys = torch.arange(max(0, s - TOPK + 1), s + 1, device=device)
+        idx[:, s, : keys.numel()] = keys.to(torch.int32)
+    return idx
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_gather_skips_unpicked_sentinels_and_matches_dense(packed):
+    """-1 marks no pick: the gather must neither read nor scatter its slot, and must match dense."""
+    torch.manual_seed(2)
+    B, H, S, TOPK = 1, 16, 64, 24
+    q = torch.randn(B, H, S, DQK, device=DEV, dtype=torch.bfloat16)
+    k = torch.randn(B, S, DQK, device=DEV, dtype=torch.bfloat16)
+    idx = _distinct_causal_topk_with_sentinels(B, S, TOPK, DEV)
+    # a padding query that picks only itself
+    idx[:, 40] = -1
+    idx[:, 40, 0] = 40
+    seq = None
+    if packed:
+        seq = (torch.arange(S, device=DEV) >= 30).to(torch.int32)[None].expand(B, -1)
+        seq = seq.contiguous()
+    scale = 1.0 / (DQK**0.5)
+
+    qg = q.clone().requires_grad_(True)
+    kg = k.clone().requires_grad_(True)
+    og = mla_absorb_attn(qg, kg, idx, scale, 0, seq, seq)
+    og.float().pow(2).mean().backward()
+
+    qd = q.clone().requires_grad_(True)
+    kd = k.clone().requires_grad_(True)
+    od = dense_masked_out_latent(qd, kd, idx, scale, 0, seq, seq)
+    od.float().pow(2).mean().backward()
+
+    for got in (og, qg.grad, kg.grad):
+        assert torch.isfinite(got).all()
+    assert (og.float() - od.float()).abs().max().item() < 5e-2
+    assert (qg.grad.float() - qd.grad.float()).abs().max().item() < 5e-2
+    assert (kg.grad.float() - kd.grad.float()).abs().max().item() < 5e-2
