@@ -12,7 +12,8 @@ from trl.trainer.grpo_trainer import RewardFunc
 
 from axolotl.core.trainers.async_grpo.config import AxolotlAsyncGRPOConfig
 from axolotl.core.trainers.async_grpo.trainer import AxolotlAsyncGRPOTrainer
-from axolotl.core.trainers.grpo.args import AxolotlGRPOConfig
+from axolotl.core.trainers.grpo.args import AxolotlGRPOConfig, AxolotlMOPDConfig
+from axolotl.core.trainers.grpo.mopd import AxolotlMOPDTrainer, zero_reward
 from axolotl.core.trainers.grpo.trainer import (
     AxolotlGRPOContextParallelTrainer,
     AxolotlGRPOSequenceParallelTrainer,  # noqa: F401  deprecated alias, kept importable
@@ -41,6 +42,7 @@ class GRPOStrategy:
         context_parallel: bool = False,
         async_grpo: bool = False,
         sequence_parallel: bool | None = None,
+        mopd: bool = False,
     ) -> (
         type[AxolotlGRPOTrainer]
         | type[AxolotlGRPOContextParallelTrainer]
@@ -58,6 +60,8 @@ class GRPOStrategy:
                 "context_parallel and async_grpo cannot both be enabled. "
                 "Disable one of context_parallel_size > 1 or async_prefetch."
             )
+        if mopd:
+            return AxolotlMOPDTrainer
         if context_parallel:
             return AxolotlGRPOContextParallelTrainer
         if async_grpo:
@@ -66,8 +70,10 @@ class GRPOStrategy:
 
     @classmethod
     def get_training_args_class(
-        cls, async_grpo: bool = False
+        cls, async_grpo: bool = False, mopd: bool = False
     ) -> type[AxolotlGRPOConfig] | type[AxolotlAsyncGRPOConfig]:
+        if mopd:
+            return AxolotlMOPDConfig
         if async_grpo:
             return AxolotlAsyncGRPOConfig
         return AxolotlGRPOConfig
@@ -313,6 +319,12 @@ class GRPOStrategy:
         reward_funcs.extend(PluginManager.get_instance().get_reward_funcs(cfg))
         if reward_funcs:
             trainer_args.append(reward_funcs)
+        elif cfg.mopd:
+            if cfg.mopd.reward_weight:
+                raise ValueError(
+                    "`mopd.reward_weight > 0` requires `trl.reward_funcs`."
+                )
+            trainer_args.append([zero_reward])
 
         return trainer_args
 
@@ -325,6 +337,8 @@ class GRPOStrategy:
             )
         if cfg.trl and cfg.trl.rollout_func:
             trainer_kwargs["rollout_func"] = cls.get_rollout_func(cfg.trl.rollout_func)
+        if cfg.mopd:
+            trainer_kwargs["mopd_config"] = cfg.mopd
 
         return trainer_kwargs
 
