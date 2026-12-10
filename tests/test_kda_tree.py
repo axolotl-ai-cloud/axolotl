@@ -109,7 +109,7 @@ def _kimi(monkeypatch):
 
 
 def test_kimi_linear_switches_to_tree_attention():
-    from trl.experimental.async_grpo import packing
+    from trl.trainer import async_grpo_trainer as packing
 
     from axolotl.model_support.kimi_linear.configuration_kimi import (
         KimiLinearConfig,

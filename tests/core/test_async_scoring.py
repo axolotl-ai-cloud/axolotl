@@ -9,7 +9,7 @@ from collections import defaultdict
 import numpy as np
 import pytest
 import torch
-from async_test_utils import StubTransfer, StubWorker, reference_tree_attention
+from async_test_utils import StubWorker, reference_tree_attention, stub_trl
 from datasets import Dataset
 from transformers import (
     AutoModelForCausalLM,
@@ -17,8 +17,8 @@ from transformers import (
     LlamaConfig,
     TrainerCallback,
 )
-from trl.experimental.async_grpo import async_grpo_trainer, packing
-from trl.experimental.async_grpo.async_rollout_worker import RolloutGroup
+from trl.trainer import async_grpo_trainer, async_grpo_trainer as packing
+from trl.trainer.async_grpo_trainer import RolloutGroup
 from trl.trainer.utils import pad
 
 from axolotl.core.trainers.async_grpo.progress import RolloutProgress, RolloutStop
@@ -30,7 +30,10 @@ from axolotl.core.trainers.async_grpo.scoring import (
     TrainerScorer,
     chunk_inputs,
 )
-from axolotl.core.trainers.async_grpo.trl_compat import unsampled_fields
+from axolotl.core.trainers.async_grpo.trl_compat import (
+    chain_to_sequences,
+    unsampled_fields,
+)
 from axolotl.core.trainers.ebft.async_rollout import (
     EBFTRolloutLoop,
     reference_ids,
@@ -87,8 +90,17 @@ def tiny_model(tokenizer, attn_implementation="sdpa"):
     ).eval()
 
 
-def rollout_loop(tokenizer, rows, **kwargs):
+def rollout_loop(tokenizer, rows, max_tokens=256, **kwargs):
+    config = AxolotlAsyncEBFTConfig(
+        output_dir="unused",
+        use_cpu=True,
+        report_to=[],
+        num_generations=4,
+        max_completion_length=max_tokens,
+        ebft_feature_layers=LAYER_FRACTIONS,
+    )
     return EBFTRolloutLoop(
+        config,
         model_name="m",
         dataset=Dataset.from_list(rows),
         reward_funcs=[],
@@ -96,6 +108,7 @@ def rollout_loop(tokenizer, rows, **kwargs):
         eos_token_ids=[tokenizer.eos_token_id],
         rollout_buffer=queue.Queue(),
         model_version_value=mp.Value("i", 0),
+        token_allowance=mp.Value("q", 1 << 40),
         heartbeat_value=mp.Value("d", 0.0),
         failed_event=mp.Event(),
         exception_info_queue=mp.Queue(),
@@ -112,7 +125,7 @@ def run_group(loop, group_id, row, sample, num_generations):
 
     async def go():
         results = [
-            await loop._generate_one(row["prompt"], {}, [], group_id)
+            await loop.generate_one(row["prompt"], [], group_id)
             for _ in range(num_generations)
         ]
         group = RolloutGroup(
@@ -122,13 +135,14 @@ def run_group(loop, group_id, row, sample, num_generations):
                 for key, value in row.items()
                 if key != "prompt"
             },
-            completions=[r[0] for r in results],
-            completions_ids=[r[1] for r in results],
-            completions_sequences=[r[2] for r in results],
+            completions=[r.completion for r in results],
+            completions_ids=[r.completion_ids for r in results],
+            completions_sequences=[chain_to_sequences(r)[0] for r in results],
             tool_call_counts=[0] * num_generations,
             tool_failure_counts=[0] * num_generations,
             model_version=0,
             group_id=group_id,
+            row_index=group_id,
             env_rewards=[],
             rollout_rewards=[None] * num_generations,
         )
@@ -504,7 +518,7 @@ class TestStepPlanner:
                 row.samples[0] for row in step if row.samples[0]["score_uid"] < 0
             ]
             assert not filler["completion_mask"].any()
-        assert sum(metrics["batch/filler_rows_total"]) == 2
+        assert sum(metrics["batch/filler_rows_count"]) == 2
 
     def test_drops_a_group_that_fits_no_step(self):
         groups = [
@@ -517,7 +531,7 @@ class TestStepPlanner:
         micro_batches, metrics = self._plan(
             groups, steps=1, token_budget=16, n=1, progress=progress
         )
-        assert sum(metrics["batch/dropped_oversize_group_total"]) == 1
+        assert sum(metrics["batch/dropped_oversize_group_count"]) == 1
         assert {
             s["group_id"] for mb in micro_batches for row in mb for s in row.samples
         } == {1, 2}
@@ -624,16 +638,16 @@ def _ebft_cpu_trainer(tokenizer, tmp_path, monkeypatch, passes=1, **overrides):
         ebft_feature_layers=LAYER_FRACTIONS,
         ebft_embed_method="mean_pooling",
         ebft_diversity_coef=0.5,
-        **{"max_steps": 2, "token_budget": 0, **overrides},
+        # One group's rollouts, 60-67 tokens with their shared prompt, per row.
+        **{"max_steps": 2, "token_budget": 72, **overrides},
     )
-    trainer = AxolotlAsyncEBFTTrainer(
-        model,
-        args=args,
-        train_dataset=Dataset.from_list(rows),
-        processing_class=tokenizer,
-        rollout_worker=StubWorker(samples),
-        weight_transfer=StubTransfer(),
-    )
+    with stub_trl(StubWorker(samples)):
+        trainer = AxolotlAsyncEBFTTrainer(
+            model,
+            args=args,
+            train_dataset=Dataset.from_list(rows),
+            processing_class=tokenizer,
+        )
     assert isinstance(trainer.rollout_queue._inner, GroupedQueue)
     return trainer
 
@@ -725,7 +739,11 @@ def test_steps_with_no_trainable_samples_take_a_zero_loss(
     step_logs = [log for log in trainer.state.log_history if "loss" in log]
     assert [log["loss"] for log in step_logs] == [0.0, 0.0]
     assert all(log["sample/excluded_frac"] == 1.0 for log in step_logs)
-    assert not any("ratio" in log or "kl" in log for log in step_logs)
+    assert not any(
+        key.startswith(("sampling/importance_sampling_ratio", "sampling/sampling_logp"))
+        for log in step_logs
+        for key in log
+    )
     # The cold sync only: neither step changed the weights.
     assert trainer.weight_transfer.syncs == 1
 
@@ -802,9 +820,9 @@ def test_a_step_that_trains_nothing_updates_neither_weights_nor_policy_version(
     assert trainer.weight_transfer.syncs == 2
     assert trainer.rollout_worker.versions == [1, 2]
     first, second = [log for log in trainer.state.log_history if "loss" in log]
-    assert "batch/empty_steps_total" not in first and first["loss"] != 0.0
-    assert second["batch/empty_steps_total"] == 1.0 and second["loss"] == 0.0
-    assert second["perf/weight_sync_skipped_total"] == 1.0
+    assert "batch/empty_steps_count" not in first and first["loss"] != 0.0
+    assert second["batch/empty_steps_count"] == 1.0 and second["loss"] == 0.0
+    assert second["perf/weight_sync_skipped_count"] == 1.0
 
 
 def test_ebft_strategy_routes_async_prefetch_to_trl(tmp_path):

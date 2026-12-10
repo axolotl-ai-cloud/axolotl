@@ -33,7 +33,7 @@ FAMILIES = {
 
 @pytest.fixture
 def lfm2_family(request, monkeypatch):
-    from trl.experimental.async_grpo import packing
+    from trl.trainer import async_grpo_trainer as packing
 
     model_type = request.param
     prefix, config_kwargs = FAMILIES[model_type]

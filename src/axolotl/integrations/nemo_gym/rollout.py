@@ -12,22 +12,20 @@ generates against our vLLM server through its model proxy, executes tool calls o
 resource servers, verifies the outcome and returns the prompt and generated token
 IDs and logprobs of every model call along with the reward. ``NemoGymRolloutLoop``
 runs in async GRPO's rollout process and sends each rollout to an agent instead of
-generating itself. It rebuilds training rows from the returned model calls with
-TRL's multi-turn reconciler and scores the agent's reward as a reward column.
+generating itself. TRL's multi-turn reconciler rebuilds training rows from the
+returned model calls, and the agent's reward is scored as a reward column.
 """
 
 from __future__ import annotations
 
 import asyncio
 import copy
-import time
-import uuid
 from typing import Any
 
 import aiohttp
 
 from axolotl.core.trainers.async_grpo.rollout import AxolotlRolloutLoop
-from axolotl.core.trainers.async_grpo.trl_compat import TurnRecord, chain_to_sequences
+from axolotl.core.trainers.async_grpo.trl_compat import Rollout, TurnRecord
 from axolotl.integrations.nemo_gym.rewards import parse_reward
 from axolotl.utils.logging import get_logger
 
@@ -133,13 +131,11 @@ class NemoGymRolloutLoop(AxolotlRolloutLoop):
 
     _provides_rollout_reward = True
     _rollout_reward_name = "nemo_gym"
-    _parses_responses = False
     _samples_through_trl = False
-    # Failed rollouts train nothing and stay out of the group baseline.
-    _UNSCORABLE: tuple = ([], [], [], 0, 0, None)
 
     def __init__(
         self,
+        config,
         *,
         agent_servers: dict[str, str],
         run_timeout: float = 300.0,
@@ -147,20 +143,22 @@ class NemoGymRolloutLoop(AxolotlRolloutLoop):
     ):
         if not agent_servers:
             raise ValueError("NemoGymRolloutLoop needs at least one agent server")
-        super().__init__(**kwargs)
+        super().__init__(config, **kwargs)
         self._agent_servers = dict(agent_servers)
         self._run_timeout = run_timeout
         self._agent_session: aiohttp.ClientSession | None = None
 
-    async def _run_loops(self, stop_event: asyncio.Event) -> None:
+    async def setup(self) -> None:
         # Agents keep a session per cookie, which a shared jar would hand to every
         # rollout.
-        async with aiohttp.ClientSession(
-            connector=aiohttp.TCPConnector(limit=self.max_inflight_tasks),
+        self._agent_session = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(limit=self.config.max_concurrent_rollouts),
             cookie_jar=aiohttp.DummyCookieJar(),
-        ) as session:
-            self._agent_session = session
-            await super()._run_loops(stop_event)
+        )
+
+    async def close(self) -> None:
+        if self._agent_session is not None:
+            await self._agent_session.close()
 
     def _agent_url(self, body: dict) -> str:
         name = (body.get("agent_ref") or {}).get("name") or ""
@@ -190,42 +188,28 @@ class NemoGymRolloutLoop(AxolotlRolloutLoop):
             return None
         return result
 
-    async def _generate_one(self, prompt, tool_dict, tools, group_id=0):
-        t_dispatch = time.monotonic()
+    async def generate_one(self, prompt, tools, group_id=0) -> Rollout:
         body = agent_request(
             self._group_rows[group_id],
-            max_tokens=self.max_tokens,
-            temperature=self.temperature,
-            top_p=self.top_p,
+            max_tokens=self.config.max_completion_length,
+            temperature=self.config.temperature,
+            top_p=self.config.top_p,
         )
         result = await self._run_agent(body)
         if result is None:
-            self._counters["nemo_gym/run_failure_total"] += 1
-            return self._UNSCORABLE
+            self._counters["nemo_gym/run_failure_count"] += 1
+            # Failed rollouts train nothing and stay out of the group baseline.
+            return Rollout(completion=[], completion_ids=[], turns=[])
         response = result.get("response")
         output = (response.get("output") if isinstance(response, dict) else None) or []
         turns = turns_from_agent_output(output)
         if not turns:
-            self._counters["nemo_gym/empty_rollout_total"] += 1
-            return self._UNSCORABLE
-        sequences, tally = chain_to_sequences(
-            turns, uuid.uuid4().hex, self._fork_threshold_tokens
-        )
-        completion_ids = [token for turn in turns for token in turn.output_ids]
-        self._push_rollout_metrics(
-            turns=len(turns),
-            sequences=len(sequences),
-            completion_ids=completion_ids,
-            tally=tally,
-            loop_exhausted=False,
-            duration_s=time.monotonic() - t_dispatch,
-        )
-        tool_calls = sum(item.get("type") == "function_call" for item in output)
-        return (
-            messages_from_agent_output(output),
-            completion_ids,
-            sequences,
-            tool_calls,
-            0,
-            parse_reward(result.get("reward"), "NeMo Gym agent"),
+            self._counters["nemo_gym/empty_rollout_count"] += 1
+            return Rollout(completion=[], completion_ids=[], turns=[])
+        return Rollout(
+            completion=messages_from_agent_output(output),
+            completion_ids=[token for turn in turns for token in turn.output_ids],
+            turns=turns,
+            tool_call_count=sum(item.get("type") == "function_call" for item in output),
+            reward=parse_reward(result.get("reward"), "NeMo Gym agent"),
         )

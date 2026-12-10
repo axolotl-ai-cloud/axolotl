@@ -162,7 +162,7 @@ class EBFTStrategy:
                     kwargs["num_completions_to_print"] = trl.num_completions_to_print
                 if trl.sync_ref_model:
                     kwargs["sync_ref_model"] = trl.sync_ref_model
-                if trl.repetition_penalty is not None:
+                if trl.repetition_penalty is not None and not cls.is_async(cfg):
                     kwargs["repetition_penalty"] = trl.repetition_penalty
                 if trl.generation_kwargs is not None:
                     kwargs["generation_kwargs"] = trl.generation_kwargs

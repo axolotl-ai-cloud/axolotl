@@ -24,7 +24,9 @@ LOG = get_logger(__name__)
 
 # Statuses a retry cannot fix; anything else (429, 5xx during a hot-load) is retried.
 _REJECTED = frozenset(range(400, 500)) - {408, 429}
-_VLLM_ONLY = frozenset({"return_token_ids", "top_k", "repetition_penalty", "min_p"})
+_VLLM_ONLY = frozenset(
+    {"return_token_ids", "top_k", "repetition_penalty", "min_p", "cache_salt"}
+)
 # Set by the trainer when the publish of the starting weights was discarded.
 FIRST_PUBLISH_FAILED = -2
 
@@ -39,10 +41,9 @@ class CoreWeaveRolloutLoop(AxolotlRolloutLoop):
         ready_poll_s: How often to check whether the first publish is served.
     """
 
-    _requires_vllm = False
-
     def __init__(
         self,
+        config,
         *,
         gateway_url: str,
         model: str,
@@ -50,7 +51,7 @@ class CoreWeaveRolloutLoop(AxolotlRolloutLoop):
         ready_poll_s: float = 1.0,
         **kwargs,
     ):
-        super().__init__(**kwargs)
+        super().__init__(config, **kwargs)
         if self.sampling_replay:
             raise ValueError(
                 "CoreWeave rollouts sample through /v1/completions, which does not "
@@ -71,8 +72,8 @@ class CoreWeaveRolloutLoop(AxolotlRolloutLoop):
 
     async def _run_loops(self, stop_event: asyncio.Event) -> None:
         # The gateway has none of vLLM's /metrics or /server_info, so TRL's server
-        # probes are skipped and the in-flight cap stays at max_inflight_tasks.
-        connector = aiohttp.TCPConnector(limit=self.max_inflight_tasks + 1)
+        # probes are skipped and the concurrency cap stays at max_concurrent_rollouts.
+        connector = aiohttp.TCPConnector(limit=self.config.max_concurrent_rollouts + 1)
         async with aiohttp.ClientSession(
             connector=connector,
             headers={"Authorization": f"Bearer {self._token}"},
@@ -80,9 +81,9 @@ class CoreWeaveRolloutLoop(AxolotlRolloutLoop):
             self.session = session
             LOG.info(
                 f"CoreWeave rollouts from {self.vllm_server_url} ({self._served_model}): "
-                f"num_generations={self.num_generations}, "
-                f"max_inflight_tasks={self.max_inflight_tasks}, "
-                f"temperature={self.temperature}"
+                f"num_generations={self.config.num_generations}, "
+                f"max_concurrent_rollouts={self.config.max_concurrent_rollouts}, "
+                f"temperature={self.config.temperature}"
             )
             await asyncio.gather(
                 asyncio.create_task(self._generate_once_served(stop_event)),

@@ -1,4 +1,4 @@
-"""Async GRPO on TRL's experimental ``AsyncGRPOTrainer``.
+"""Async GRPO on TRL's ``AsyncGRPOTrainer``.
 
 TRL generates, scores and computes advantages continuously in a CUDA-free child
 process that streams requests to a vLLM server, while the trainer consumes scored
@@ -17,7 +17,7 @@ On top of TRL, this trainer:
 - offers ``loss_type: cispo``, which weights each token by its policy/sampler ratio,
   capped at ``vllm_importance_sampling_cap``, instead of clipping that ratio, and
   ``loss_type: score_centering``, TRL's score centering;
-- syncs merged LoRA weights without merging into the trained model, bitwise equal to
+- syncs LoRA weights merged in fp32 and rounded once, bitwise equal to
   the ``lora_merge_aware`` forward, and measures how much of the update the merge
   keeps (``vllm_merge_check_interval``);
 - with adapter-only sync, keeps each adapter it retires loadable by vLLM, which may

@@ -11,6 +11,7 @@ import pytest
 from aiohttp import web
 from datasets import Dataset
 
+from axolotl.core.trainers.async_grpo.config import AxolotlAsyncGRPOConfig
 from axolotl.integrations.coreweave.async_rollouts import CoreWeaveRolloutLoop
 
 PROMPT = [{"role": "user", "content": "What is 2+2?"}]
@@ -54,9 +55,20 @@ def tokenizer(download_smollm2_135m_instruct_model):
     return tokenizer
 
 
-def coreweave_loop(tokenizer, version=-1, **kwargs):
-    kwargs.setdefault("gateway_url", "http://127.0.0.1:1")
+def coreweave_loop(
+    tokenizer, version=-1, gateway_url="http://127.0.0.1:1", ready_poll_s=1.0, **config
+):
+    args = AxolotlAsyncGRPOConfig(
+        output_dir="unused",
+        use_cpu=True,
+        report_to=[],
+        loss_type="dapo",
+        **{"num_generations": 2, **config},
+    )
     return CoreWeaveRolloutLoop(
+        args,
+        gateway_url=gateway_url,
+        ready_poll_s=ready_poll_s,
         model="served-policy",
         model_name="hf/model",
         dataset=Dataset.from_dict({"prompt": [PROMPT]}),
@@ -65,11 +77,11 @@ def coreweave_loop(tokenizer, version=-1, **kwargs):
         eos_token_ids=[tokenizer.eos_token_id],
         rollout_buffer=queue.Queue(),
         model_version_value=mp.Value("i", version),
+        token_allowance=mp.Value("q", 1 << 40),
         heartbeat_value=mp.Value("d", 0.0),
         failed_event=mp.Event(),
         exception_info_queue=mp.Queue(),
         metrics_queue=mp.Queue(),
-        **kwargs,
     )
 
 
@@ -96,7 +108,7 @@ def test_samples_from_the_gateway_once_a_publish_is_served(tokenizer):
             }
         )
 
-    loop = coreweave_loop(tokenizer, num_generations=2, max_inflight_tasks=2)
+    loop = coreweave_loop(tokenizer, num_generations=2, max_concurrent_rollouts=2)
 
     async def drive():
         async with gateway(complete) as url:
@@ -131,7 +143,12 @@ def test_samples_from_the_gateway_once_a_publish_is_served(tokenizer):
     assert authorization == "Bearer secret"
     assert body["model"] == "served-policy" and body["prompt"] == prompt_ids
     assert body["return_tokens_as_token_ids"] is True
-    assert not body.keys() & {"return_token_ids", "top_k", "repetition_penalty"}
+    assert not body.keys() & {
+        "return_token_ids",
+        "top_k",
+        "repetition_penalty",
+        "cache_salt",
+    }
 
 
 def test_rollouts_fail_when_the_first_publish_was_discarded(tokenizer):
@@ -204,16 +221,3 @@ def test_the_api_token_is_required(tokenizer, monkeypatch):
     monkeypatch.delenv("CW_API_TOKEN")
     with pytest.raises(ValueError, match="CW_API_TOKEN"):
         coreweave_loop(tokenizer)
-
-
-def test_the_worker_does_not_need_vllm_installed(monkeypatch):
-    import trl.experimental.async_grpo.async_rollout_worker as trl_worker
-
-    from axolotl.core.trainers.async_grpo.rollout import AxolotlAsyncRolloutWorker
-
-    monkeypatch.setattr(trl_worker, "is_vllm_available", lambda: False)
-    worker = AxolotlAsyncRolloutWorker(loop_cls=CoreWeaveRolloutLoop, model_name="m")
-    assert worker._loop_cls is CoreWeaveRolloutLoop
-    assert not trl_worker.is_vllm_available()
-    with pytest.raises(ImportError, match="vLLM is required"):
-        AxolotlAsyncRolloutWorker(model_name="m")

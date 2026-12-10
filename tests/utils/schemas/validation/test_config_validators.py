@@ -808,6 +808,76 @@ class TestWeightSyncSteps:
             validate_config(cfg)
 
 
+class TestAsyncGRPOOptionMigration:
+    """Async GRPO options TRL 1.18 renamed map to the new names; removed ones are
+    dropped with a warning; values TRL 1.19 rejects fail validation."""
+
+    def _cfg(self, min_base_cfg, **trl):
+        return min_base_cfg | DictDefault(
+            rl="grpo",
+            max_steps=10,
+            trl={"use_vllm": True, "async_prefetch": True, **trl},
+        )
+
+    @pytest.mark.parametrize(
+        "legacy,current,value",
+        [
+            ("max_inflight_tasks", "max_concurrent_rollouts", 64),
+            ("heartbeat_stale_after_s", "rollout_worker_timeout", 120.0),
+        ],
+    )
+    def test_renamed_options_map(self, min_base_cfg, legacy, current, value):
+        with patch("axolotl.utils.schemas.validation.LOG.warning") as warning:
+            validated = validate_config(self._cfg(min_base_cfg, **{legacy: value}))
+        assert getattr(validated.trl, current) == value
+        assert getattr(validated.trl, legacy) is None
+        assert any(
+            f"`trl.{legacy}` is deprecated" in c.args[0] for c in warning.call_args_list
+        )
+
+    def test_renamed_option_conflict_is_rejected(self, min_base_cfg):
+        cfg = self._cfg(min_base_cfg, max_inflight_tasks=64, max_concurrent_rollouts=32)
+        with pytest.raises(ValueError, match="conflicts with"):
+            validate_config(cfg)
+
+    def test_auto_sized_inflight_cap_keeps_trls_default(self, min_base_cfg):
+        validated = validate_config(self._cfg(min_base_cfg, max_inflight_tasks=-1))
+        assert validated.trl.max_concurrent_rollouts is None
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "queue_maxsize",
+            "request_timeout",
+            "weight_sync_timeout",
+            "fork_threshold_tokens",
+        ],
+    )
+    def test_removed_options_are_dropped(self, min_base_cfg, name):
+        with patch("axolotl.utils.schemas.validation.LOG.warning") as warning:
+            validated = validate_config(self._cfg(min_base_cfg, **{name: 10}))
+        assert getattr(validated.trl, name) is None
+        assert any(
+            f"`trl.{name}` was removed" in c.args[0] for c in warning.call_args_list
+        )
+
+    @pytest.mark.parametrize(
+        "trl,match",
+        [
+            ({"token_budget": 0}, "`token_budget` must be positive"),
+            ({"repetition_penalty": 1.1}, "`repetition_penalty` is not supported"),
+        ],
+    )
+    def test_values_trl_rejects_fail(self, min_base_cfg, trl, match):
+        with pytest.raises(ValueError, match=match):
+            validate_config(self._cfg(min_base_cfg, **trl))
+
+    def test_remove_unused_columns_fails(self, min_base_cfg):
+        cfg = self._cfg(min_base_cfg) | DictDefault(remove_unused_columns=True)
+        with pytest.raises(ValueError, match="`remove_unused_columns: true`"):
+            validate_config(cfg)
+
+
 class TestDataProducerRemoval:
     """The data producer trainer is gone; its options fail with their replacement."""
 

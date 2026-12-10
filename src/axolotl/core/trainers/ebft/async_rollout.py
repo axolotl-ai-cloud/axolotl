@@ -10,7 +10,6 @@ the later assistant turns are generated as reward context only.
 from __future__ import annotations
 
 import random
-import time
 import uuid
 from typing import Any
 
@@ -18,19 +17,11 @@ import numpy as np
 
 from axolotl.core.trainers.async_grpo.rollout import AxolotlRolloutLoop
 from axolotl.core.trainers.async_grpo.trl_compat import (
+    Rollout,
     RolloutGroup,
     TrainingSequence,
-    unsampled_sequence_fields,
+    TurnRecord,
 )
-
-_NO_DRIFT = {
-    "clean": 0.0,
-    "realign": 0.0,
-    "fork": 0.0,
-    "transitions": 0.0,
-    "drift_tokens": 0.0,
-    "drift_max": 0.0,
-}
 
 
 def reference_ids(
@@ -81,18 +72,18 @@ class EBFTRolloutLoop(AxolotlRolloutLoop):
             ``stop_token_ids``.
     """
 
-    _parses_responses = False
     _samples_through_trl = False
 
     def __init__(
         self,
+        config,
         *,
         adaptive_max_tokens: bool = True,
         gt_length_multiplier: float = 1.5,
         generation_kwargs: dict[str, Any] | None = None,
         **kwargs,
     ):
-        super().__init__(**kwargs)
+        super().__init__(config, **kwargs)
         self._adaptive_max_tokens = adaptive_max_tokens
         self._gt_length_multiplier = gt_length_multiplier
         self._generation_kwargs = dict(generation_kwargs or {})
@@ -116,25 +107,27 @@ class EBFTRolloutLoop(AxolotlRolloutLoop):
     async def _complete(
         self, prompt_ids: list[int], max_tokens: int
     ) -> tuple[list[int], list[float]]:
-        # TRL's `_generate_one_turn` with a per-prompt budget and generation kwargs.
+        # TRL's `generate_one_turn` with a per-prompt budget and generation kwargs.
+        config = self.config
         payload = {
             "model": self._request_model,
             "prompt": prompt_ids,
             "max_tokens": max_tokens,
-            "temperature": self.temperature,
-            "top_p": self.top_p,
-            "top_k": self.top_k,
-            "repetition_penalty": self.repetition_penalty,
+            "temperature": config.temperature,
+            "top_p": config.top_p,
+            "top_k": config.top_k,
+            "repetition_penalty": 1.0,
             "n": 1,
             "return_token_ids": True,  # nosec B105
             "logprobs": 0,
             "seed": random.getrandbits(63),  # nosec B311
+            "cache_salt": f"v{self.model_version}",
         }
-        if self.min_p is not None:
-            payload["min_p"] = self.min_p
+        if config.min_p is not None:
+            payload["min_p"] = config.min_p
         payload.update(self._generation_kwargs)
         output = await self._retry(
-            lambda: self._post("/v1/completions", payload, self.request_timeout),
+            lambda: self._post("/v1/completions", payload, config.vllm_server_timeout),
             max_attempts=30,
             label="vllm /v1/completions",
         )
@@ -144,15 +137,14 @@ class EBFTRolloutLoop(AxolotlRolloutLoop):
     def _decode(self, ids: list[int]) -> str:
         return self.tokenizer.decode(ids, skip_special_tokens=True)
 
-    async def _generate_one(self, prompt, tool_dict, tools, group_id=0):
-        t_dispatch = time.monotonic()
+    async def generate_one(self, prompt, tools, group_id=0) -> Rollout:
         row = self._group_rows[group_id]
-        max_tokens = self.max_tokens
+        max_tokens = self.config.max_completion_length
         if self._adaptive_max_tokens:
             max_tokens = adaptive_max_tokens(
                 self.tokenizer,
                 row.get("ground_truth"),
-                self.max_tokens,
+                max_tokens,
                 self._gt_length_multiplier,
             )
         prompt_ids = self._render(prompt, add_generation_prompt=True)
@@ -171,39 +163,24 @@ class EBFTRolloutLoop(AxolotlRolloutLoop):
                 elif turn["role"] == "assistant":
                     turn_ids, _ = await self._complete(
                         self._render(conversation, add_generation_prompt=True),
-                        self.max_tokens,
+                        self.config.max_completion_length,
                     )
                     conversation.append(
                         {"role": "assistant", "content": self._decode(turn_ids)}
                     )
             feature_ids = self._render(conversation, add_generation_prompt=False)
 
-        sequence = TrainingSequence(
-            input_ids=prompt_ids + list(ids),
-            completion_mask=[0] * len(prompt_ids) + [1] * len(ids),
-            old_log_probs=[0.0] * len(prompt_ids) + list(logprobs),
-            **unsampled_sequence_fields(len(prompt_ids) + len(ids)),
-            rollout_id=uuid.uuid4().hex,
-        )
-        self._features[sequence.rollout_id] = {
+        # Only the first turn is trained; the later ones are reward context.
+        rollout_id = uuid.uuid4().hex
+        self._features[rollout_id] = {
             "feature_ids": np.asarray(feature_ids, dtype=np.int64),
             "pool_start": len(prompt_ids),
         }
-        self._push_rollout_metrics(
-            turns=1,
-            sequences=1,
+        return Rollout(
+            completion=[{"role": "assistant", "content": text}],
             completion_ids=list(ids),
-            tally=_NO_DRIFT,
-            loop_exhausted=False,
-            duration_s=time.monotonic() - t_dispatch,
-        )
-        return (
-            [{"role": "assistant", "content": text}],
-            list(ids),
-            [sequence],
-            0,
-            0,
-            None,
+            turns=[TurnRecord(prompt_ids, list(ids), list(logprobs))],
+            rollout_id=rollout_id,
         )
 
     def _trainer_score_payload(

@@ -138,8 +138,8 @@ def test_merged_sync_serves_the_merge_aware_weights_and_keeps_the_base():
     assert "lora_merge/retained" not in trainer._metrics["train"]
 
 
-def test_stock_trl_sync_drifts_the_same_base():
-    """Guards that the setup exercises the in-place merge/unmerge rounding."""
+def test_stock_trl_sync_keeps_the_base():
+    """TRL merges LoRA out of place for the sync, so the base needs no exact unmerge."""
     model = _model()
     install_lora_merge_aware_linears(model)
     base = _base(model)
@@ -147,5 +147,6 @@ def test_stock_trl_sync_drifts_the_same_base():
     for _ in range(SYNCS):
         _step(model)
         VLLMGeneration.sync_weights(generation)
-    q = "base_model.model.q.base_layer.weight"
-    assert not torch.equal(dict(model.named_parameters())[q], base[q])
+    for n, p in model.named_parameters():
+        if n in base:
+            assert torch.equal(p, base[n]), n

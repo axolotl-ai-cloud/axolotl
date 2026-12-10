@@ -43,7 +43,11 @@ from axolotl.core.trainers.async_grpo.rollout import (
     compute_group_advantages,
 )
 from axolotl.core.trainers.async_grpo.traces import TraceCollator
-from axolotl.core.trainers.async_grpo.trl_compat import TreeRow, pad
+from axolotl.core.trainers.async_grpo.trl_compat import (
+    TreeRow,
+    pad,
+    unsampled_fields,
+)
 from axolotl.utils.logging import get_logger
 
 LOG = get_logger(__name__)
@@ -149,10 +153,32 @@ def chunk_inputs(inputs: dict[str, torch.Tensor]) -> list[dict[str, torch.Tensor
     return [chunks[j] for j in sorted(chunks)]
 
 
+def _packed_positions(row: TreeRow) -> np.ndarray:
+    """Packed position of each of ``row``'s nodes, in ``TreeRow.pack``'s layout:
+    chains depth-first, each whole, the chains hanging off a chain's later
+    segments first."""
+    children: dict[int, list[int]] = {}
+    for chain_index, parent in enumerate(row.chain_parents):
+        children.setdefault(parent, []).append(chain_index)
+    is_branch = np.zeros(len(row.tokens), dtype=bool)
+    is_branch[[node for node in children if node != -1]] = True
+    packed = np.empty(len(row.tokens), dtype=np.int64)
+    offset = 0
+    stack = list(reversed(children.get(-1, [])))
+    while stack:
+        chain_index = stack.pop()
+        start, end = row.chain_offsets[chain_index], row.chain_offsets[chain_index + 1]
+        packed[start:end] = np.arange(offset, offset + end - start)
+        offset += end - start
+        for last in [*(start + np.flatnonzero(is_branch[start : end - 1])), end - 1]:
+            stack.extend(reversed(children.get(int(last), [])))
+    return packed
+
+
 def pack_sequences(
     sequences: list[np.ndarray], share_prefixes: bool = True
 ) -> dict[str, torch.Tensor]:
-    """Tree-pack token sequences for a no-grad forward, as ``TreeRow.pack`` would.
+    """Tree-pack token sequences for a no-grad forward, with ``TreeRow.pack``.
 
     Besides the model inputs (``input_ids``, ``position_ids``, and the ``tree_*`` keys
     in ``TreeRow.pack``'s format), returns ``positions``: the packed position of each
@@ -162,73 +188,30 @@ def pack_sequences(
     """
     row = TreeRow() if share_prefixes else ChainRow()
     for ids in sequences:
+        ids = np.asarray(ids, dtype=np.int64)
         row.add(
             {
-                "input_ids": np.asarray(ids),
+                "input_ids": ids,
                 "completion_mask": np.zeros(len(ids), dtype=np.int64),
+                "old_log_probs": np.zeros(len(ids), dtype=np.float32),
+                **unsampled_fields(len(ids)),
+                "advantage": 0.0,
                 "group_id": None,
             }
         )
-    # The layout of `TreeRow.pack`: depth-first, unary chains as one segment.
-    input_ids: list[int] = []
-    position_ids: list[int] = []
-    offsets = [0]
-    paths: list[list[int]] = []
-    kv_index: list[int] = []
-    cu_seqlens_k = [0]
-    parents: list[int] = []
-    depths: list[int] = []
-    packed = [0] * len(row.tokens)
-    stack: list[tuple[int, int | None, int]] = [
-        (node, None, 0) for node in reversed(row.roots.values())
-    ]
-    while stack:
-        node, parent, depth = stack.pop()
-        segment = len(paths)
-        start = len(input_ids)
-        parents.append(-1 if parent is None else parent)
-        depths.append(0 if parent is None else depths[parent] + 1)
-        while True:
-            packed[node] = len(input_ids)
-            input_ids.append(row.tokens[node])
-            position_ids.append(depth)
-            depth += 1
-            if len(row.children[node]) != 1:
-                break
-            node = next(iter(row.children[node].values()))
-        offsets.append(len(input_ids))
-        paths.append(
-            (paths[parent] if parent is not None else [])
-            + list(range(start, len(input_ids)))
-        )
-        kv_index.extend(paths[-1])
-        cu_seqlens_k.append(len(kv_index))
-        stack.extend(
-            (child, segment, depth) for child in reversed(row.children[node].values())
-        )
-    positions = [packed[node] for nodes in row.sample_nodes for node in nodes]
-    sequence_offsets = np.cumsum([0, *(len(nodes) for nodes in row.sample_nodes)])
-    lengths = [b - a for a, b in zip(offsets[:-1], offsets[1:], strict=True)]
+    packed = row.pack()
+    node_positions = _packed_positions(row)
+    sample_positions = [node_positions[row._nodes(end)] for end in row.sample_ends]
+    offsets = np.cumsum([0, *map(len, sample_positions)])
     return {
-        "input_ids": torch.tensor(input_ids),
-        "position_ids": torch.tensor(position_ids),
-        "tree_kv_index": torch.tensor(kv_index, dtype=torch.long),
-        "tree_cu_seqlens_q": torch.tensor(offsets, dtype=torch.int32),
-        "tree_cu_seqlens_k": torch.tensor(cu_seqlens_k, dtype=torch.int32),
-        "tree_segment_parents": torch.tensor(parents, dtype=torch.int32),
-        "tree_segment_depths": torch.tensor(depths, dtype=torch.int32),
-        "tree_sizes": torch.tensor(
-            [
-                max(lengths),
-                max(map(len, paths)),
-                len(kv_index),
-                sum(-(-length // 64) for length in lengths),
-            ]
-            + [depths.count(depth) for depth in range(max(depths) + 1)]
-        ),
-        "positions": torch.tensor(positions, dtype=torch.long),
-        "offsets": torch.tensor(sequence_offsets, dtype=torch.long),
-        "sizes": torch.tensor([len(input_ids), len(sequence_offsets)]),
+        **{
+            key: value
+            for key, value in packed.items()
+            if key in ("input_ids", "position_ids") or key.startswith("tree_")
+        },
+        "positions": torch.from_numpy(np.concatenate(sample_positions)),
+        "offsets": torch.tensor(offsets, dtype=torch.long),
+        "sizes": torch.tensor([len(packed["input_ids"]), len(offsets)]),
     }
 
 
@@ -350,7 +333,7 @@ class StepPlanner(torch.utils.data.IterableDataset):
                     "fit in one optimizer step; raise token_budget or "
                     "gradient_accumulation_steps."
                 )
-                self.metrics["batch/dropped_oversize_group_total"].append(1.0)
+                self.metrics["batch/dropped_oversize_group_count"].append(1.0)
                 rows = self._new_rows()
                 if self.progress is not None:
                     self.progress.drop(group.samples[0]["group_id"], "oversize")
@@ -449,7 +432,7 @@ class StepPlanner(torch.utils.data.IterableDataset):
                         "score_truncated": False,
                     }
                 )
-                self.metrics["batch/filler_rows_total"].append(1.0)
+                self.metrics["batch/filler_rows_count"].append(1.0)
         # Rows of similar cost share a micro-batch, so ranks wait less on each other.
         rows.sort(key=lambda row: row.load, reverse=True)
         for m in range(self.steps):

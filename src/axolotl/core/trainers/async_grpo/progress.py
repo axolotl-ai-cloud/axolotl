@@ -254,7 +254,7 @@ class SampleFilterQueue:
         if budget > 0 and len(sample.input_ids) > budget:
             LOG.warning_once(
                 f"Dropping rollout samples longer than token_budget={budget}; raise "
-                "token_budget to keep them (counted in sample/dropped_oversize_total)."
+                "token_budget to keep them (counted in sample/dropped_oversize_count)."
             )
             return "oversize"
         if self._stop_token_ids is not None and (
@@ -275,7 +275,7 @@ class SampleFilterQueue:
             )
             sample = self._inner.get(timeout=remaining)
             if isinstance(sample, int):
-                self._metrics["sample/dropped_zero_adv_groups_total"].append(1.0)
+                self._metrics["sample/dropped_zero_adv_groups_count"].append(1.0)
                 self._progress.drop(sample, "zero_adv")
                 continue
             group_rows = sample.metrics.pop(GROUP_ROWS, None)
@@ -284,7 +284,7 @@ class SampleFilterQueue:
                 (float(reason is not None), 1.0)
             )
             if reason is not None:
-                self._metrics[f"sample/dropped_{reason}_total"].append(1.0)
+                self._metrics[f"sample/dropped_{reason}_count"].append(1.0)
             self._settle(sample.group_id, group_rows, reason)
             if reason is None:
                 # Newest last, so a prune keeps the versions carried rows still need.
@@ -344,7 +344,7 @@ class SampleFilterQueue:
 
     def drop_held(self, group_id: int, rows: int = 1):
         """Drop ``rows`` kept rows of ``group_id`` that went stale before placement."""
-        self._metrics["sample/dropped_stale_total"].append(float(rows))
+        self._metrics["sample/dropped_stale_count"].append(float(rows))
         if group_id in self._arriving:
             seen, kept = self._arriving[group_id]
             self._arriving[group_id] = (seen, max(kept - rows, 0))

@@ -1,7 +1,7 @@
 """How async GRPO packs a recurrent model's rows: prefix-shared trees, or chains.
 
 TRL packs each rank's rollouts into a prefix trie. Transformers' Gated DeltaNet
-layers follow it through TRL's own ``patch_tree_gdn`` (huggingface/trl#7686), and the
+layers follow it through TRL's own ``patch_tree_recurrent``, and the
 other recurrent mixers (Mamba2, LFM2's short convs) through the ``tree-recurrence``
 package's hooks; ``packing_support`` installs both. Axolotl adds:
 
@@ -63,7 +63,7 @@ def packing_support(model) -> Support:
     Idempotent: the PatchManager calls it once the model is loaded, and the trainer
     again for the answer.
     """
-    # TRL's patch_tree_gdn finds the modeling module from the model's class, which
+    # TRL's patch_tree_recurrent finds the modeling module from the model's class, which
     # for a PEFT model is PEFT's.
     base = model.get_base_model() if is_peft_model(model) else model
     support = install(base, backends=TREE_BACKENDS)

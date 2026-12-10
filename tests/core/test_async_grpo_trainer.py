@@ -1,11 +1,11 @@
 """Tests for async GRPO on TRL's AsyncGRPOTrainer and axolotl's extensions to it."""
 
 import asyncio
+import dataclasses
 import gc
 import multiprocessing as mp
 import os
 import queue
-import threading
 import time
 import types
 from collections import defaultdict
@@ -20,13 +20,17 @@ from async_test_utils import (
     StubWorker,
     assert_step_matches_plain,
     checkpointing_and_offloading,
+    constant_reward,
     offload_activations_on_cpu,
     reference_tree_attention,
+    row_budget,
+    stub_trl,
 )
-from trl.experimental.async_grpo.async_rollout_worker import (
+from trl.trainer.async_grpo_trainer import (
     RolloutGroup,
     RolloutSample,
     TrainingSequence,
+    TurnRecord,
 )
 
 from axolotl.core.trainers.async_grpo import (
@@ -42,7 +46,7 @@ from axolotl.core.trainers.async_grpo.progress import (
 )
 from axolotl.core.trainers.async_grpo.rollout import (
     GROUP_ROWS,
-    AxolotlAsyncRolloutWorker,
+    SAMPLE_REWARDS,
     AxolotlRolloutLoop,
     RewardProcessPool,
     compute_group_advantages,
@@ -197,7 +201,7 @@ class TestSampleFilterQueue:
         )
         assert filtered.get(timeout=1).group_id == 1
         assert consumed == {0}
-        assert metrics["sample/dropped_zero_adv_total"] == [1.0, 1.0]
+        assert metrics["sample/dropped_zero_adv_count"] == [1.0, 1.0]
         assert metrics["sample/dropped_frac"] == [(1.0, 1.0), (1.0, 1.0), (0.0, 1.0)]
 
     def test_settles_a_bare_group_id_as_dropped(self):
@@ -205,7 +209,7 @@ class TestSampleFilterQueue:
         filtered, consumed, metrics = self._filter([3, _sample(4, 1.0)])
         assert filtered.get(timeout=1).group_id == 4
         assert consumed == {3}
-        assert metrics["sample/dropped_zero_adv_groups_total"] == [1.0]
+        assert metrics["sample/dropped_zero_adv_groups_count"] == [1.0]
         assert metrics["sample/dropped_frac"] == [(0.0, 1.0)]
 
     def test_keeps_zero_advantage_when_disabled(self):
@@ -219,7 +223,7 @@ class TestSampleFilterQueue:
         )
         assert filtered.get(timeout=1).group_id == 4
         assert consumed == {3}
-        assert metrics["sample/dropped_truncated_total"] == [1.0]
+        assert metrics["sample/dropped_truncated_count"] == [1.0]
 
     def test_drops_stale_and_oversize_as_trls_dataset_and_batchers_would(self):
         version = 5
@@ -235,8 +239,8 @@ class TestSampleFilterQueue:
         )
         assert filtered.get(timeout=1).group_id == 2
         assert consumed == {0, 1}
-        assert metrics["sample/dropped_stale_total"] == [1.0]
-        assert metrics["sample/dropped_oversize_total"] == [1.0]
+        assert metrics["sample/dropped_stale_count"] == [1.0]
+        assert metrics["sample/dropped_oversize_count"] == [1.0]
 
     def test_a_group_that_keeps_a_row_is_not_dropped(self):
         """One prompt with advantages [0, -1, +1]: the zero-advantage row is dropped,
@@ -248,7 +252,7 @@ class TestSampleFilterQueue:
         assert filtered.get(timeout=1).advantage == -1.0
         assert filtered.get(timeout=1).advantage == 1.0
         assert consumed == set()
-        assert metrics["sample/dropped_zero_adv_total"] == [1.0]
+        assert metrics["sample/dropped_zero_adv_count"] == [1.0]
 
     def test_a_group_is_dropped_once_its_last_row_is(self):
         """Rows of different groups interleave in the queue."""
@@ -305,7 +309,7 @@ class TestSampleFilterQueue:
         filtered._progress.train([1])
         filtered.drop_held(1)
         assert consumed == {0}
-        assert metrics["sample/dropped_stale_total"] == [1.0, 1.0, 1.0]
+        assert metrics["sample/dropped_stale_count"] == [1.0, 1.0, 1.0]
         assert filtered.still_fresh(7)
 
     def test_a_held_row_without_a_group_size_settles_alone(self):
@@ -453,10 +457,20 @@ class _Tokenizer:
     pad_token_id = 0
 
 
-def _rollout_loop(reward_funcs, processing_class=None, **kwargs):
+def _rollout_loop(
+    reward_funcs, processing_class=None, tools=None, trainer_scored=False, **config
+):
     from datasets import Dataset
 
+    args = AxolotlAsyncGRPOConfig(
+        output_dir="unused",
+        use_cpu=True,
+        report_to=[],
+        num_generations=2,
+        **{"skip_zero_advantage_batches": False, **config},
+    )
     return AxolotlRolloutLoop(
+        args,
         model_name="m",
         dataset=Dataset.from_dict({"prompt": [[{"role": "user", "content": "q"}]]}),
         reward_funcs=reward_funcs,
@@ -464,11 +478,13 @@ def _rollout_loop(reward_funcs, processing_class=None, **kwargs):
         eos_token_ids=[0],
         rollout_buffer=queue.Queue(),
         model_version_value=mp.Value("i", 0),
+        token_allowance=mp.Value("q", 1 << 40),
         heartbeat_value=mp.Value("d", 0.0),
         failed_event=mp.Event(),
         exception_info_queue=mp.Queue(),
         metrics_queue=mp.Queue(),
-        **kwargs,
+        tools=tools,
+        trainer_scored=trainer_scored,
     )
 
 
@@ -491,6 +507,7 @@ def _group(group_id, contents):
         tool_failure_counts=[0] * size,
         model_version=0,
         group_id=group_id,
+        row_index=group_id,
         env_rewards=[],
         rollout_rewards=[],
         queued_at=time.monotonic(),
@@ -516,9 +533,9 @@ class TestRolloutLoop:
         samples = loop._loop.run_until_complete(
             loop._score_group(_group(7, ["a", "abc"]))
         )
-        assert [s.metrics["reward_kept"] for s in samples] == [2.5, 3.5]
+        assert [s.metrics["reward_trained"] for s in samples] == [2.5, 3.5]
         assert samples[0].advantage < 0 < samples[1].advantage
-        assert samples[0].metrics["rewards/length_reward"] == 1.0
+        assert samples[0].metrics[SAMPLE_REWARDS]["length_reward"] == 1.0
         assert {s.group_id for s in samples} == {7}
         assert [s.metrics[GROUP_ROWS] for s in samples] == [2, 2]
 
@@ -530,10 +547,8 @@ class TestRolloutLoop:
         def constant_reward(completions, **kwargs):
             return [1.0] * len(completions)
 
-        loop = _rollout_loop([constant_reward], skip_zero_advantage=skip)
-        loop._loop.run_until_complete(
-            loop._score_and_push(_group(7, ["a", "b"]), asyncio.Event())
-        )
+        loop = _rollout_loop([constant_reward], skip_zero_advantage_batches=skip)
+        loop._loop.run_until_complete(loop._score_and_push(_group(7, ["a", "b"])))
         queued = [loop.rollout_buffer.get_nowait() for _ in range(2 - skip)]
         assert loop.rollout_buffer.empty()
         if skip:
@@ -541,19 +556,18 @@ class TestRolloutLoop:
         else:
             assert [s.advantage for s in queued] == [0.0, 0.0]
         pushed = loop._metrics_queue.get(timeout=5)
-        assert pushed["frac_reward_zero_std"] == (1.0, 1.0)
+        assert pushed["frac_zero_std_groups"] == (1.0, 1.0)
         assert pushed["reward"] == (2.0, 2.0)
 
     def test_trls_score_loop_logs_completions(self):
         from async_grpo_rewards import length_reward
 
-        loop = _rollout_loop([length_reward])
-        loop.log_completions = True
+        loop = _rollout_loop([length_reward], log_completions=True)
         loop._groups_to_score.put_nowait(_group(3, ["a", "abc"]))
         loop._groups_to_score.put_nowait(None)
         loop._loop.run_until_complete(loop._score_loop(asyncio.Event()))
         samples = [loop.rollout_buffer.get_nowait() for _ in range(2)]
-        assert [s.metrics["reward_kept"] for s in samples] == [1.0, 3.0]
+        assert [s.metrics["reward_trained"] for s in samples] == [1.0, 3.0]
 
     @pytest.fixture
     def chatml_tokenizer(self, download_smollm2_135m_instruct_model):
@@ -575,18 +589,18 @@ class TestRolloutLoop:
         )["input_ids"]
 
         async def generate_one_turn(prompt_ids):
-            return answer, [-0.5] * len(answer), None, None
+            return TurnRecord(prompt_ids, answer, [-0.5] * len(answer))
 
-        loop._generate_one_turn = generate_one_turn
-        completion, completion_ids, sequences, *_ = loop._loop.run_until_complete(
-            loop._generate_one(prompt, tool_dict={}, tools=[])
-        )
-        assert completion == [{"role": "assistant", "content": "The answer is 4."}]
-        assert completion_ids == answer
+        loop.generate_one_turn = generate_one_turn
+        rollout = loop._loop.run_until_complete(loop.generate_one(prompt, tools=[]))
+        assert rollout.completion == [
+            {"role": "assistant", "content": "The answer is 4."}
+        ]
+        assert rollout.completion_ids == answer
         prompt_ids = chatml_tokenizer.apply_chat_template(
             prompt, add_generation_prompt=True, return_dict=False
         )
-        assert sequences[0].input_ids == prompt_ids + answer
+        assert rollout.turns[0].prompt_ids == prompt_ids
 
     def test_chat_template_trl_cannot_parse_still_fails_with_tools(
         self, chatml_tokenizer
@@ -627,9 +641,9 @@ class TestRolloutLoop:
         samples = self._score_groups(loop, 3)
         assert sorted({s.group_id for s in samples}) == [0, 1, 2]
         assert mp.current_process().pid not in {
-            s.metrics["rewards/pid_reward"] for s in samples
+            s.metrics[SAMPLE_REWARDS]["pid_reward"] for s in samples
         }
-        assert all(s.metrics["rewards/alarm_reward"] == 1.0 for s in samples)
+        assert all(s.metrics[SAMPLE_REWARDS]["alarm_reward"] == 1.0 for s in samples)
 
     def test_score_loop_scores_groups_concurrently(self, tmp_path, monkeypatch):
         from async_grpo_rewards import overlap_reward
@@ -638,7 +652,7 @@ class TestRolloutLoop:
         loop = _rollout_loop([overlap_reward], reward_num_workers=2)
         samples = self._score_groups(loop, 4)
         assert sorted({s.group_id for s in samples}) == [0, 1, 2, 3]
-        assert all(s.metrics["rewards/overlap_reward"] == 1.0 for s in samples)
+        assert all(s.metrics[SAMPLE_REWARDS]["overlap_reward"] == 1.0 for s in samples)
 
     def test_reward_pool_surfaces_reward_errors(self):
         from async_grpo_rewards import failing_reward
@@ -649,45 +663,6 @@ class TestRolloutLoop:
                 asyncio.run(pool.call(0, {"completions": []}))
         finally:
             pool.close()
-
-
-def _wait_on_stop_then_die(stop_event):
-    # A rollout child that raised: TRL's stop watcher was waiting on the event.
-    threading.Thread(target=stop_event.wait, daemon=True).start()
-    time.sleep(1.0)
-    os._exit(1)
-
-
-@pytest.mark.skipif(
-    "fork" not in mp.get_all_start_methods(), reason="needs the fork start method"
-)
-def test_worker_stop_returns_after_the_child_died():
-    from accelerate.state import PartialState
-
-    PartialState()
-    ctx = mp.get_context("fork")
-    worker = AxolotlAsyncRolloutWorker.__new__(AxolotlAsyncRolloutWorker)
-    worker._stop_event_mp = ctx.Event()
-    worker._process = ctx.Process(
-        target=_wait_on_stop_then_die, args=(worker._stop_event_mp,)
-    )
-    worker._process.start()
-    worker._process.join()
-
-    errors = []
-
-    def stop():
-        try:
-            worker.stop()
-        except Exception as error:  # noqa: BLE001
-            errors.append(error)
-
-    stopper = threading.Thread(target=stop, daemon=True)
-    stopper.start()
-    stopper.join(timeout=30)
-    assert not stopper.is_alive(), "stop() hung on the dead child's stop event"
-    assert not errors
-    assert worker._process is None
 
 
 class TestGRPOStrategy:
@@ -826,7 +801,7 @@ def _stream(model, **kwargs):
 
 
 def _manifest(model):
-    from trl.experimental.async_grpo.async_grpo_trainer import _iter_vllm_named_params
+    from trl.trainer.async_grpo_trainer import _iter_vllm_named_params
 
     return {
         name: (tuple(param.shape), param.dtype)
@@ -1015,7 +990,7 @@ def _cpu_trainer(
     from datasets import Dataset
     from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForCausalLM, AutoTokenizer
-    from trl.experimental.async_grpo import async_grpo_trainer, packing
+    from trl.trainer import async_grpo_trainer, async_grpo_trainer as packing
 
     monkeypatch.setattr(packing, "tree_attention", reference_tree_attention)
     monkeypatch.setattr(
@@ -1074,22 +1049,21 @@ def _cpu_trainer(
         learning_rate=1e-4,
         bf16=False,
         use_cpu=True,
-        token_budget=0,
+        token_budget=row_budget(samples, 4),
         report_to=[],
         save_strategy="no",
         **{"gradient_checkpointing": False, "max_steps": 3, **args_kwargs},
     )
     transfer = StubTransfer()
     worker = StubWorker(samples)
-    trainer = AxolotlAsyncGRPOTrainer(
-        model,
-        reward_funcs=[],
-        args=args,
-        train_dataset=Dataset.from_dict({"prompt": [prompt] * 16}),
-        processing_class=tokenizer,
-        rollout_worker=worker,
-        weight_transfer=transfer,
-    )
+    with stub_trl(worker, transfer):
+        trainer = AxolotlAsyncGRPOTrainer(
+            model,
+            reward_funcs=[constant_reward],
+            args=args,
+            train_dataset=Dataset.from_dict({"prompt": [prompt] * 16}),
+            processing_class=tokenizer,
+        )
     return trainer, worker, transfer, samples
 
 
@@ -1162,6 +1136,9 @@ def test_dropped_tail_ends_the_epochs_without_another_step(
     )
     for index, sample in enumerate(samples):
         sample.advantage = 0.0 if sample.group_id >= 8 else index % 4 - 1.5
+    # TRL's batcher closes a row only on a sample that does not fit it, which a
+    # rollout worker cycling the prompts always sends next.
+    samples.append(dataclasses.replace(samples[0], group_id=len(samples) // 4))
     worker.check_health = _drained
     trainer.train()
 
@@ -1179,7 +1156,7 @@ def test_saves_lora_adapters_in_fp32(
     trains LoRA in bf16 without lora_fp32_gradients; the adapter is written in fp32
     either way, from FSDP's gathered state dict or from the model itself."""
     from transformers import Trainer
-    from trl.experimental.async_grpo.async_grpo_trainer import AsyncGRPOTrainer
+    from trl.trainer.async_grpo_trainer import AsyncGRPOTrainer
 
     trainer, _, _, _ = _cpu_trainer(tmp_path, monkeypatch, old_log_probs=lambda g: 0.0)
     written = []
@@ -1256,12 +1233,14 @@ def test_trains_axolotl_loaded_lora_model_on_cpu(
     assert {0, 4} <= trainer._dropped_groups
     assert set(range(8)) <= trainer._trained_groups | trainer._dropped_groups
     logs = trainer.state.log_history
-    assert sum(log.get("sample/dropped_zero_adv_total", 0) for log in logs) >= 8
+    assert sum(log.get("sample/dropped_zero_adv_count", 0) for log in logs) >= 8
     assert any(log.get("sampling/capped_token_frac", 0) > 0 for log in logs)
     # The positive-advantage half was sampled with probability 1, so its ratio is the
     # policy's own probability; the negative half was sampled far less likely.
     ratio_mins = [
-        log["sampling/ratio_min"] for log in logs if "sampling/ratio_min" in log
+        log["sampling/importance_sampling_ratio/min"]
+        for log in logs
+        if "sampling/importance_sampling_ratio/min" in log
     ]
     assert ratio_mins and max(ratio_mins) < 1.0
 
@@ -1278,8 +1257,7 @@ _PACKED_FIELDS = (
 
 def _packed_batch(trainer, samples):
     """``samples`` packed into one row and collated, as TRL's dataloader yields them."""
-    from trl.experimental.async_grpo.async_grpo_trainer import DataCollatorForRollout
-    from trl.experimental.async_grpo.packing import TreeRow
+    from trl.trainer.async_grpo_trainer import DataCollatorForRollout, TreeRow
 
     # Plus the sampler fields this TRL version's samples carry.
     keys = (*_PACKED_FIELDS, *unsampled_fields(0))
@@ -1297,7 +1275,12 @@ TRL_LOSSES = {
         # Ratios on both sides of the trust region, for both advantage signs.
         {"old_log_probs": lambda g: (-12.0, -8.0, -12.0, -8.0)[g], "loss_type": "dapo"},
         ("clip_ratio/low_mean", "clip_ratio/high_mean"),
-        ("clip_ratio/", "ratio", "kl", "entropy"),
+        (
+            "clip_ratio/",
+            "sampling/importance_sampling_ratio/",
+            "sampling/sampling_logp_difference/",
+            "entropy",
+        ),
     ),
     "score_centering": (
         # Around the policy's log-prob over 12 candidates, on both sides of the mask.
@@ -1308,7 +1291,12 @@ TRL_LOSSES = {
             "loss_type": "score_centering",
         },
         ("sampling/masked_mean",),
-        ("sampling/masked_mean", "sampling/sampler_mass", "ratio", "kl"),
+        (
+            "sampling/masked_mean",
+            "sampling/sampler_mass",
+            "sampling/importance_sampling_ratio/",
+            "sampling/sampling_logp_difference/",
+        ),
     ),
 }
 
@@ -1323,7 +1311,7 @@ def test_loss_is_trls(
     """compute_loss is TRL's AsyncGRPOTrainer's: dapo, the default, its clipped
     objective, and score_centering TRL's score centering, with the log-probs
     renormalized over each token's top-k/top-p candidates as TRL does."""
-    from trl.experimental.async_grpo.async_grpo_trainer import AsyncGRPOTrainer
+    from trl.trainer.async_grpo_trainer import AsyncGRPOTrainer
 
     trainer_kwargs, binding, compared = TRL_LOSSES[loss_type]
     trainer, _, _, samples = _cpu_trainer(tmp_path, monkeypatch, **trainer_kwargs)
@@ -1603,22 +1591,6 @@ class TestTreeFlashAttn:
         torch.testing.assert_close(out, value * 2)
 
 
-def test_flops_estimate_reads_unknown_moe_layouts_as_dense(monkeypatch):
-    from axolotl.core.trainers.async_grpo import trl_compat
-
-    def trl_estimate(config, seq_len):
-        if config.num_experts_per_tok is not None:
-            return config.decoder_sparse_step  # what TRL reads for MoE configs
-        return config.hidden_size * seq_len
-
-    monkeypatch.setattr(trl_compat, "_trl_flops_per_token", trl_estimate)
-    # Nemotron-H: num_experts_per_tok without the Qwen-MoE fields
-    hybrid = types.SimpleNamespace(num_experts_per_tok=2, hidden_size=8)
-    assert trl_compat.flops_per_token(hybrid, 3) == 24
-    moe = types.SimpleNamespace(num_experts_per_tok=2, decoder_sparse_step=1)
-    assert trl_compat.flops_per_token(moe, 3) == 1
-
-
 class TestTreeAttentionSwitch:
     def _model(self, modules, switch):
         class Model(torch.nn.Module):
@@ -1668,7 +1640,7 @@ class TestTreeAttentionSwitch:
 
 class TestAliasingVLLMClient:
     def test_sync_drains_and_moves_the_alias(self, monkeypatch):
-        from trl.experimental.async_grpo import vllm_client
+        from trl.generation import async_vllm_client
 
         calls = []
 
@@ -1677,7 +1649,7 @@ class TestAliasingVLLMClient:
             return types.SimpleNamespace(status_code=200, text="")
 
         monkeypatch.setattr(weight_sync.requests, "post", post)
-        monkeypatch.setattr(vllm_client.requests, "post", post)
+        monkeypatch.setattr(async_vllm_client.requests, "post", post)
         client = weight_sync.AliasingVLLMClient("http://vllm", alias="policy")
         client.pause()
         client.load_lora_adapter("trl-policy-v2", "/adapters/v2")
@@ -1827,8 +1799,8 @@ class TestLoraSyncRetiresAdapters:
 class _RolloutRewardLoop(AxolotlRolloutLoop):
     _provides_rollout_reward = True
 
-    def __init__(self, *, agent_url, **kwargs):
-        super().__init__(**kwargs)
+    def __init__(self, config, *, agent_url, **kwargs):
+        super().__init__(config, **kwargs)
         self.agent_url = agent_url
 
 
@@ -1836,11 +1808,10 @@ def test_custom_rollout_loop_and_alias_wiring(tmp_path, monkeypatch):
     """`rollout_loop` reaches TRL's rollout worker, `vllm_lora_alias` its client."""
     from datasets import Dataset
     from transformers import AutoModelForCausalLM, AutoTokenizer, LlamaConfig
-    from trl.experimental.async_grpo import async_grpo_trainer, async_rollout_worker
+    from trl.trainer import async_grpo_trainer
 
     from axolotl.core.trainers.async_grpo.weight_sync import AliasingVLLMClient
 
-    monkeypatch.setattr(async_rollout_worker, "is_vllm_available", lambda: True)
     monkeypatch.setattr(
         async_grpo_trainer, "get_peak_flops_per_device", lambda *a, **k: None
     )
@@ -1866,27 +1837,27 @@ def test_custom_rollout_loop_and_alias_wiring(tmp_path, monkeypatch):
         vllm_lora_alias="policy",
         reward_weights=[1.0],
     )
-    trainer = AxolotlAsyncGRPOTrainer(
-        model,
-        reward_funcs=[],
-        args=args,
-        train_dataset=Dataset.from_dict(
-            {"prompt": [[{"role": "user", "content": "q"}]] * 4}
-        ),
-        processing_class=tokenizer,
-        weight_transfer=StubTransfer(),
-    )
+    with stub_trl():
+        trainer = AxolotlAsyncGRPOTrainer(
+            model,
+            reward_funcs=[],
+            args=args,
+            train_dataset=Dataset.from_dict(
+                {"prompt": [[{"role": "user", "content": "q"}]] * 4}
+            ),
+            processing_class=tokenizer,
+        )
     worker = trainer.rollout_worker
     assert worker._loop_cls is _RolloutRewardLoop
     assert worker._loop_kwargs["agent_url"] == "http://agent"
-    assert worker._loop_kwargs["reward_weights"] == [1.0]
+    # The stub client stands in for TRL's; the alias wraps whichever is installed.
     assert isinstance(trainer.vllm_client, AliasingVLLMClient)
     assert trainer.vllm_client.alias == "policy"
     # The patch is scoped to construction.
-    assert async_grpo_trainer.VLLMClient is not AliasingVLLMClient
+    assert async_grpo_trainer.AsyncVLLMClient is not AliasingVLLMClient
 
     args.rollout_loop = None
-    with pytest.raises(ValueError, match="needs reward functions"):
+    with pytest.raises(ValueError, match="needs reward functions"), stub_trl():
         AxolotlAsyncGRPOTrainer(
             model,
             reward_funcs=[],
@@ -1895,7 +1866,6 @@ def test_custom_rollout_loop_and_alias_wiring(tmp_path, monkeypatch):
                 {"prompt": [[{"role": "user", "content": "q"}]] * 4}
             ),
             processing_class=tokenizer,
-            weight_transfer=StubTransfer(),
         )
 
 
@@ -1953,7 +1923,7 @@ def test_staleness_zero_trains_on_fresh_samples_and_reports_rollouts(
     see every step's rollouts."""
     from datasets import Dataset
     from transformers import AutoModelForCausalLM, AutoTokenizer, LlamaConfig
-    from trl.experimental.async_grpo import async_grpo_trainer, packing
+    from trl.trainer import async_grpo_trainer, async_grpo_trainer as packing
 
     from axolotl.integrations.base import PluginManager
 
@@ -1984,10 +1954,10 @@ def test_staleness_zero_trains_on_fresh_samples_and_reports_rollouts(
     )
     answer = tokenizer("Four", add_special_tokens=False)["input_ids"]
 
-    completion = [*answer, tokenizer.eos_token_id]
-
     def make_sample(version, index):
         g = index % 4
+        # One token of its own per sample, so the prefix trie packs none away.
+        completion = [*answer, 100 + index % 1000, tokenizer.eos_token_id]
         return RolloutSample(
             prompt=prompt,
             completion=[{"role": "assistant", "content": "Four"}],
@@ -2001,7 +1971,7 @@ def test_staleness_zero_trains_on_fresh_samples_and_reports_rollouts(
             advantage=float(g) - 1.5,
             model_version=version,
             group_id=index // 4,
-            metrics={"reward": float(g), "rewards/len": float(g)},
+            metrics={"reward": float(g), SAMPLE_REWARDS: {"len": float(g)}},
         )
 
     args = AxolotlAsyncGRPOConfig(
@@ -2013,22 +1983,21 @@ def test_staleness_zero_trains_on_fresh_samples_and_reports_rollouts(
         learning_rate=1e-3,
         bf16=False,
         use_cpu=True,
-        token_budget=0,
+        token_budget=row_budget([make_sample(0, i) for i in range(4)], 4),
         report_to=[],
         save_strategy="no",
         logging_steps=1,
         gradient_checkpointing=False,
     )
     worker = _LiveWorker(make_sample)
-    trainer = AxolotlAsyncGRPOTrainer(
-        model,
-        reward_funcs=[],
-        args=args,
-        train_dataset=Dataset.from_dict({"prompt": [prompt] * 4}),
-        processing_class=tokenizer,
-        rollout_worker=worker,
-        weight_transfer=StubTransfer(),
-    )
+    with stub_trl(worker):
+        trainer = AxolotlAsyncGRPOTrainer(
+            model,
+            reward_funcs=[constant_reward],
+            args=args,
+            train_dataset=Dataset.from_dict({"prompt": [prompt] * 4}),
+            processing_class=tokenizer,
+        )
     trained = []
     compute_loss = trainer.compute_loss
 
@@ -2044,16 +2013,17 @@ def test_staleness_zero_trains_on_fresh_samples_and_reports_rollouts(
     assert trainer.state.global_step == 3
     assert worker.versions == [1, 2, 3, 4]
     assert trained == [(1, [1]), (2, [2]), (3, [3])]
-    assert trainer._trained_groups == {0, 1, 2}
+    # TRL's batcher closes a row on the first sample that does not fit; carried over
+    # a sync, that sample is a version old and dropped, so a row can span two groups.
+    assert {0, 1, 2} <= trainer._trained_groups <= {0, 1, 2, 3}
     logs = trainer.state.log_history
-    assert sum(log.get("sample/dropped_stale_total", 0) for log in logs) >= 4
+    assert sum(log.get("sample/dropped_stale_count", 0) for log in logs) >= 4
 
     assert len(plugin.calls) == 3
     for prompts, completions, rewards, advantages in plugin.calls:
         assert prompts == [tokenizer.decode(prompt_ids, skip_special_tokens=True)] * 4
-        assert completions == ["Four"] * 4
-        assert rewards == {"len": [0.0, 1.0, 2.0, 3.0]}
-        assert advantages == [-1.5, -0.5, 0.5, 1.5]
+        assert len(completions) == 4 and all(c.startswith("Four") for c in completions)
+        assert [a + 1.5 for a in advantages] == rewards["len"]
 
 
 class TestExternalWeightSync:
@@ -2077,7 +2047,7 @@ class TestExternalWeightSync:
         assert trainer.model_version == version and not trainer._weights_updated
 
     def test_checkpoints_do_not_claim_a_served_version(self, monkeypatch):
-        from trl.experimental.async_grpo.async_grpo_trainer import AsyncGRPOTrainer
+        from trl.trainer.async_grpo_trainer import AsyncGRPOTrainer
 
         saved = []
         monkeypatch.setattr(

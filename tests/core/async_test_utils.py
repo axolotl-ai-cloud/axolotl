@@ -1,17 +1,22 @@
 """CPU stand-ins for async GRPO tests: TRL's FA3 tree attention, a rollout worker
-fed from a list, a weight transfer that records what it was sent, and a parity
-check of packed rows against samples scored alone. Also the checkpointing and
-activation offloading settings both GRPO trainers are checked under."""
+fed from a list, a weight transfer that records what it was sent, a vLLM client
+without a server, and a parity check of packed rows against samples scored alone.
+Also the checkpointing and activation offloading settings both GRPO trainers are
+checked under."""
 
 import contextlib
 import queue
+import types
 
 import numpy as np
 import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from axolotl.core.trainers.async_grpo.trl_compat import unsampled_fields
+from axolotl.core.trainers.async_grpo.trl_compat import (
+    patched_trainer_module,
+    unsampled_fields,
+)
 
 
 def reference_tree_attention(
@@ -56,8 +61,17 @@ class StubWorker:
     def __init__(self, samples):
         self.rollout_buffer = queue.Queue()
         self.metrics_queue = queue.Queue()
+        self.token_allowance = types.SimpleNamespace(value=0)
+        self._loop_kwargs = {"dataset_start_index": 0}
         self._samples = samples
         self.versions = []
+        self.loop_cls = None
+
+    def bind(self, config, loop_cls=None, **loop_kwargs):
+        """Take the place of the worker TRL's trainer builds from these."""
+        self.loop_cls = loop_cls
+        self._loop_kwargs = {**loop_kwargs, "config": config, **self._loop_kwargs}
+        return self
 
     def start(self):
         for sample in self._samples:
@@ -91,6 +105,66 @@ class StubTransfer:
 
     def destroy(self):
         pass
+
+
+def row_budget(samples, per_row, share_prefixes=True):
+    """The ``token_budget`` that packs ``samples`` (in queue order) ``per_row`` to a
+    row, while every group's rollouts are as long as the first group's: the unique
+    tokens of the first ``per_row`` packed alone. TRL's batchers pack by token budget
+    only, so this is how a test fixes how many samples one optimizer step takes."""
+    from tree_recurrence.integrations.trl import ChainRow
+    from trl.trainer.async_grpo_trainer import TreeRow
+
+    row = TreeRow() if share_prefixes else ChainRow()
+    for sample in samples[:per_row]:
+        get = (
+            sample.get
+            if isinstance(sample, dict)
+            else lambda key, s=sample: getattr(s, key)
+        )
+        row.add(
+            {
+                "input_ids": np.asarray(get("input_ids"), dtype=np.int64),
+                "completion_mask": np.asarray(get("completion_mask")),
+                "group_id": get("group_id"),
+            }
+        )
+    return len(row.tokens)
+
+
+def constant_reward(completions, **kwargs):
+    """A reward source for trainers fed by ``StubWorker``, which scores nothing."""
+    return [0.0] * len(completions)
+
+
+class StubVLLMClient:
+    """TRL's vLLM client for a server without LoRA, which is never reached."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def wait_for_server_ready(self):
+        pass
+
+    def get_server_info(self):
+        return {"lora_config": None, "parallel_config": {"data_parallel_size": 1}}
+
+    def get_max_model_len(self):
+        return 4096
+
+
+@contextlib.contextmanager
+def stub_trl(worker=None, transfer=None):
+    """Build TRL's trainer with ``worker`` and ``transfer`` (a ``StubTransfer`` by
+    default) instead of a spawned rollout process, an NCCL group and a vLLM server."""
+    replacements = {
+        "AsyncVLLMClient": StubVLLMClient,
+        "WeightTransferClient": lambda **_: transfer or StubTransfer(),
+    }
+    if worker is not None:
+        replacements["AsyncRolloutWorker"] = worker.bind
+    with patched_trainer_module(**replacements):
+        yield
 
 
 def _sample(ids, prompt_len, group_id):
@@ -136,8 +210,8 @@ def assert_tree_rows_match_alone(model, samples, on_row=None, rtol=1e-5, atol=1e
         sample_boundaries,
         tree_kwargs_from_batch,
     )
-    from trl.experimental.async_grpo import packing
-    from trl.experimental.async_grpo.packing import TreeRow
+    from trl.trainer import async_grpo_trainer as packing
+    from trl.trainer.async_grpo_trainer import TreeRow
 
     packing.register_tree_attention()
     device = next(model.parameters()).device
