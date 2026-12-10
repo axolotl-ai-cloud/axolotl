@@ -386,7 +386,7 @@ def scatter2scatter_compileable(
     # Run under the input's device context so Triton's autotuner benchmarks (do_bench allocates a
     # cache-flush buffer) land on the right device under single-process multi-GPU (device_map naive
     # MP), where a layer may live on a non-default device. FSDP2 (one process per GPU) is unaffected.
-    with torch.cuda.device(X.device):
+    with torch.accelerator.device_index(X.device.index):
         _scatter2scatter[grid](
             # X_ptr, stride_xm, stride_xk,
             X,

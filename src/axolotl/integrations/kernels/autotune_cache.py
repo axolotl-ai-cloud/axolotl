@@ -52,6 +52,12 @@ _CONFIG_META_KEYS = ("num_warps", "num_stages", "num_ctas")
 
 
 def _gpu_identity() -> dict[str, Any]:
+    if torch.xpu.is_available():
+        props = torch.xpu.get_device_properties(torch.xpu.current_device())
+        return {
+            "gpu_name": props.name,
+            "gpu_compute_capability": str(props.architecture),
+        }
     if not torch.cuda.is_available():
         return {}
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
@@ -802,7 +808,10 @@ class AutotuneCacheCallback(TrainerCallback):
         grew = self._local_count() != self._last_count
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             flag = torch.tensor(
-                [int(grew)], device="cuda" if torch.cuda.is_available() else "cpu"
+                [int(grew)],
+                device=torch.accelerator.current_accelerator().type
+                if torch.accelerator.is_available()
+                else "cpu",
             )
             torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
             grew = bool(flag.item())

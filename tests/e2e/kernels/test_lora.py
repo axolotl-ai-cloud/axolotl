@@ -20,7 +20,9 @@ from axolotl.kernels.lora import (
 )
 from axolotl.kernels.swiglu import swiglu_backward, swiglu_forward
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+from tests.accelerator import DEVICE_TYPE, gpu_available
+
+pytestmark = pytest.mark.skipif(not gpu_available(), reason="GPU required")
 
 
 @pytest.fixture
@@ -31,9 +33,9 @@ def mock_quantstate():
 
     # Create nested state first
     nested_state = QuantState(
-        absmax=torch.ones(n_blocks, device="cuda"),  # One value per block
+        absmax=torch.ones(n_blocks, device=DEVICE_TYPE),  # One value per block
         shape=shape,
-        code=torch.randint(0, 15, shape, device="cuda"),  # NF4 range is 0-15
+        code=torch.randint(0, 15, shape, device=DEVICE_TYPE),  # NF4 range is 0-15
         dtype=torch.float16,
         blocksize=64,
         quant_type="nf4",
@@ -43,13 +45,13 @@ def mock_quantstate():
 
     # Create main state with nested state
     return QuantState(
-        absmax=torch.ones(n_blocks, device="cuda"),
+        absmax=torch.ones(n_blocks, device=DEVICE_TYPE),
         shape=shape,
-        code=torch.randint(0, 15, shape, device="cuda"),
+        code=torch.randint(0, 15, shape, device=DEVICE_TYPE),
         dtype=torch.float16,
         blocksize=64,
         quant_type="nf4",
-        offset=torch.zeros(n_blocks, dtype=torch.int32, device="cuda"),
+        offset=torch.zeros(n_blocks, dtype=torch.int32, device=DEVICE_TYPE),
         state2=nested_state,
     )
 
@@ -64,10 +66,10 @@ def sample_tensors():
 
     return {
         "X": torch.randn(
-            batch_size, seq_len, hidden_dim, device="cuda", dtype=torch.float16
+            batch_size, seq_len, hidden_dim, device=DEVICE_TYPE, dtype=torch.float16
         ),
-        "W": torch.randn(out_dim, hidden_dim, device="cuda", dtype=torch.float16),
-        "b": torch.randn(out_dim, device="cuda", dtype=torch.float16),
+        "W": torch.randn(out_dim, hidden_dim, device=DEVICE_TYPE, dtype=torch.float16),
+        "b": torch.randn(out_dim, device=DEVICE_TYPE, dtype=torch.float16),
         "scale": 0.5,
         "shapes": {
             "batch": batch_size,
@@ -89,12 +91,12 @@ def mock_proj():
         def __init__(self, in_features=64, out_features=128, rank=8):
             super().__init__()
             self.base_layer = nn.Linear(in_features, out_features)
-            self.base_layer.to("cuda")
+            self.base_layer.to(DEVICE_TYPE)
             self.lora_A = nn.ModuleDict(
-                {"default": nn.Linear(in_features, rank, bias=False).to("cuda")}
+                {"default": nn.Linear(in_features, rank, bias=False).to(DEVICE_TYPE)}
             )
             self.lora_B = nn.ModuleDict(
-                {"default": nn.Linear(rank, out_features, bias=False).to("cuda")}
+                {"default": nn.Linear(rank, out_features, bias=False).to(DEVICE_TYPE)}
             )
             self.scaling = {"default": 0.5}
             self.active_adapter = "default"
@@ -140,8 +142,8 @@ def test_matmul_lora(sample_tensors):
     out_dim = shapes["out"]
     rank = shapes["rank"]
 
-    A = torch.randn(rank, hidden_dim, device="cuda", dtype=torch.float16)
-    B = torch.randn(out_dim, rank, device="cuda", dtype=torch.float16)
+    A = torch.randn(rank, hidden_dim, device=DEVICE_TYPE, dtype=torch.float16)
+    B = torch.randn(out_dim, rank, device=DEVICE_TYPE, dtype=torch.float16)
 
     # Test base matmul
     out1 = matmul_lora(X, W, b, None, None, None, None)
@@ -178,9 +180,13 @@ def test_lora_mlp_direct(sample_tensors, activation_forward, activation_backward
     out_dim = shapes["out"]
 
     # Create linear layers
-    gate_proj = nn.Linear(hidden_dim, out_dim).to(device="cuda", dtype=torch.float16)
-    up_proj = nn.Linear(hidden_dim, out_dim).to(device="cuda", dtype=torch.float16)
-    down_proj = nn.Linear(out_dim, hidden_dim).to(device="cuda", dtype=torch.float16)
+    gate_proj = nn.Linear(hidden_dim, out_dim).to(
+        device=DEVICE_TYPE, dtype=torch.float16
+    )
+    up_proj = nn.Linear(hidden_dim, out_dim).to(device=DEVICE_TYPE, dtype=torch.float16)
+    down_proj = nn.Linear(out_dim, hidden_dim).to(
+        device=DEVICE_TYPE, dtype=torch.float16
+    )
 
     # Test SwiGLU path
     X.requires_grad = True
@@ -241,17 +247,21 @@ def test_lora_mlp_with_adapters(
     rank = shapes["rank"]
 
     # Create LoRA components
-    gate_A = torch.randn(rank, hidden_dim, device="cuda", dtype=torch.float16)
-    gate_B = torch.randn(out_dim, rank, device="cuda", dtype=torch.float16)
-    up_A = torch.randn(rank, hidden_dim, device="cuda", dtype=torch.float16)
-    up_B = torch.randn(out_dim, rank, device="cuda", dtype=torch.float16)
-    down_A = torch.randn(rank, out_dim, device="cuda", dtype=torch.float16)
-    down_B = torch.randn(hidden_dim, rank, device="cuda", dtype=torch.float16)
+    gate_A = torch.randn(rank, hidden_dim, device=DEVICE_TYPE, dtype=torch.float16)
+    gate_B = torch.randn(out_dim, rank, device=DEVICE_TYPE, dtype=torch.float16)
+    up_A = torch.randn(rank, hidden_dim, device=DEVICE_TYPE, dtype=torch.float16)
+    up_B = torch.randn(out_dim, rank, device=DEVICE_TYPE, dtype=torch.float16)
+    down_A = torch.randn(rank, out_dim, device=DEVICE_TYPE, dtype=torch.float16)
+    down_B = torch.randn(hidden_dim, rank, device=DEVICE_TYPE, dtype=torch.float16)
     scale = 0.5
 
-    gate_proj = nn.Linear(hidden_dim, out_dim).to(device="cuda", dtype=torch.float16)
-    up_proj = nn.Linear(hidden_dim, out_dim).to(device="cuda", dtype=torch.float16)
-    down_proj = nn.Linear(out_dim, hidden_dim).to(device="cuda", dtype=torch.float16)
+    gate_proj = nn.Linear(hidden_dim, out_dim).to(
+        device=DEVICE_TYPE, dtype=torch.float16
+    )
+    up_proj = nn.Linear(hidden_dim, out_dim).to(device=DEVICE_TYPE, dtype=torch.float16)
+    down_proj = nn.Linear(out_dim, hidden_dim).to(
+        device=DEVICE_TYPE, dtype=torch.float16
+    )
 
     X.requires_grad = True
     gate_A.requires_grad = True
@@ -331,12 +341,12 @@ def test_lora_mlp_4d_input_matches_3d(sample_tensors):
         (hidden_dim, out_dim),
         (out_dim, hidden_dim),
     ):
-        lin = nn.Linear(in_f, out_f).to(device="cuda", dtype=torch.float16)
+        lin = nn.Linear(in_f, out_f).to(device=DEVICE_TYPE, dtype=torch.float16)
         A = (
-            torch.randn(rank, in_f, device="cuda", dtype=torch.float16) * 0.1
+            torch.randn(rank, in_f, device=DEVICE_TYPE, dtype=torch.float16) * 0.1
         ).requires_grad_()
         B = (
-            torch.randn(out_f, rank, device="cuda", dtype=torch.float16) * 0.1
+            torch.randn(out_f, rank, device=DEVICE_TYPE, dtype=torch.float16) * 0.1
         ).requires_grad_()
         projections.append((lin.weight, lin.bias, A, B))
 
@@ -371,28 +381,34 @@ def test_lora_qkv(sample_tensors):
     rank = shapes["rank"]
 
     # Create base weights
-    q_weight = torch.randn(hidden_dim, hidden_dim, device="cuda", dtype=torch.float16)
-    k_weight = torch.randn(hidden_dim, hidden_dim, device="cuda", dtype=torch.float16)
-    v_weight = torch.randn(hidden_dim, hidden_dim, device="cuda", dtype=torch.float16)
+    q_weight = torch.randn(
+        hidden_dim, hidden_dim, device=DEVICE_TYPE, dtype=torch.float16
+    )
+    k_weight = torch.randn(
+        hidden_dim, hidden_dim, device=DEVICE_TYPE, dtype=torch.float16
+    )
+    v_weight = torch.randn(
+        hidden_dim, hidden_dim, device=DEVICE_TYPE, dtype=torch.float16
+    )
 
     # Create LoRA matrices
     q_A = torch.randn(
-        rank, hidden_dim, device="cuda", dtype=torch.float16, requires_grad=True
+        rank, hidden_dim, device=DEVICE_TYPE, dtype=torch.float16, requires_grad=True
     )
     q_B = torch.randn(
-        hidden_dim, rank, device="cuda", dtype=torch.float16, requires_grad=True
+        hidden_dim, rank, device=DEVICE_TYPE, dtype=torch.float16, requires_grad=True
     )
     k_A = torch.randn(
-        rank, hidden_dim, device="cuda", dtype=torch.float16, requires_grad=True
+        rank, hidden_dim, device=DEVICE_TYPE, dtype=torch.float16, requires_grad=True
     )
     k_B = torch.randn(
-        hidden_dim, rank, device="cuda", dtype=torch.float16, requires_grad=True
+        hidden_dim, rank, device=DEVICE_TYPE, dtype=torch.float16, requires_grad=True
     )
     v_A = torch.randn(
-        rank, hidden_dim, device="cuda", dtype=torch.float16, requires_grad=True
+        rank, hidden_dim, device=DEVICE_TYPE, dtype=torch.float16, requires_grad=True
     )
     v_B = torch.randn(
-        hidden_dim, rank, device="cuda", dtype=torch.float16, requires_grad=True
+        hidden_dim, rank, device=DEVICE_TYPE, dtype=torch.float16, requires_grad=True
     )
     scale = 0.5
 
@@ -504,8 +520,8 @@ def test_lora_o(sample_tensors):
     out_dim = shapes["out"]
     rank = shapes["rank"]
 
-    A = torch.randn(rank, hidden_dim, device="cuda", dtype=torch.float16)
-    B = torch.randn(out_dim, rank, device="cuda", dtype=torch.float16)
+    A = torch.randn(rank, hidden_dim, device=DEVICE_TYPE, dtype=torch.float16)
+    B = torch.randn(out_dim, rank, device=DEVICE_TYPE, dtype=torch.float16)
 
     # Test forward pass
     X.requires_grad = True
@@ -533,8 +549,8 @@ def test_with_quantization(sample_tensors, mock_quantstate):
     out_dim = shapes["out"]
     rank = shapes["rank"]
 
-    A = torch.randn(rank, hidden_dim, device="cuda", dtype=torch.float16)
-    B = torch.randn(out_dim, rank, device="cuda", dtype=torch.float16)
+    A = torch.randn(rank, hidden_dim, device=DEVICE_TYPE, dtype=torch.float16)
+    B = torch.randn(out_dim, rank, device=DEVICE_TYPE, dtype=torch.float16)
 
     # Test matmul with quantization
     out = matmul_lora(X, W, b, mock_quantstate, A, B, scale)
@@ -542,7 +558,7 @@ def test_with_quantization(sample_tensors, mock_quantstate):
     assert not torch.isnan(out).any()
 
     # Test with different batch sizes
-    X2 = torch.randn(4, 6, hidden_dim, device="cuda", dtype=torch.float16)
+    X2 = torch.randn(4, 6, hidden_dim, device=DEVICE_TYPE, dtype=torch.float16)
     out2 = matmul_lora(X2, W, b, mock_quantstate, A, B, scale)
     assert out2.shape == (4, 6, W.shape[0])
     assert not torch.isnan(out2).any()
@@ -558,11 +574,11 @@ def test_with_quantization(sample_tensors, mock_quantstate):
 )
 def test_shapes_and_dimensions(batch, seq, hidden, rank, out):
     """Tests various input shapes and dimensions"""
-    X = torch.randn(batch, seq, hidden, device="cuda", dtype=torch.float16)
-    W = torch.randn(out, hidden, device="cuda", dtype=torch.float16)
-    b = torch.randn(out, device="cuda", dtype=torch.float16)
-    A = torch.randn(rank, hidden, device="cuda", dtype=torch.float16)
-    B = torch.randn(out, rank, device="cuda", dtype=torch.float16)
+    X = torch.randn(batch, seq, hidden, device=DEVICE_TYPE, dtype=torch.float16)
+    W = torch.randn(out, hidden, device=DEVICE_TYPE, dtype=torch.float16)
+    b = torch.randn(out, device=DEVICE_TYPE, dtype=torch.float16)
+    A = torch.randn(rank, hidden, device=DEVICE_TYPE, dtype=torch.float16)
+    B = torch.randn(out, rank, device=DEVICE_TYPE, dtype=torch.float16)
     scale = 0.5
 
     result = matmul_lora(X, W, b, None, A, B, scale)
@@ -581,8 +597,8 @@ def test_gradient_flow(sample_tensors):
     out_dim = shapes["out"]
     rank = shapes["rank"]
 
-    A = torch.randn(rank, hidden_dim, device="cuda", dtype=torch.float16)
-    B = torch.randn(out_dim, rank, device="cuda", dtype=torch.float16)
+    A = torch.randn(rank, hidden_dim, device=DEVICE_TYPE, dtype=torch.float16)
+    B = torch.randn(out_dim, rank, device=DEVICE_TYPE, dtype=torch.float16)
 
     X.requires_grad = True
     A.requires_grad = True
@@ -618,13 +634,13 @@ def test_inplace_operations(sample_tensors, apply_function):
         (),
         {
             "gate_proj": nn.Linear(shapes["hidden"], shapes["out"]).to(
-                device="cuda", dtype=torch.float16
+                device=DEVICE_TYPE, dtype=torch.float16
             ),
             "up_proj": nn.Linear(shapes["hidden"], shapes["out"]).to(
-                device="cuda", dtype=torch.float16
+                device=DEVICE_TYPE, dtype=torch.float16
             ),
             "down_proj": nn.Linear(shapes["out"], shapes["hidden"]).to(
-                device="cuda", dtype=torch.float16
+                device=DEVICE_TYPE, dtype=torch.float16
             ),
             "training": False,
         },
@@ -654,12 +670,14 @@ def _fused_kernel_args(kernel, hidden, rank):
     n_proj = {"qkv": 3, "qk": 2, "mlp": 3}[kernel]
     args = []
     for _ in range(n_proj):
-        weight = torch.randn(hidden, hidden, device="cuda", dtype=torch.float16) * 0.02
+        weight = (
+            torch.randn(hidden, hidden, device=DEVICE_TYPE, dtype=torch.float16) * 0.02
+        )
         lora_a = torch.randn(
-            rank, hidden, device="cuda", dtype=torch.float16, requires_grad=True
+            rank, hidden, device=DEVICE_TYPE, dtype=torch.float16, requires_grad=True
         )
         lora_b = torch.randn(
-            hidden, rank, device="cuda", dtype=torch.float16, requires_grad=True
+            hidden, rank, device=DEVICE_TYPE, dtype=torch.float16, requires_grad=True
         )
         args += [weight, None, None, lora_a, lora_b, 1.0, None, None]
     return args
@@ -679,7 +697,7 @@ def test_backward_does_not_mutate_saved_activation(kernel):
     hidden, rank = 64, 8
     proj_args = _fused_kernel_args(kernel, hidden, rank)
     X = torch.randn(
-        2, 3, hidden, device="cuda", dtype=torch.float16, requires_grad=True
+        2, 3, hidden, device=DEVICE_TYPE, dtype=torch.float16, requires_grad=True
     )
 
     h = ViewOutputFunction.apply(X)
@@ -696,7 +714,7 @@ def test_qkv_compile_traceable_with_view_input():
     hidden, rank = 64, 8
     proj_args = _fused_kernel_args("qkv", hidden, rank)
     X = torch.randn(
-        2, 3, hidden, device="cuda", dtype=torch.float16, requires_grad=True
+        2, 3, hidden, device=DEVICE_TYPE, dtype=torch.float16, requires_grad=True
     )
 
     def fn(x):

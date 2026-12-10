@@ -151,7 +151,7 @@ def patch_moe_quantization_on_load(cfg):
     def _patched_set_param_for_module(model, target_name, param_value, *args, **kwargs):
         original_set_param(model, target_name, param_value, *args, **kwargs)
 
-        if param_value.ndim >= 3 and param_value.is_cuda:
+        if param_value.ndim >= 3 and (param_value.is_cuda or param_value.is_xpu):
             mod_path, _, pname = target_name.rpartition(".")
             mod = model.get_submodule(mod_path) if mod_path else model
             if not isinstance(mod, (bnb.nn.Linear4bit, bnb.nn.Linear8bitLt)):

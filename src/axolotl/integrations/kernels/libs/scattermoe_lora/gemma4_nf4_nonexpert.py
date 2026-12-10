@@ -54,9 +54,10 @@ def quantize_gemma4_nonexpert_nf4(
     def _under_expert(path: str) -> bool:
         return any(path == ep or path.startswith(ep + ".") for ep in expert_paths)
 
+    accelerator = torch.accelerator.current_accelerator()
     device = next(
-        (p.device for p in model.parameters() if p.is_cuda),
-        torch.device("cuda", torch.cuda.current_device()),
+        (p.device for p in model.parameters() if p.device.type not in ("cpu", "meta")),
+        torch.device(accelerator.type, torch.accelerator.current_device_index()),
     )
 
     targets: list[tuple[str, nn.Linear]] = []
