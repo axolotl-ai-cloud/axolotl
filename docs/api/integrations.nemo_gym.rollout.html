@@ -986,8 +986,8 @@ generates against our vLLM server through its model proxy, executes tool calls o
 resource servers, verifies the outcome and returns the prompt and generated token
 IDs and logprobs of every model call along with the reward. <code>NemoGymRolloutLoop</code>
 runs in async GRPO’s rollout process and sends each rollout to an agent instead of
-generating itself. It rebuilds training rows from the returned model calls with
-TRL’s multi-turn reconciler and scores the agent’s reward as a reward column.</p>
+generating itself. TRL’s multi-turn reconciler rebuilds training rows from the
+returned model calls, and the agent’s reward is scored as a reward column.</p>
 <section id="classes" class="level2">
 <h2 class="anchored" data-anchor-id="classes">Classes</h2>
 <table class="caption-top table">
@@ -1007,10 +1007,12 @@ TRL’s multi-turn reconciler and scores the agent’s reward as a reward column
 <section id="axolotl.integrations.nemo_gym.rollout.NemoGymRolloutLoop" class="level3">
 <h3 class="anchored" data-anchor-id="axolotl.integrations.nemo_gym.rollout.NemoGymRolloutLoop">NemoGymRolloutLoop</h3>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb1"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a>integrations.nemo_gym.rollout.NemoGymRolloutLoop(</span>
-<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a>    agent_servers,</span>
-<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a>    run_timeout<span class="op">=</span><span class="fl">300.0</span>,</span>
-<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a>    <span class="op">**</span>kwargs,</span>
-<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a>    config,</span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a>    <span class="op">*</span>,</span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a>    agent_servers,</span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a>    run_timeout<span class="op">=</span><span class="fl">300.0</span>,</span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a>    <span class="op">**</span>kwargs,</span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>Rolls out each prompt through a NeMo Gym agent’s <code>/run</code> (see module doc).</p>
 <section id="parameters" class="level4 doc-section doc-section-parameters">
 <h4 class="doc-section doc-section-parameters anchored" data-anchor-id="parameters">Parameters</h4>

@@ -1350,9 +1350,9 @@ Warning
 </section>
 <section id="sec-async" class="level2">
 <h2 class="anchored" data-anchor-id="sec-async">Async Training Features</h2>
-<p>Async GRPO decouples generation from training. It runs on TRL’s experimental <code>AsyncGRPOTrainer</code>:</p>
+<p>Async GRPO decouples generation from training. It runs on TRL’s <code>AsyncGRPOTrainer</code>:</p>
 <ul>
-<li>A CUDA-free rollout process streams requests to the vLLM server (<code>max_inflight_tasks</code> at a time), scores each prompt group as soon as its <code>num_generations</code> completions finish, and computes the group’s advantages.</li>
+<li>A CUDA-free rollout process streams requests to the vLLM server (at most <code>max_concurrent_rollouts</code> at a time, fewer while the server’s KV cache is full), scores each prompt group as soon as its <code>num_generations</code> completions finish, and computes the group’s advantages. It generates at most <code>max_staleness</code> optimizer steps of tokens ahead of the trainer.</li>
 <li>Scored samples wait in a queue tagged with the policy version that generated them. The trainer drops any sample more than <code>max_staleness</code> weight syncs old.</li>
 <li>The trainer packs samples into micro-batches of at most <code>token_budget</code> tokens, forwarding the prompt shared by a group once (tree attention), with no padding.</li>
 <li>The policy ratio is taken against vLLM’s own sampling log-probabilities, so there is no extra scoring forward pass on the trainer.</li>
@@ -1378,15 +1378,15 @@ Warning
 <li>Reward functions run in a spawned process with no GPU, so they must be picklable (module-level functions, not lambdas). Reward models are not supported.</li>
 <li>A quantized base model (QLoRA, FP8) needs <code>vllm_lora_sync: true</code>, since merged weights cannot be folded into quantized ones.</li>
 <li>The trainer packs with TRL’s tree attention, which uses the <code>kernels-community/flash-attn3</code> hub kernel, or <code>kernels-community/flash-attn4</code> on Blackwell. Where TRL’s kernel cannot load (FA3 has builds for SM80 and SM90 only, and FA4 fails to import under <code>nvidia-cutlass-dsl</code> releases it was not built against), axolotl falls back to <code>kernels-community/flash-attn2</code>.</li>
-<li>Models with recurrent or linear-attention layers share prompt prefixes too. Gated DeltaNet layers (Qwen3.5, Qwen3-Next, OLMo-Hybrid) follow the trie through TRL’s own Triton kernels (<code>patch_tree_gdn</code>); the <a href="https://github.com/axolotl-ai-cloud/axolotl/tree/main/packages/tree-recurrence"><code>tree-recurrence</code></a> package makes the other mixers follow it: Mamba2 (Mamba2, Nemotron-H, Bamba, Granite-MoE-Hybrid) and LFM2’s short convs. Axolotl’s Kimi-Linear and Bailing models follow it through their own forwards. Mamba, Falcon-Mamba, Falcon-H1, Qwen4-exp and Qwen4 pack each rollout as its own sequence, seeing its boundaries through the same patches as <code>sample_packing</code>. On the Qwen4 families (experimental) Axolotl also replaces TRL’s tree attention with one that attends only the QSA indexer’s top-k picks, which TRL’s kernel ignores. Other recurrent models are rejected when the config or the model loads, as is a mixer whose forward <code>use_kernels</code> replaced.</li>
+<li>Models with recurrent or linear-attention layers share prompt prefixes too. Gated DeltaNet layers (Qwen3.5, Qwen3-Next, OLMo-Hybrid) follow the trie through TRL’s own Triton kernels (<code>patch_tree_recurrent</code>); the <a href="https://github.com/axolotl-ai-cloud/axolotl/tree/main/packages/tree-recurrence"><code>tree-recurrence</code></a> package makes the other mixers follow it: Mamba2 (Mamba2, Nemotron-H, Bamba, Granite-MoE-Hybrid) and LFM2’s short convs. Axolotl’s Kimi-Linear and Bailing models follow it through their own forwards. Mamba, Falcon-Mamba, Falcon-H1, Qwen4-exp and Qwen4 pack each rollout as its own sequence, seeing its boundaries through the same patches as <code>sample_packing</code>. On the Qwen4 families (experimental) Axolotl also replaces TRL’s tree attention with one that attends only the QSA indexer’s top-k picks, which TRL’s kernel ignores. Other recurrent models are rejected when the config or the model loads, as is a mixer whose forward <code>use_kernels</code> replaced.</li>
 </ul>
 <p>Without <code>max_steps</code>, training stops after <code>num_epochs</code> passes over the prompts and <code>max_steps</code> becomes a loose upper bound, so use <code>lr_scheduler: constant</code> or set <code>max_steps</code> for a decaying schedule.</p>
 </section>
 <section id="what-axolotl-adds-to-trls-trainer" class="level3">
 <h3 class="anchored" data-anchor-id="what-axolotl-adds-to-trls-trainer">What axolotl adds to TRL’s trainer</h3>
-<p><strong>Zero-signal filtering</strong> (<code>skip_zero_advantage_batches</code>, default <code>true</code>). A group whose completions all get the same reward has zero advantage everywhere: its tokens add nothing to the policy gradient but cost a full forward and backward. Async GRPO drops such samples before packing, which cut forwarded tokens per trained signal-bearing token by 20% with a quarter of the groups zero-signal, 42% with half, and 71% with three quarters (measured through TRL’s batcher and collator). As in TRL’s own loop, a group without signal is dropped in the rollout process and reaches the trainer as its id only; the trainer drops the remaining zero-advantage samples, such as completions no reward function scored. As in DAPO’s dynamic sampling, the dropped tokens also leave the loss’s token count. Dropped groups still count as consumed, so epochs and checkpoint resume stay keyed on the prompts. Watch <code>frac_reward_zero_std</code> (the share of groups without signal), <code>sample/dropped_zero_adv_groups_total</code> and <code>sample/dropped_zero_adv_total</code>. As in TRL, <code>reward</code> averages every scored completion and <code>reward_kept</code> those sent to the trainer.</p>
-<p><strong>Dropped rollouts and the end of a run.</strong> A rollout can be dropped before training for having zero advantage, being truncated under <code>mask_truncated_completions</code>, being more than <code>max_staleness</code> syncs old, or not fitting <code>token_budget</code>. Each drop counts its prompt group as consumed (<code>sample/dropped_&lt;reason&gt;_total</code>). An epoch-bounded run stops once <code>num_train_epochs</code> passes over the prompts are consumed, even when the last groups were all dropped; an optimizer step that stop interrupts is not applied. A run that trains no group during a full pass over the prompts fails with the number of groups dropped for each reason and what to change, whether <code>num_train_epochs</code> or <code>max_steps</code> bounds it.</p>
-<p><strong>Steps that train nothing.</strong> When rewards are scored on the trainer (EBFT), zero-advantage and truncated samples are taken out of the loss rather than dropped, so a whole optimizer step can hold no trained token. Such a step counts: <code>global_step</code> and the learning-rate schedule advance. It applies no update, though: Adam’s momentum and weight decay would move the weights even without a gradient, so the optimizer skips every parameter and keeps its state as it was. The weights being unchanged, the following weight sync is skipped and the policy version stays, so in-flight rollouts do not age. A group whose every sample is excluded counts toward the no-progress check like a dropped one, so a full pass over the prompts that trains nothing fails the run here too. Watch <code>batch/empty_steps_total</code> and <code>perf/weight_sync_skipped_total</code>.</p>
+<p><strong>Zero-signal filtering</strong> (<code>skip_zero_advantage_batches</code>, default <code>true</code>). A group whose completions all get the same reward has zero advantage everywhere: its tokens add nothing to the policy gradient but cost a full forward and backward. Async GRPO drops such samples before packing, which cut forwarded tokens per trained signal-bearing token by 20% with a quarter of the groups zero-signal, 42% with half, and 71% with three quarters (measured through TRL’s batcher and collator). As in TRL’s own loop, a group without signal is dropped in the rollout process and reaches the trainer as its id only; the trainer drops the remaining zero-advantage samples, such as completions no reward function scored. As in DAPO’s dynamic sampling, the dropped tokens also leave the loss’s token count. Dropped groups still count as consumed, so epochs and checkpoint resume stay keyed on the prompts. Watch <code>frac_zero_std_groups</code> (the share of groups without signal), <code>sample/dropped_zero_adv_groups_count</code> and <code>sample/dropped_zero_adv_count</code>. As in TRL, <code>reward</code> averages every scored completion and <code>reward_trained</code> those sent to the trainer.</p>
+<p><strong>Dropped rollouts and the end of a run.</strong> A rollout can be dropped before training for having zero advantage, being truncated under <code>mask_truncated_completions</code>, being more than <code>max_staleness</code> syncs old, or not fitting <code>token_budget</code>. Each drop counts its prompt group as consumed (<code>sample/dropped_&lt;reason&gt;_count</code>). An epoch-bounded run stops once <code>num_train_epochs</code> passes over the prompts are consumed, even when the last groups were all dropped; an optimizer step that stop interrupts is not applied. A run that trains no group during a full pass over the prompts fails with the number of groups dropped for each reason and what to change, whether <code>num_train_epochs</code> or <code>max_steps</code> bounds it.</p>
+<p><strong>Steps that train nothing.</strong> When rewards are scored on the trainer (EBFT), zero-advantage and truncated samples are taken out of the loss rather than dropped, so a whole optimizer step can hold no trained token. Such a step counts: <code>global_step</code> and the learning-rate schedule advance. It applies no update, though: Adam’s momentum and weight decay would move the weights even without a gradient, so the optimizer skips every parameter and keeps its state as it was. The weights being unchanged, the following weight sync is skipped and the policy version stays, so in-flight rollouts do not age. A group whose every sample is excluded counts toward the no-progress check like a dropped one, so a full pass over the prompts that trains nothing fails the run here too. Watch <code>batch/empty_steps_count</code> and <code>perf/weight_sync_skipped_count</code>.</p>
 <p><strong>Parallel reward workers</strong> (<code>reward_num_workers</code>). TRL scores one group at a time and runs synchronous reward functions on threads. With <code>reward_num_workers &gt; 1</code>, rewards run in that many processes and as many groups score at once. On a reward costing ~10 ms of CPU per completion, 4 workers scored groups 4.3x faster and 8 workers 6.2x; on <code>math_verify</code> checks of short answers (~1 ms each), 4 workers gave 1.6x and more workers nothing further. Each worker runs rewards on its main thread, where <code>signal.alarm</code>-based timeouts (<code>math_verify</code>) work; on threads they must be switched off.</p>
 <p><strong>Reward options.</strong> <code>reward_weights</code>, <code>multi_objective_aggregation</code> (including <code>normalize_then_sum</code> for GDPO), <code>scale_rewards</code> (<code>group</code> or <code>none</code>) and <code>mask_truncated_completions</code> keep their GRPO meaning. Advantages are normalized per group as each group finishes, so <code>scale_rewards: batch</code> is not available.</p>
 <p><span id="async-loss"><strong>Loss</strong></span> (<code>loss_type</code>). Three objectives, which differ in what happens to a token whose probability has moved since vLLM sampled it. <code>score_centering</code> is the default, as in TRL; EBFT and NeMo Gym multi-turn, which cannot score-center, default to <code>dapo</code>.</p>
@@ -1397,7 +1397,7 @@ Warning
 </ul>
 <p><code>top_p &lt; 1</code> and <code>min_p &gt; 0</code> need <code>top_k &gt; 0</code> (e.g.&nbsp;<code>top_k: 512</code>), and with <code>top_p &lt; 1</code> or <code>top_k &gt; 0</code>, a vLLM 0.28+ server must be started with <code>--return-sampling-mask --enable-scale-out</code>, which <code>axolotl vllm-serve</code> passes for such a config. The trainer then normalizes each token’s log-probability over the candidate set it was sampled from, as vLLM did, under every loss. An older vLLM cannot return those sets, so the log-probabilities stay normalized over the whole vocabulary, with a warning; so do EBFT and NeMo Gym rollouts, which call vLLM themselves. Synchronous GRPO with vLLM importance sampling (<code>vllm_importance_sampling_correction</code>, on by default) also needs <code>top_k</code> with <code>top_p &lt; 1</code> or <code>min_p &gt; 0</code>.</p>
 <p>The policy/sampler ratio grows with staleness and trainer/inference mismatch. Under <code>dapo</code>, a token whose probability moved past <code>epsilon</code> since sampling stops getting gradient, and those are the tokens being learned. That matters when the policy moves far per step, as with LoRA or higher learning rates. On Qwen2.5-1.5B LoRA (r 16, lr 2e-5, <code>max_staleness: 4</code>) with a GSM8K accuracy + answer-format reward, <code>cispo</code> reached a 0.9 format rate in 17-20 steps, like axolotl’s removed trainer (15-18), and stayed stable over 200 steps. <code>dapo</code> took 38-49 steps, and from about step 80 its completions ran to <code>max_completion_length</code> in both of two seeds: the model stopped ending them. On 128 GSM8K test prompts, the final <code>dapo</code> models truncated 75-78% of completions and scored 0.46-0.52 accuracy; <code>cispo</code> truncated 4% and scored 0.64, the removed trainer 0.63. With <code>dapo</code>, watch <code>completions/clipped_ratio</code>. Validation warns when a LoRA or QLoRA run keeps <code>dapo</code> with rollouts allowed to be more than 2 optimizer steps old (<code>max_staleness</code> × <code>weight_sync_steps</code>; TRL’s <code>max_staleness</code> defaults to 4).</p>
-<p>Every loss logs <code>ratio</code> and <code>kl</code> (policy/sampler divergence) and <code>sampling/ratio_min</code>, the step’s smallest policy/sampler ratio.</p>
+<p>Every loss logs TRL’s policy/sampler divergence metrics: <code>sampling/importance_sampling_ratio/{min,mean,max}</code> and <code>sampling/sampling_logp_difference/{mean,max}</code> (the absolute log-ratio).</p>
 <p><strong>Out-of-place merged sync.</strong> When the server has no LoRA support, TRL merges the adapter into the base weights for the send and unmerges it afterwards. In bf16 that round trip does not restore the weights: one sync changed 6% of a layer’s frozen weights, and 1000 syncs with a moving adapter left 58% changed and a 1.3% relative drift. Async GRPO instead streams <code>W + ΔW</code> computed in fp32 per parameter, so the trained model is never written to. DoRA is supported this way on a single GPU or DDP, but not under FSDP.</p>
 <p><strong>Adapter checkpoints in fp32.</strong> Under FSDP with mixed precision, TRL writes checkpoints in the bf16/fp16 compute dtype, and FSDP2 trains LoRA factors in that dtype unless <code>lora_fp32_gradients: true</code>. Async GRPO writes a LoRA adapter’s tensors in fp32 either way; a fully fine-tuned model is still written in the compute dtype, as TRL does.</p>
 </section>
@@ -1653,7 +1653,7 @@ Tip
 <td><code>vllm_server_timeout</code></td>
 <td>int</td>
 <td><code>null</code></td>
-<td>Timeout (seconds) for vLLM responses</td>
+<td>Timeout (seconds) for vLLM responses (async GRPO: every request and weight sync call; TRL defaults to 1800)</td>
 </tr>
 <tr class="even">
 <td><code>num_generations</code></td>
@@ -1939,16 +1939,16 @@ Tip
 <td>Async GRPO: drop rollouts more than N weight syncs old</td>
 </tr>
 <tr class="even">
-<td><code>max_inflight_tasks</code></td>
+<td><code>max_concurrent_rollouts</code></td>
 <td>int</td>
-<td><code>null</code></td>
-<td>Async GRPO: concurrent generation requests (default <code>max_staleness</code> x samples per step)</td>
+<td><code>null</code> (512)</td>
+<td>Async GRPO: most rollouts in flight to vLLM at once (<code>max_inflight_tasks</code> is a deprecated alias)</td>
 </tr>
 <tr class="odd">
 <td><code>token_budget</code></td>
 <td>int</td>
 <td><code>null</code></td>
-<td>Async GRPO: max tokens per rank’s micro-batch (default: vLLM <code>max_model_len</code>; &lt;= 0 packs <code>micro_batch_size</code> samples)</td>
+<td>Async GRPO: max tokens per rank’s micro-batch (default: vLLM <code>max_model_len</code>)</td>
 </tr>
 <tr class="even">
 <td><code>scoring_token_budget</code></td>
@@ -1969,34 +1969,10 @@ Tip
 <td>Processes for synchronous reward functions</td>
 </tr>
 <tr class="odd">
-<td><code>queue_maxsize</code></td>
-<td>int</td>
-<td><code>null</code> (1024)</td>
-<td>Async GRPO: rollout samples buffered for the trainer</td>
-</tr>
-<tr class="even">
-<td><code>request_timeout</code></td>
-<td>int</td>
-<td><code>null</code> (600)</td>
-<td>Async GRPO: seconds per generation request</td>
-</tr>
-<tr class="odd">
-<td><code>weight_sync_timeout</code></td>
-<td>int</td>
-<td><code>null</code> (1800)</td>
-<td>Async GRPO: seconds per vLLM weight transfer before it raises</td>
-</tr>
-<tr class="even">
-<td><code>heartbeat_stale_after_s</code></td>
+<td><code>rollout_worker_timeout</code></td>
 <td>float</td>
 <td><code>null</code> (300)</td>
-<td>Async GRPO: abort when the rollout worker has not reported for this long</td>
-</tr>
-<tr class="odd">
-<td><code>fork_threshold_tokens</code></td>
-<td>int</td>
-<td><code>null</code> (1024)</td>
-<td>Async GRPO multi-turn: re-tokenization drift realigned as context instead of forking a new row</td>
+<td>Async GRPO: abort when the rollout worker has not reported for this long (<code>heartbeat_stale_after_s</code> is a deprecated alias)</td>
 </tr>
 <tr class="even">
 <td><code>max_tool_calling_iterations</code></td>

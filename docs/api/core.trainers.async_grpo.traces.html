@@ -1007,6 +1007,8 @@ scorers), hands that step’s prompts, completions, rewards and advantages to pl
 <h3 class="anchored" data-anchor-id="axolotl.core.trainers.async_grpo.traces.TraceCollator">TraceCollator</h3>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb1"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a>core.trainers.async_grpo.traces.TraceCollator(progress<span class="op">=</span><span class="va">None</span>, recorder<span class="op">=</span><span class="va">None</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>TRL’s collator that records each micro-batch’s samples for the trace hook.</p>
+<p>Each sample’s reward columns leave its metrics first, which TRL’s collator
+averages into the logs.</p>
 </section>
 <section id="axolotl.core.trainers.async_grpo.traces.TraceRecorder" class="level3">
 <h3 class="anchored" data-anchor-id="axolotl.core.trainers.async_grpo.traces.TraceRecorder">TraceRecorder</h3>

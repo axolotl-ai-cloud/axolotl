@@ -1174,7 +1174,7 @@ same number of chunks, for the same reason.</p>
 </tr>
 <tr class="even">
 <td><a href="#axolotl.core.trainers.async_grpo.scoring.pack_sequences">pack_sequences</a></td>
-<td>Tree-pack token sequences for a no-grad forward, as <code>TreeRow.pack</code> would.</td>
+<td>Tree-pack token sequences for a no-grad forward, with <code>TreeRow.pack</code>.</td>
 </tr>
 <tr class="odd">
 <td><a href="#axolotl.core.trainers.async_grpo.scoring.score_step">score_step</a></td>
@@ -1217,7 +1217,7 @@ sequence longer than the budget is scored alone.</p>
 <section id="axolotl.core.trainers.async_grpo.scoring.pack_sequences" class="level3">
 <h3 class="anchored" data-anchor-id="axolotl.core.trainers.async_grpo.scoring.pack_sequences">pack_sequences</h3>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb13"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb13-1"><a href="#cb13-1" aria-hidden="true" tabindex="-1"></a>core.trainers.async_grpo.scoring.pack_sequences(sequences, share_prefixes<span class="op">=</span><span class="va">True</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<p>Tree-pack token sequences for a no-grad forward, as <code>TreeRow.pack</code> would.</p>
+<p>Tree-pack token sequences for a no-grad forward, with <code>TreeRow.pack</code>.</p>
 <p>Besides the model inputs (<code>input_ids</code>, <code>position_ids</code>, and the <code>tree_*</code> keys
 in <code>TreeRow.pack</code>’s format), returns <code>positions</code>: the packed position of each
 sequence’s tokens, laid end to end, with <code>offsets</code> marking where each sequence

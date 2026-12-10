@@ -933,7 +933,7 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
 <section id="axolotl.core.trainers.async_grpo" class="level1">
 <h1>core.trainers.async_grpo</h1>
 <p><code>core.trainers.async_grpo</code></p>
-<p>Async GRPO on TRL’s experimental <code>AsyncGRPOTrainer</code>.</p>
+<p>Async GRPO on TRL’s <code>AsyncGRPOTrainer</code>.</p>
 <p>TRL generates, scores and computes advantages continuously in a CUDA-free child
 process that streams requests to a vLLM server, while the trainer consumes scored
 samples from a queue (dropping those older than <code>max_staleness</code> policy versions),
@@ -950,7 +950,7 @@ path, and plugs in axolotl’s optimizer, scheduler and distributed mixins;</li>
 <li>offers <code>loss_type: cispo</code>, which weights each token by its policy/sampler ratio,
 capped at <code>vllm_importance_sampling_cap</code>, instead of clipping that ratio, and
 <code>loss_type: score_centering</code>, TRL’s score centering;</li>
-<li>syncs merged LoRA weights without merging into the trained model, bitwise equal to
+<li>syncs LoRA weights merged in fp32 and rounded once, bitwise equal to
 the <code>lora_merge_aware</code> forward, and measures how much of the update the merge
 keeps (<code>vllm_merge_check_interval</code>);</li>
 <li>with adapter-only sync, keeps each adapter it retires loadable by vLLM, which may
