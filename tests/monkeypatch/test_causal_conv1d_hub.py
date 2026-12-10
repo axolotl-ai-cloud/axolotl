@@ -8,6 +8,8 @@ import torch
 
 from axolotl.monkeypatch.models import causal_conv1d_hub
 
+WEIGHT = torch.zeros(4, 3)
+
 
 @pytest.fixture
 def fake_model(monkeypatch):
@@ -26,8 +28,11 @@ def fake_model(monkeypatch):
         calls.append({"seq_idx": seq_idx, "activation": activation})
         return "hub"
 
+    def causal_conv1d_update(x, conv_state, weight, bias=None, activation=None):
+        return "hub"
+
     kernel = types.SimpleNamespace(
-        causal_conv1d_fn=causal_conv1d_fn, causal_conv1d_update=causal_conv1d_fn
+        causal_conv1d_fn=causal_conv1d_fn, causal_conv1d_update=causal_conv1d_update
     )
     import kernels
 
@@ -56,7 +61,7 @@ def test_binds_the_hub_kernel_without_the_package(fake_model, monkeypatch):
     assert causal_conv1d_hub.patch_causal_conv1d("fake_hybrid")
     # transformers passes the forward's kwargs along; the kernel takes its own.
     out = module.causal_conv1d_fn(
-        "x", "w", None, activation="silu", seq_idx="idx", cu_seq_lens_q="unused"
+        "x", WEIGHT, None, activation="silu", seq_idx="idx", cu_seq_lens_q="unused"
     )
     assert out == "hub" and calls == [{"seq_idx": "idx", "activation": "silu"}]
 
@@ -86,6 +91,19 @@ def test_falls_back_for_a_kwarg_the_kernel_lacks(fake_model, monkeypatch):
     _package_installed(monkeypatch, False)
     for _ in range(2):
         assert causal_conv1d_hub.patch_causal_conv1d("fake_hybrid")
-    assert module.causal_conv1d_fn("x", "w", dilation=3) == "reference"
-    assert module.causal_conv1d_fn("x", "w", dilation=1) == "hub"
+    assert module.causal_conv1d_fn("x", WEIGHT, dilation=3) == "reference"
+    assert module.causal_conv1d_fn("x", WEIGHT, dilation=1) == "hub"
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("width, expected", [(3, "hub"), (7, "reference")])
+def test_falls_back_for_a_conv_width_the_kernel_lacks(
+    fake_model, monkeypatch, width, expected
+):
+    module, _ = fake_model
+    _package_installed(monkeypatch, False)
+    assert causal_conv1d_hub.patch_causal_conv1d("fake_hybrid")
+    weight = torch.zeros(4, width)
+    assert module.causal_conv1d_fn("x", weight, None) == expected
+    assert module.causal_conv1d_update("x", "state", weight, None) == expected
+    assert module.causal_conv1d_update("x", "state", weight=weight) == expected

@@ -45,7 +45,8 @@ def hub_causal_conv1d():
 
 
 def _bind(kernel_fn, original):
-    params = set(inspect.signature(kernel_fn).parameters)
+    params = list(inspect.signature(kernel_fn).parameters)
+    weight_pos = params.index("weight")
     # kernels' Func module keeps the real signature on forward
     original_params = inspect.signature(getattr(original, "forward", original))
     unsupported = {
@@ -56,7 +57,11 @@ def _bind(kernel_fn, original):
 
     @functools.wraps(kernel_fn)
     def call(*args, **kwargs):
-        if any(kwargs.get(k, d) != d for k, d in unsupported.items()):
+        weight = args[weight_pos] if len(args) > weight_pos else kwargs["weight"]
+        # the hub kernel only supports conv widths 2-4
+        if not 2 <= weight.shape[-1] <= 4 or any(
+            kwargs.get(k, d) != d for k, d in unsupported.items()
+        ):
             return original(*args, **kwargs)
         return kernel_fn(*args, **{k: v for k, v in kwargs.items() if k in params})
 
