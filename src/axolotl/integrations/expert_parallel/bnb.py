@@ -135,9 +135,12 @@ def scatter_quantized_expert(module, name, e_local, ep_rank_of):
 
     # the collective runs on the accelerator even when the storage lives on the host
     # (NCCL); a CPU-only process group (gloo) scatters on the host
+    backend = str(dist.get_backend())
     transfer_device = (
         torch.device(accelerator.type, torch.accelerator.current_device_index())
-        if accelerator is not None and device.type != accelerator.type
+        if accelerator is not None
+        and device.type != accelerator.type
+        and ("nccl" in backend or "xccl" in backend)
         else device
     )
 
