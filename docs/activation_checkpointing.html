@@ -1259,7 +1259,14 @@ tokens and 9–15% at 32k (SDPA and flash-attention), for 2.3 GiB and 9.1 GiB of
 by 12% at 64k and 15% at 128k with flash-attention. Rows packed from short documents gain little,
 since each attention call spans one document. The policy also runs Python for every op in the
 forward and the recompute, so on a slow host or a small model that overhead can cost more than the
-saved attention.</p>
+saved attention. Most of it is torch’s: its two selective-checkpoint dispatch modes add about
+8–10 µs per op on a 24-core x86 host, and Axolotl’s policy, which decides each op once and reuses
+the decision, adds 1–2 µs on top. A layer with about 100 ops pays that twice per checkpointed
+step. With <code>save: []</code> and no <code>save_modules</code> / <code>save_matmul_min_k</code>, when every save a plugin
+registers is confined to modules (expert parallelism’s MoE blocks), the modes run only while those
+modules execute and the rest of the layer is recomputed without them. This applies to eager
+checkpointing without activation offloading; under <code>torch.compile</code> or with
+<code>activation_checkpointing.offload.selective</code> the modes cover the whole layer.</p>
 <p>This runs eagerly (no <code>torch.compile</code>) via torch’s selective-checkpoint policy API. Ops are matched
 at the dispatcher level: SDPA and flash-attention are matched out of the box, and custom kernels
 that are not registered as torch ops are simply recomputed as usual — nothing breaks.</p>
@@ -1345,11 +1352,14 @@ projections and recomputes attention.</p>
 rules, through <code>axolotl.monkeypatch.selective_checkpointing</code>. <code>register_mandatory_save</code> is for
 correctness: ops whose recompute would diverge from the forward, such as a router’s <code>topk</code> whose
 near-ties would re-route tokens, or a device-to-host copy that sizes a collective and would
-re-sync. Their outputs are cloned for the forward so an in-place edit (a router normalising its
+re-sync; <code>within=</code> confines a save to some modules’ forwards. Their outputs are cloned for the forward so an in-place edit (a router normalising its
 <code>topk</code> weights) cannot corrupt the cached copy. <code>register_preferred_save</code> only trades memory for
 skipping an expensive recompute. FSDP2’s checkpoint wrapper (<code>implementation: fsdp</code>) applies
 registered saves on its own; under transformers’ checkpointing without <code>selective</code>, a plugin
-installs them with <code>apply_selective_checkpointing(model, save=[])</code>.</p>
+installs them with <code>apply_selective_checkpointing(model, save=[])</code>. Expert parallelism does this
+for the <code>torch</code> backend and optmoe’s peer <code>dispatch</code> mode. optmoe’s fused mode registers its
+saves (the router <code>topk</code> and the fused MoE output) only when <code>selective</code> is set and otherwise
+checkpoints plainly; see the expert parallelism integration’s README.</p>
 </section>
 </section>
 <section id="enabling-layer-offloading" class="level3">
