@@ -40,7 +40,7 @@ LOG = get_logger(__name__)
 _CCE_INSTALL_MESSAGE = (
     "Axolotl's fork of cut_cross_entropy is the `axolotl-cut-cross-entropy` package. "
     "Replace any older install with "
-    '`pip uninstall -y cut-cross-entropy && pip install --force-reinstall --no-deps "axolotl-cut-cross-entropy==0.3.2"`'
+    '`pip uninstall -y cut-cross-entropy && pip install --force-reinstall --no-deps "axolotl-cut-cross-entropy==0.3.3"`'
 )
 
 # logit transforms the generic (Llama) CCE forward drops, mapped to their no-op value

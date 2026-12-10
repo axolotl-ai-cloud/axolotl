@@ -150,7 +150,7 @@ class TestCutCrossEntropyPluginPatchKwargs:
         )
         with pytest.raises(
             ImportError,
-            match="axolotl-cut-cross-entropy==0.3.2",
+            match="axolotl-cut-cross-entropy==0.3.3",
         ):
             self._run(cfg, _cce_patch_stub(with_chunk=False))
 
