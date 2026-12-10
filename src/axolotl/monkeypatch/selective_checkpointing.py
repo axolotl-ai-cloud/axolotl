@@ -11,6 +11,7 @@ from __future__ import annotations
 import fnmatch
 import importlib
 import inspect
+import threading
 from collections import Counter
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -26,6 +27,8 @@ from torch.utils.checkpoint import (
     SAC_IGNORED_OPS,
     CheckpointPolicy,
     SelectiveCheckpointContext,
+    _CachedTorchDispatchMode,
+    _CachingTorchDispatchMode,
     checkpoint as _torch_checkpoint,
     create_selective_checkpoint_contexts,
 )
@@ -147,6 +150,17 @@ class _SaveRegistry:
         return bool(self.ops or self.namespaces or self.cpu_copies or self.scoped)
 
     def matches(self, op: Any, name: str, kwargs: dict) -> bool:
+        if self.always_matches(op, name):
+            return True
+        if self.cpu_copies and _is_cpu_copy(name, kwargs):
+            return True
+        return any(
+            scope.depth > 0 and scope.saves.matches(op, name, kwargs)
+            for scope in self.scoped
+        )
+
+    def always_matches(self, op: Any, name: str) -> bool:
+        """Matches regardless of the call's kwargs and of any module scope."""
         if name in self.ops or name.split(".", 1)[0] in self.ops:
             return True
         if self.namespaces:
@@ -155,12 +169,15 @@ class _SaveRegistry:
                 namespace = name.split("::", 1)[0] if "::" in name else None
             if namespace in self.namespaces:
                 return True
-        if self.cpu_copies and _is_cpu_copy(name, kwargs):
+        return False
+
+    def may_match(self, op: Any, name: str) -> bool:
+        """Whether some call of ``op`` can match (``matches`` is a superset-safe filter)."""
+        if self.always_matches(op, name):
             return True
-        return any(
-            scope.depth > 0 and scope.saves.matches(op, name, kwargs)
-            for scope in self.scoped
-        )
+        if self.cpu_copies and name.split(".", 1)[0] == "aten::_to_copy":
+            return True
+        return any(scope.saves.may_match(op, name) for scope in self.scoped)
 
     def clear(self) -> None:
         self.ops.clear()
@@ -181,8 +198,9 @@ class _ModuleScope:
     def __init__(self, saves: _SaveRegistry, modules: Iterable[torch.nn.Module]):
         self.saves = saves
         self.depth = 0
+        self.modules = list(modules)
         self.handles: list[Any] = []
-        for module in modules:
+        for module in self.modules:
             self.handles.append(module.register_forward_pre_hook(self._enter))
             self.handles.append(
                 module.register_forward_hook(self._exit, always_call=True)
@@ -216,6 +234,19 @@ def _is_cpu_copy(name: str, kwargs: dict) -> bool:
 _MANDATORY_SAVES = _SaveRegistry()
 _PREFERRED_SAVES = _SaveRegistry()
 
+# per-op registered decision: a CheckpointPolicy, None, or _PER_CALL when it depends on
+# the call (CPU-copy kwargs, module scopes). Cleared whenever a registry changes.
+_PER_CALL = object()
+_registered_decisions: dict[Any, Any] = {}
+# the modules every registered save is confined to (see _confined_scope), cached the same way
+_UNSET = object()
+_confined: list[Any] = [_UNSET]
+
+
+def _registries_changed() -> None:
+    _registered_decisions.clear()
+    _confined[0] = _UNSET
+
 
 def register_mandatory_save(
     ops: Iterable[str] = (),
@@ -237,13 +268,17 @@ def register_mandatory_save(
     modules must run inside the checkpointed regions (a module enclosing them is in
     scope for the forward but never for the recompute).
     """
-    if within is not None:
-        saves = _SaveRegistry(set(ops), set(namespaces), cpu_copies)
-        _MANDATORY_SAVES.scoped.append(_ModuleScope(saves, within))
-        return
-    _MANDATORY_SAVES.ops.update(ops)
-    _MANDATORY_SAVES.namespaces.update(namespaces)
-    _MANDATORY_SAVES.cpu_copies |= cpu_copies
+    # invalidate after consuming the iterables, which may themselves consult the policy
+    try:
+        if within is not None:
+            saves = _SaveRegistry(set(ops), set(namespaces), cpu_copies)
+            _MANDATORY_SAVES.scoped.append(_ModuleScope(saves, within))
+            return
+        _MANDATORY_SAVES.ops.update(ops)
+        _MANDATORY_SAVES.namespaces.update(namespaces)
+        _MANDATORY_SAVES.cpu_copies |= cpu_copies
+    finally:
+        _registries_changed()
 
 
 def register_preferred_save(
@@ -251,23 +286,24 @@ def register_preferred_save(
 ) -> None:
     """Save ops in every SAC policy to skip their recompute (a memory/speed trade,
     not a correctness requirement). Consulted after the mandatory saves."""
-    _PREFERRED_SAVES.ops.update(ops)
-    _PREFERRED_SAVES.namespaces.update(namespaces)
+    try:
+        _PREFERRED_SAVES.ops.update(ops)
+        _PREFERRED_SAVES.namespaces.update(namespaces)
+    finally:
+        _registries_changed()
 
 
 def clear_registered_saves() -> None:
     for registry in (_MANDATORY_SAVES, _PREFERRED_SAVES):
         registry.clear()
+    _registries_changed()
 
 
 def has_registered_saves() -> bool:
     return bool(_MANDATORY_SAVES or _PREFERRED_SAVES)
 
 
-def registered_save_policy(op: Any, kwargs: dict) -> CheckpointPolicy | None:
-    """``MUST_SAVE`` / ``PREFER_SAVE`` for registered ops, ``None`` otherwise."""
-    if not has_registered_saves():
-        return None
+def _registered_policy_per_call(op: Any, kwargs: dict) -> CheckpointPolicy | None:
     name = _op_name(op)
     if _MANDATORY_SAVES.matches(op, name, kwargs):
         return CheckpointPolicy.MUST_SAVE
@@ -276,11 +312,61 @@ def registered_save_policy(op: Any, kwargs: dict) -> CheckpointPolicy | None:
     return None
 
 
+def _registered_policy_per_op(op: Any) -> Any:
+    name = _op_name(op)
+    if _MANDATORY_SAVES.always_matches(op, name):
+        return CheckpointPolicy.MUST_SAVE
+    if _MANDATORY_SAVES.may_match(op, name):
+        return _PER_CALL
+    if _PREFERRED_SAVES.always_matches(op, name):
+        return CheckpointPolicy.PREFER_SAVE
+    if _PREFERRED_SAVES.may_match(op, name):
+        return _PER_CALL
+    return None
+
+
+def registered_save_policy(op: Any, kwargs: dict) -> CheckpointPolicy | None:
+    """``MUST_SAVE`` / ``PREFER_SAVE`` for registered ops, ``None`` otherwise.
+
+    Runs on every op of every checkpointed region, so the part that only depends on
+    the op is decided once per op."""
+    try:
+        decision = _registered_decisions.get(op, _PER_CALL)
+        if decision is _PER_CALL and op not in _registered_decisions:
+            decision = _registered_decisions[op] = _registered_policy_per_op(op)
+    except TypeError:  # unhashable op stand-in
+        decision = _PER_CALL
+    if decision is _PER_CALL:
+        return _registered_policy_per_call(op, kwargs)
+    return decision
+
+
+_alias_cache: dict[Any, bool] = {}
+
+
 def _returns_alias(op: Any) -> bool:
+    cached = _alias_cache.get(op)
+    if cached is not None:
+        return cached
     schema = getattr(op, "_schema", None)
     if schema is None:
-        return True
-    return any(ret.alias_info is not None for ret in schema.returns)
+        result = True
+    else:
+        result = any(ret.alias_info is not None for ret in schema.returns)
+    _alias_cache[op] = result
+    return result
+
+
+def _clone_tensor(t):
+    return t.clone() if torch.is_tensor(t) else t
+
+
+def _clones_mandatory_output(func, kwargs: dict) -> bool:
+    return (
+        func not in SAC_IGNORED_OPS
+        and registered_save_policy(func, kwargs) is CheckpointPolicy.MUST_SAVE
+        and not _returns_alias(func)
+    )
 
 
 class _MandatorySaveCloner(TorchDispatchMode):
@@ -299,13 +385,24 @@ class _MandatorySaveCloner(TorchDispatchMode):
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         kwargs = {} if kwargs is None else kwargs
         out = func(*args, **kwargs)
-        if (
-            func in SAC_IGNORED_OPS
-            or registered_save_policy(func, kwargs) is not CheckpointPolicy.MUST_SAVE
-            or _returns_alias(func)
-        ):
+        if not _clones_mandatory_output(func, kwargs):
             return out
-        return tree_map(lambda t: t.clone() if torch.is_tensor(t) else t, out)
+        return tree_map(_clone_tensor, out)
+
+
+class _CloningCachingMode(_CachingTorchDispatchMode):
+    """torch's SAC forward mode with ``_MandatorySaveCloner`` folded in: one Python
+    dispatch mode per op instead of two. The clone runs after the caching mode stored
+    the original, as it did when the cloner sat above it."""
+
+    supports_higher_order_operators = True
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = {} if kwargs is None else kwargs
+        out = super().__torch_dispatch__(func, types, args, kwargs)
+        if not _clones_mandatory_output(func, kwargs):
+            return out
+        return tree_map(_clone_tensor, out)
 
 
 class _StackedContext:
@@ -351,13 +448,20 @@ class _RecomputeObserver(TorchDispatchMode):
 
 
 def wrap_sac_contexts(contexts: tuple[Any, Any], policy_fn=None) -> tuple[Any, Any]:
-    """Layer the mandatory-save clone mode over a SAC ``(forward, recompute)`` pair, and
-    a recompute observer when the recompute mode does not call the policy itself."""
+    """Add the mandatory-save clone to a SAC ``(forward, recompute)`` pair, and a
+    recompute observer when the recompute mode does not call the policy itself and the
+    policy still wants to see recomputed ops (``policy_fn.observes_recompute``)."""
     forward_ctx, recompute_ctx = contexts
     if _MANDATORY_SAVES:
-        forward_ctx = _StackedContext(forward_ctx, _MandatorySaveCloner())
-    if policy_fn is not None and not callable(
-        getattr(recompute_ctx, "policy_fn", None)
+        if type(forward_ctx) is _CachingTorchDispatchMode:
+            forward_ctx.__class__ = _CloningCachingMode
+        else:
+            forward_ctx = _StackedContext(forward_ctx, _MandatorySaveCloner())
+    observes = getattr(policy_fn, "observes_recompute", None)
+    if (
+        policy_fn is not None
+        and (observes is None or observes())
+        and not callable(getattr(recompute_ctx, "policy_fn", None))
     ):
         recompute_ctx = _StackedContext(recompute_ctx, _RecomputeObserver(policy_fn))
     return forward_ctx, recompute_ctx
@@ -499,7 +603,12 @@ def _in_sac_region() -> bool:
         stack = _get_current_dispatch_mode_stack()
     except Exception:  # pylint: disable=broad-exception-caught
         return False
-    return any(callable(getattr(mode, "policy_fn", None)) for mode in stack)
+    # torch >= 2.13's recompute mode keeps no policy_fn
+    return any(
+        isinstance(mode, (_CachingTorchDispatchMode, _CachedTorchDispatchMode))
+        or callable(getattr(mode, "policy_fn", None))
+        for mode in stack
+    )
 
 
 def _checkpointed_layer_names(model) -> list[str]:
@@ -685,6 +794,8 @@ def build_sac_policy(
 
     exact_ops: set = set()
     substrings: list[str] = []
+    # (save list matches, is a rule matmul) per op: both depend on the op alone
+    per_op: dict[Any, tuple[bool, bool]] = {}
     match_flash_attention = False
     for spec in save:
         if spec == ATTENTION_GROUP:
@@ -700,6 +811,18 @@ def build_sac_policy(
         if match_flash_attention and _is_flash_attention_forward(name):
             return True
         return any(sub in name for sub in substrings)
+
+    def _per_op(op: Any) -> tuple[bool, bool]:
+        try:
+            decision = per_op.get(op)
+        except TypeError:  # unhashable op stand-in
+            return _matches(op), _op_name(op) in _RULE_MATMUL_OPS
+        if decision is None:
+            decision = per_op[op] = (
+                _matches(op),
+                _op_name(op) in _RULE_MATMUL_OPS,
+            )
+        return decision
 
     def policy_fn(ctx, op, *args, **kwargs):  # pylint: disable=unused-argument
         registered = registered_save_policy(op, kwargs)
@@ -717,44 +840,49 @@ def build_sac_policy(
                     "will not recompute it)"
                 )
             return registered
-        if _matches(op):
-            name = _op_name(op)
-            if state.current_layer_type in skip_layer_types:
-                if name not in state.sliding_op_names:
-                    state.sliding_op_names.add(name)
-                    LOG.info(
-                        f"activation_checkpointing.selective: recomputing `{name}` in "
-                        f"{state.current_layer_type} layers"
-                    )
-                if has_rules:
-                    return _rule_policy(ctx, op, args)
+        matched, rule_op = _per_op(op)
+        if not matched:
+            if not has_rules:
                 return CheckpointPolicy.PREFER_RECOMPUTE
-            if not save_sliding_window and _is_sliding_window_call(op, args, kwargs):
-                if name not in state.sliding_op_names:
-                    state.sliding_op_names.add(name)
-                    LOG.info(
-                        f"activation_checkpointing.selective: recomputing sliding-window "
-                        f"calls of `{name}` (save_sliding_window: false)"
-                    )
-                if has_rules:
-                    return _rule_policy(ctx, op, args)
+            if not rule_op:
+                if getattr(ctx, "is_recompute", False):
+                    state.recompute_seen = True
                 return CheckpointPolicy.PREFER_RECOMPUTE
-            if name not in state.saved_op_names:
-                state.saved_op_names.add(name)
-                LOG.info(
-                    f"activation_checkpointing.selective: saving `{name}` "
-                    "(backward will not recompute it)"
-                )
-            if not getattr(ctx, "is_recompute", False):
-                state.rule_saves["save"] += 1
-            if has_rules:
-                # credit a rule whose op the save list already took, so its
-                # diagnostics do not report it inert
-                _rule_policy(ctx, op, args)
-            return CheckpointPolicy.MUST_SAVE
-        if has_rules:
             return _rule_policy(ctx, op, args)
-        return CheckpointPolicy.PREFER_RECOMPUTE
+        name = _op_name(op)
+        if state.current_layer_type in skip_layer_types:
+            if name not in state.sliding_op_names:
+                state.sliding_op_names.add(name)
+                LOG.info(
+                    f"activation_checkpointing.selective: recomputing `{name}` in "
+                    f"{state.current_layer_type} layers"
+                )
+            if has_rules:
+                return _rule_policy(ctx, op, args)
+            return CheckpointPolicy.PREFER_RECOMPUTE
+        if not save_sliding_window and _is_sliding_window_call(op, args, kwargs):
+            if name not in state.sliding_op_names:
+                state.sliding_op_names.add(name)
+                LOG.info(
+                    f"activation_checkpointing.selective: recomputing sliding-window "
+                    f"calls of `{name}` (save_sliding_window: false)"
+                )
+            if has_rules:
+                return _rule_policy(ctx, op, args)
+            return CheckpointPolicy.PREFER_RECOMPUTE
+        if name not in state.saved_op_names:
+            state.saved_op_names.add(name)
+            LOG.info(
+                f"activation_checkpointing.selective: saving `{name}` "
+                "(backward will not recompute it)"
+            )
+        if not getattr(ctx, "is_recompute", False):
+            state.rule_saves["save"] += 1
+        if has_rules:
+            # credit a rule whose op the save list already took, so its
+            # diagnostics do not report it inert
+            _rule_policy(ctx, op, args)
+        return CheckpointPolicy.MUST_SAVE
 
     def _count(key: str, is_recompute: bool) -> None:
         counts = state.rule_replays if is_recompute else state.rule_saves
@@ -795,6 +923,12 @@ def build_sac_policy(
                 return CheckpointPolicy.MUST_SAVE
         return CheckpointPolicy.PREFER_RECOMPUTE
 
+    def observes_recompute() -> bool:
+        # only the rule diagnostics read recomputed ops, and they settle after the first
+        # _NO_MATCH_WARN_REGIONS regions; torch >= 2.13 no longer asks the policy itself
+        return has_rules and not state.warned_dead_saves
+
+    policy_fn.observes_recompute = observes_recompute  # type: ignore[attr-defined]
     return policy_fn
 
 
@@ -898,6 +1032,120 @@ def run_rule_diagnostics(state: SacPolicyState) -> None:
         _warn_dead_rule_saves(state)
 
 
+def _confined_scope() -> list[torch.nn.Module] | None:
+    """The modules every registered save is confined to (``within=``), or None when a
+    registered save can match anywhere in a region."""
+    if _confined[0] is _UNSET:
+        if (
+            _MANDATORY_SAVES.ops
+            or _MANDATORY_SAVES.namespaces
+            or _MANDATORY_SAVES.cpu_copies
+            or _PREFERRED_SAVES
+        ):
+            _confined[0] = None
+        else:
+            modules: dict[int, torch.nn.Module] = {}
+            for scope in _MANDATORY_SAVES.scoped:
+                for module in scope.modules:
+                    modules.setdefault(id(module), module)
+            _confined[0] = list(modules.values())
+    return _confined[0]
+
+
+# checkpoint regions whose SAC mode runs only inside the scope modules, per thread like
+# torch's dispatch-mode stack (the recompute runs on the autograd thread)
+_SCOPED_REGIONS = threading.local()
+
+
+def _scoped_regions() -> list[_ScopedRegion]:
+    try:
+        return _SCOPED_REGIONS.stack
+    except AttributeError:
+        _SCOPED_REGIONS.stack = []
+        return _SCOPED_REGIONS.stack
+
+
+class _ScopedRegion:
+    """One pass of a checkpoint region whose SAC dispatch mode is entered only while a
+    scope module runs.
+
+    With an empty save list and every registered save confined to modules, the policy
+    recomputes every op outside them, so running those ops without the mode saves the
+    same tensors without its per-op Python cost. Module hooks fire in the forward and
+    again in the recompute, so both passes enter the mode around the same ops."""
+
+    def __init__(self, mode) -> None:
+        self.mode = mode
+        self.depth = 0
+        self.entered = False
+
+    def __enter__(self):
+        self.entered = False
+        _scoped_regions().append(self)
+        return self
+
+    def enter_mode(self) -> None:
+        if self.entered:
+            # torch's recompute mode resets its per-op counters on __enter__; a second
+            # scope module in the same pass must continue them
+            TorchDispatchMode.__enter__(self.mode)
+        else:
+            self.entered = True
+            self.mode.__enter__()
+
+    def __exit__(self, *exc):
+        if self.depth:
+            self.depth = 0
+            self.mode.__exit__(None, None, None)
+        _scoped_regions().remove(self)
+        return False
+
+
+def _enter_scoped_mode(_module, _args) -> None:
+    regions = _scoped_regions()
+    if regions:
+        region = regions[-1]
+        region.depth += 1
+        if region.depth == 1:
+            region.enter_mode()
+
+
+def _exit_scoped_mode(_module, _args, _output) -> None:
+    regions = _scoped_regions()
+    if regions:
+        region = regions[-1]
+        if region.depth:
+            region.depth -= 1
+            if region.depth == 0:
+                region.mode.__exit__(None, None, None)
+
+
+def _hook_scope_modules(modules: list[torch.nn.Module]) -> None:
+    for module in modules:
+        if getattr(module, "_axolotl_sac_scope_hooked", False):
+            continue
+        module._axolotl_sac_scope_hooked = True
+        module.register_forward_pre_hook(_enter_scoped_mode)
+        module.register_forward_hook(_exit_scoped_mode, always_call=True)
+
+
+def _scoped_contexts(contexts: tuple[Any, Any]) -> tuple[Any, Any] | None:
+    """``contexts`` entered only inside the confined scope modules, or None."""
+    forward_ctx, recompute_ctx = contexts
+    scope = _confined_scope()
+    if (
+        scope is None
+        or torch.compiler.is_compiling()
+        or not isinstance(forward_ctx, _CachingTorchDispatchMode)
+        or not isinstance(recompute_ctx, _CachedTorchDispatchMode)
+    ):
+        return None
+    _hook_scope_modules(scope)
+    # torch's checkpoint sets this on a caching mode it is handed directly
+    forward_ctx.respect_saved_tensors_hooks = False
+    return _ScopedRegion(forward_ctx), _ScopedRegion(recompute_ctx)
+
+
 def build_sac_context_fn(
     save: list[str] | None = None,
     save_sliding_window: bool = False,
@@ -919,12 +1167,18 @@ def build_sac_context_fn(
         save_matmul_min_k=save_matmul_min_k,
     )
 
+    # with nothing saved through the list or the rules, only registered saves remain
+    confinable = not save and not save_modules and not save_matmul_min_k
+
     def context_fn():
         state.regions_seen += 1
         run_rule_diagnostics(state)
-        return wrap_sac_contexts(
+        contexts = wrap_sac_contexts(
             create_selective_checkpoint_contexts(policy_fn), policy_fn
         )
+        if confinable:
+            return _scoped_contexts(contexts) or contexts
+        return contexts
 
     return context_fn
 

@@ -109,7 +109,7 @@ class ExpertParallelArgs(BaseModel):
     high-water mark, about 1-2 GB per rank) fits in free memory with headroom; one log line
     says which. ``recompute`` forces it, ``always`` stores in every forward, ``off`` never.
     It only acts when the fused op is recomputed, i.e. activation checkpointing without
-    ``selective`` (which saves the fused op's output instead)."""
+    ``selective`` (the default; ``selective`` saves the fused op's output instead)."""
 
     expert_parallel_optmoe_nvfp4_merged_cache: Literal["layer", "all"] = "layer"
     """``nvfp4_lora`` precision: when the merged NVFP4 expert weights (frozen base plus the

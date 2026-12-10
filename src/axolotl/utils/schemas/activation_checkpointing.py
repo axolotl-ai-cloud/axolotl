@@ -294,7 +294,9 @@ class ActivationCheckpointingConfig(BaseModel):
                 "Selective activation checkpointing: within each checkpointed layer, "
                 "save the listed ops during forward instead of recomputing them in "
                 "backward. `true` saves attention (SDPA/flash-attention). Requires "
-                "non-reentrant checkpointing."
+                "non-reentrant checkpointing. With `expert_parallel_backend: optmoe` "
+                "in the fused mode it also saves the router topk and the fused MoE "
+                "output; without it those layers recompute plainly."
             )
         },
     )

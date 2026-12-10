@@ -488,8 +488,15 @@ class TestCheckpointSaveScoping:
         ExpertParallelPlugin._register_checkpoint_saves(
             SimpleNamespace(expert_parallel_save_dispatch=False), model
         )
-        assert "aten::topk" not in sac._MANDATORY_SAVES.ops
-        assert "axolotl::ep_to_host" in sac._MANDATORY_SAVES.ops
+        # the host counts are dispatched inside the MoE block too: every save is confined
+        assert not sac._MANDATORY_SAVES.ops
+        (scope,) = sac._MANDATORY_SAVES.scoped
+        assert scope.saves.ops == {
+            "aten::topk",
+            "axolotl::ep_to_host",
+            "optmoe::peer_count_to_host",
+        }
+        assert sac._confined_scope() == blocks
         model.forward(torch.zeros(2, 8))
         for layer in model.layers:
             assert layer.self_attn.seen == [None]

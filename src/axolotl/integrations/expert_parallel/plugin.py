@@ -334,7 +334,8 @@ class ExpertParallelPlugin(BasePlugin):
                     "ignored under deep_ep."
                 )
         elif backend == OPTMOE:
-            self._register_checkpoint_saves(cfg, model)
+            if not self._optmoe_fused_plain_checkpointing(cfg):
+                self._register_checkpoint_saves(cfg, model)
         else:
             from .experts_fn import set_dispatch_chunks
             from .torch_dispatch import set_ep_group
@@ -505,15 +506,13 @@ class ExpertParallelPlugin(BasePlugin):
             register_preferred_save,
         )
 
-        # the optmoe compact dispatch has the same one host count per layer
-        register_mandatory_save(
-            ops={"axolotl::ep_to_host", "optmoe::peer_count_to_host"}
-        )
         routing_blocks = cls._routing_blocks(model) if model is not None else []
-        if routing_blocks:
-            register_mandatory_save(ops={"aten::topk"}, within=routing_blocks)
-        else:
-            register_mandatory_save(ops={"aten::topk"})
+        # the optmoe compact dispatch has the same one host count per layer; both run
+        # inside the MoE block, so confining them lets a policy skip the rest of the layer
+        register_mandatory_save(
+            ops={"axolotl::ep_to_host", "optmoe::peer_count_to_host", "aten::topk"},
+            within=routing_blocks or None,
+        )
         if getattr(cfg, "expert_parallel_save_dispatch", False):
             # wait_tensor aliases the collective's storage; a replayed wait is a no-op
             register_preferred_save(
@@ -524,16 +523,42 @@ class ExpertParallelPlugin(BasePlugin):
                 }
             )
 
-    @staticmethod
-    def _install_required_checkpoint_policy(cfg, model) -> None:
+    @classmethod
+    def _optmoe_fused_plain_checkpointing(cls, cfg) -> bool:
+        """Fused optmoe recomputes its layers plainly unless ``selective`` is configured.
+
+        The fused op has no host count for a recompute to re-sync on, and its backward
+        sizes its pools from the original forward's record (a recompute does not replace
+        it), so nothing has to be saved. Recompute then relies on the layer replaying the
+        same routing, as every deterministic checkpointed layer does."""
+        from axolotl.utils.activation_checkpointing import checkpointing_config
+
+        return (
+            getattr(cfg, "expert_parallel_backend", None) == OPTMOE
+            and cls._optmoe_mode(cfg) != "dispatch"
+            and checkpointing_config(cfg).selective is None
+        )
+
+    @classmethod
+    def _install_required_checkpoint_policy(cls, cfg, model) -> None:
         """Without ``activation_checkpointing.selective``, still checkpoint through a
         policy that holds the registered routing saves (and nothing else). FSDP2's
-        checkpoint wrapper (``implementation: fsdp``) picks the saves up on its own."""
+        checkpoint wrapper (``implementation: fsdp``) picks the saves up on its own.
+        Fused optmoe needs no such policy."""
         from axolotl.utils.activation_checkpointing import (
             checkpointing_config,
             hf_checkpointing_enabled,
         )
 
+        if cls._optmoe_fused_plain_checkpointing(cfg):
+            if checkpointing_config(cfg).enabled:
+                LOG.info(
+                    "expert_parallel: optmoe fused layers use plain activation "
+                    "checkpointing (the recompute re-runs the router and the fused op); "
+                    "set activation_checkpointing.selective to save the routing and the "
+                    "fused output instead"
+                )
+            return
         if (
             not hf_checkpointing_enabled(cfg)
             or checkpointing_config(cfg).selective is not None
@@ -1075,9 +1100,14 @@ class ExpertParallelPlugin(BasePlugin):
         )
         self._optmoe_runtime = runtime
         set_optmoe_runtime(runtime)
-        # the op saves only its inputs and recomputes in its own backward; SAC must keep
-        # its output instead of replaying a collective kernel
-        register_mandatory_save(ops={runtime.forward_op, *OPTMOE_LORA_FORWARD_OPS})
+        # the op saves only its inputs and recomputes in its own backward; a selective
+        # policy keeps its output instead of replaying a collective kernel
+        if not self._optmoe_fused_plain_checkpointing(cfg):
+            register_mandatory_save(
+                ops={runtime.forward_op, *OPTMOE_LORA_FORWARD_OPS},
+                within=(self._routing_blocks(model) if model is not None else None)
+                or None,
+            )
         precision = getattr(runtime, "precision", None) or getattr(
             cfg, "expert_parallel_optmoe_precision", None
         )
