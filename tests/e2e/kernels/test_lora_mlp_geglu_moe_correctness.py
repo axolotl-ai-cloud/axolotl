@@ -13,7 +13,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+from tests.accelerator import DEVICE_TYPE, gpu_available
+
+pytestmark = pytest.mark.skipif(not gpu_available(), reason="GPU required")
 
 pytest.importorskip("triton")
 
@@ -24,7 +26,7 @@ try:
 except Exception:  # pragma: no cover
     bnb_F = None
 
-DEV = "cuda"
+DEV = DEVICE_TYPE
 
 
 def _geglu_eager(X, gw, gA, gB, uw, uA, uB, dw, dA, dB, s):

@@ -185,12 +185,19 @@ def round_expert_counts(
 _SMEM_CAPACITY: int | None = None
 
 
+def _device_capability(device=None) -> tuple[int, int]:
+    """sm (major, minor) on CUDA. (0, 0) elsewhere, which matches none of the per-arch tables."""
+    if torch.cuda.is_available():
+        return torch.cuda.get_device_capability(device)
+    return (0, 0)
+
+
 def _get_smem_capacity() -> int:
     """Get device shared memory capacity (bytes). Cached after first call."""
     global _SMEM_CAPACITY
     if _SMEM_CAPACITY is None:
         props = triton.runtime.driver.active.utils.get_device_properties(
-            torch.cuda.current_device()
+            torch.accelerator.current_device_index()
         )
         _SMEM_CAPACITY = props["max_shared_mem"]
     return _SMEM_CAPACITY
@@ -454,7 +461,7 @@ def _prune_fwd_configs(configs, named_args, **kwargs):
     if pruned:
         return profile_fwd_configs(
             pruned,
-            torch.cuda.get_device_capability(meta["X_ptr"].device),
+            _device_capability(meta["X_ptr"].device),
             smem_cap,
             meta,
         )
@@ -3214,7 +3221,7 @@ def _prune_dX_mx_configs(configs, named_args, **kwargs):
     pruned = [c for s, c in scored if s <= smem_cap - _SMEM_SLACK]
     if pruned:
         selected = profile_dx_mx_configs(
-            pruned, torch.cuda.get_device_capability(), device_smem, meta
+            pruned, _device_capability(), device_smem, meta
         )
         if selected is not pruned:
             return selected
