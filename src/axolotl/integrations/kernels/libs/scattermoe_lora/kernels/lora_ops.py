@@ -185,11 +185,13 @@ def round_expert_counts(
 _SMEM_CAPACITY: int | None = None
 
 
-def _device_capability(device=None) -> tuple[int, int]:
-    """sm (major, minor) on CUDA. (0, 0) elsewhere, which matches none of the per-arch tables."""
-    if torch.cuda.is_available():
-        return torch.cuda.get_device_capability(device)
-    return (0, 0)
+def _device_capability(*device) -> tuple[int, int]:
+    """sm (major, minor). (0, 0) on a torch built without CUDA (e.g. XPU), which matches none of
+    the per-arch tables."""
+    try:
+        return torch.cuda.get_device_capability(*device)
+    except AssertionError:
+        return (0, 0)
 
 
 def _get_smem_capacity() -> int:
