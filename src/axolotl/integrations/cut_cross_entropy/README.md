@@ -11,7 +11,7 @@ Axolotl installs it as a dependency: the `axolotl-cut-cross-entropy` package on 
 An environment that still has the older git install (`cut-cross-entropy`) should replace it. Both packages write the same files, so reinstall after removing the old one:
 
 ```bash
-pip uninstall -y cut-cross-entropy && pip install --force-reinstall --no-deps "axolotl-cut-cross-entropy==0.3.2"
+pip uninstall -y cut-cross-entropy && pip install --force-reinstall --no-deps "axolotl-cut-cross-entropy==0.3.3"
 ```
 
 ## Usage
