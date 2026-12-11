@@ -16,6 +16,7 @@ def test_load_cfg_normalizes_pathlike_config_path(tmp_path):
         patch("axolotl.cli.config.prepare_plugins"),
         patch("axolotl.cli.config.normalize_config"),
         patch("axolotl.cli.config.normalize_cfg_datasets"),
+        patch("axolotl.cli.config.prepare_debug_log"),
     ):
         cfg = load_cfg(cfg_path)
 
