@@ -15,10 +15,11 @@ def _run_set_device_map(device_map, world_size=1):
         torch_dtype="bfloat16",
         world_size=world_size,
         ple_cpu_offload=False,
+        fsdp=None,
+        fsdp_config=None,
+        fsdp_version=None,
     )
     loader.model_kwargs = {}
-    loader.is_fsdp_enabled = False
-    loader.is_qlora_and_fsdp_enabled = False
     with (
         patch("axolotl.loaders.model.is_deepspeed_zero3_enabled", return_value=False),
         patch("axolotl.loaders.model.get_device_type", return_value="npu"),
