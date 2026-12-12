@@ -12,11 +12,18 @@ def test_load_cfg_normalizes_pathlike_config_path(tmp_path):
     with (
         patch("axolotl.cli.config.preload_forkserver_modules"),
         patch("axolotl.cli.config.TELEMETRY_MANAGER.send_event"),
+        patch("axolotl.cli.config.gpu_capabilities", return_value=(None, None)),
         patch("axolotl.cli.config.validate_config", side_effect=lambda cfg, **_: cfg),
         patch("axolotl.cli.config.prepare_plugins"),
+        patch("axolotl.cli.config.prepare_debug_log"),
+        patch("axolotl.cli.config.prepare_optim_env"),
         patch("axolotl.cli.config.normalize_config"),
         patch("axolotl.cli.config.normalize_cfg_datasets"),
-        patch("axolotl.cli.config.prepare_debug_log"),
+        patch("axolotl.cli.config.setup_wandb_env_vars"),
+        patch("axolotl.cli.config.setup_mlflow_env_vars"),
+        patch("axolotl.cli.config.setup_comet_env_vars"),
+        patch("axolotl.cli.config.setup_trackio_env_vars"),
+        patch("axolotl.cli.config.plugin_set_cfg"),
     ):
         cfg = load_cfg(cfg_path)
 
