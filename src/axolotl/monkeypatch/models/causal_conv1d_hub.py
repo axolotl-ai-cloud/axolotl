@@ -16,12 +16,13 @@ import importlib
 import importlib.util
 import inspect
 
+from axolotl.utils.hub_kernels import CAUSAL_CONV1D
 from axolotl.utils.logging import get_logger
 
 LOG = get_logger(__name__)
 
-HUB_REPO = "kernels-community/causal-conv1d"
-HUB_VERSION = 2
+HUB_REPO = CAUSAL_CONV1D.repo_id
+HUB_VERSION = CAUSAL_CONV1D.version
 
 
 @functools.cache

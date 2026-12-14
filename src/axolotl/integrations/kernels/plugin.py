@@ -15,6 +15,7 @@ from axolotl.integrations.kernels.adapters import get_active_adapters
 from axolotl.integrations.kernels.quant_training_guard import (
     relax_quantized_training_guard,
 )
+from axolotl.utils.hub_kernels import SONIC_MOE
 from axolotl.utils.logging import get_logger
 
 LOG = get_logger(__name__)
@@ -87,10 +88,7 @@ def _seed_ep_padding(cfg, model) -> None:
     LOG.info("Seeded SonicMoE EP padding marks: %d tokens, %s pairs", tokens, pairs)
 
 
-_SONICMOE_HUB_ENTRY = {
-    "repo_id": "kernels-community/sonic-moe",
-    "revision": "ep-support",
-}
+_SONICMOE_HUB_ENTRY = {"repo_id": SONIC_MOE.repo_id, **SONIC_MOE.load_kwargs}
 
 
 def _fix_sonicmoe_hub_version() -> bool:

@@ -1,0 +1,374 @@
+"""The hub kernel registry and the kernels a config selects."""
+
+import subprocess
+import sys
+
+import pytest
+
+pytest.importorskip("kernels")
+
+from axolotl.utils import hub_kernels  # noqa: E402
+from axolotl.utils.hub_kernels import (  # noqa: E402
+    CAUSAL_CONV1D,
+    DEEP_GEMM,
+    FLA_MAMBA_SSM,
+    SONIC_MOE,
+    TREE_ATTENTION_FALLBACK,
+    TRL_TREE_ATTENTION,
+    TRL_TREE_ATTENTION_SM100,
+    HubKernel,
+    KernelOp,
+    KernelRequest,
+    ModelFacts,
+    config_kernels,
+    effective_attention,
+    model_facts,
+    op_artifacts,
+    select_ops,
+)
+
+PLUGIN = "axolotl.integrations.kernels.KernelsPlugin"
+VLLM_FA3 = "kernels-community/vllm-flash-attn3"
+
+
+def _kernels(requests):
+    return [request.kernel for request in requests]
+
+
+def _ops(cfg, **kwargs):
+    return [(op.op, op.impl) for op in select_ops(cfg, **kwargs)]
+
+
+def test_import_is_light():
+    code = (
+        "import sys, axolotl\n"
+        "before = set(sys.modules)\n"
+        "import axolotl.utils.hub_kernels\n"
+        "heavy = {'torch', 'transformers', 'kernels', 'trl', 'peft', 'triton'}\n"
+        "print(sorted(m for m in set(sys.modules) - before"
+        " if m.split('.')[0] in heavy))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+    assert result.stdout.strip().splitlines()[-1] == "[]"
+
+
+def test_ref_and_load_kwargs():
+    assert HubKernel("org/k", version=3).ref == "v3"
+    assert HubKernel("org/k", version=3).load_kwargs == {"version": 3}
+    assert HubKernel("org/k", revision="ep-support").ref == "ep-support"
+    assert HubKernel("org/k", revision="ep-support").load_kwargs == {
+        "revision": "ep-support"
+    }
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"version": 1, "revision": "main"}])
+def test_exactly_one_pin(kwargs):
+    with pytest.raises(ValueError, match="exactly one"):
+        HubKernel("org/k", **kwargs)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("sm80", "sm_80"),
+        ("sm_89", "sm_89"),
+        ("SM100", "sm_100"),
+        ("sm120", "sm_120"),
+        ("9.0", "sm_90"),
+        ("10.3", "sm_103"),
+        ("ampere", "sm_80"),
+        ("ada", "sm_89"),
+        ("hopper", "sm_90"),
+        ("blackwell", "sm_100"),
+        ("blackwell-rtx", "sm_120"),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_parse_target_gpu(value, expected):
+    assert hub_kernels.parse_target_gpu(value) == expected
+
+
+def test_parse_target_gpu_rejects_unknown():
+    with pytest.raises(ValueError, match="unknown GPU"):
+        hub_kernels.parse_target_gpu("h100")
+
+
+def test_capability_tuple():
+    assert hub_kernels.capability_tuple("sm_90") == (9, 0)
+    assert hub_kernels.capability_tuple("sm_103") == (10, 3)
+    assert hub_kernels.capability_tuple("sm_120") > (10, 0)
+    assert hub_kernels.capability_tuple(None) is None
+    with pytest.raises(ValueError, match="not a compute capability"):
+        hub_kernels.capability_tuple("hopper")
+
+
+def test_attention_kernel_follows_transformers():
+    from transformers.modeling_flash_attention_utils import (
+        FLASH_ATTN_KERNEL_FALLBACK,
+        FLASH_ATTN_KERNEL_VERSIONS,
+    )
+
+    for name, repo_id in FLASH_ATTN_KERNEL_FALLBACK.items():
+        assert hub_kernels.attention_kernel(name) == HubKernel(
+            repo_id, version=FLASH_ATTN_KERNEL_VERSIONS[repo_id]
+        )
+
+
+@pytest.mark.parametrize(
+    "attn, expected",
+    [
+        ("sdpa", None),
+        ("sage", None),
+        (None, None),
+        ("org/name@some-branch", HubKernel("org/name", revision="some-branch")),
+        ("org/name@some-branch:layer", HubKernel("org/name", revision="some-branch")),
+        ("org/unlisted", HubKernel("org/unlisted", version=1)),
+    ],
+)
+def test_attention_kernel_paths(attn, expected):
+    assert hub_kernels.attention_kernel(attn) == expected
+
+
+def test_model_facts():
+    assert model_facts(None) == ModelFacts()
+    assert model_facts("no_such_model") == ModelFacts(model_type="no_such_model")
+    assert model_facts("llama") == ModelFacts(model_type="llama")
+
+    mamba = model_facts("mamba2")
+    assert mamba.has_causal_conv
+    assert mamba.compatible_flash_implementations is None
+
+    gpt_oss = model_facts("gpt_oss")
+    assert not gpt_oss.has_causal_conv
+    assert gpt_oss.compatible_flash_implementations[0] == VLLM_FA3
+    assert "flash_attention_4" in gpt_oss.compatible_flash_implementations
+
+
+def test_model_facts_reads_the_declaring_class():
+    facts = model_facts("minimax_m3_vl")
+    assert facts.compatible_flash_implementations == ("MiniMaxAI/msa",)
+
+
+@pytest.mark.parametrize(
+    "compatible, requested, expected",
+    [
+        (None, "flash_attention_2", "flash_attention_2"),
+        ((VLLM_FA3, "flash_attention_4"), "flash_attention_2", VLLM_FA3),
+        ((VLLM_FA3, "flash_attention_4"), "flash_attention_3", VLLM_FA3),
+        ((VLLM_FA3, "flash_attention_4"), "flash_attention_4", "flash_attention_4"),
+        ((VLLM_FA3, "flash_attention_4"), "sdpa", "sdpa"),
+        ((VLLM_FA3, "flash_attention_4"), None, None),
+        (("flash_attention_4",), "kernels-community/flash-attn2", "flash_attention_4"),
+        (("MiniMaxAI/msa",), "flash_attention_2", "MiniMaxAI/msa"),
+        # nothing ships a cuda build, so transformers takes the first entry
+        (("kernels-community/aiter-flash-attn",), "flash_attention_2", None),
+    ],
+)
+def test_effective_attention(compatible, requested, expected):
+    facts = ModelFacts("m", compatible_flash_implementations=compatible)
+    if expected is None and requested is not None:
+        expected = compatible[0]
+    assert effective_attention(requested, facts) == expected
+
+
+def test_effective_attention_skips_kernels_without_a_cuda_build():
+    facts = ModelFacts(
+        "m",
+        compatible_flash_implementations=(
+            "kernels-community/metal-flash-sdpa",
+            VLLM_FA3,
+        ),
+    )
+    assert effective_attention("flash_attention_2", facts) == VLLM_FA3
+    assert (
+        effective_attention("flash_attention_2", facts, device="mps")
+        == "kernels-community/metal-flash-sdpa"
+    )
+
+
+def test_gpt_oss_flash_attention_2_plans_the_model_kernel():
+    cfg = {"attn_implementation": "flash_attention_2"}
+    (request,) = config_kernels(cfg, model=model_facts("gpt_oss"))
+    assert request.kernel == hub_kernels.attention_kernel(VLLM_FA3)
+    assert request.kernel.repo_id != "kernels-community/flash-attn2"
+    assert request.op == "attention"
+    assert request.required
+
+
+def test_model_kernel_outside_kernels_community():
+    cfg = {"attn_implementation": "flash_attention_2"}
+    (request,) = config_kernels(cfg, model=model_facts("minimax_m3_vl"))
+    assert request.kernel == HubKernel("MiniMaxAI/msa", version=1)
+
+
+def test_op_artifacts_apply_the_rewrite_to_a_requested_impl():
+    facts = ModelFacts("m", compatible_flash_implementations=(VLLM_FA3,))
+    (request,) = op_artifacts(KernelOp("attention", "flash_attention_2"), model=facts)
+    assert request.kernel.repo_id == VLLM_FA3
+
+
+def test_lazy_kernels_pin_sonic_moe():
+    lazy = hub_kernels.lazy_kernels()
+    assert lazy["sonic-moe"] == SONIC_MOE
+    assert lazy["deep-gemm"].ref == DEEP_GEMM.ref
+
+
+def test_sonic_moe_matches_the_plugin_entry():
+    pytest.importorskip("triton")
+    from axolotl.integrations.kernels.plugin import _SONICMOE_HUB_ENTRY
+
+    assert _SONICMOE_HUB_ENTRY == {
+        "repo_id": "kernels-community/sonic-moe",
+        "revision": "ep-support",
+    }
+
+
+def test_kernelize_kernels_are_pinned_layer_repos():
+    kernels = hub_kernels.kernelize_kernels()
+    assert kernels
+    assert len(set(kernels)) == len(kernels)
+    assert all(kernel.repo_id.count("/") == 1 for kernel in kernels)
+
+
+def test_plain_config_needs_no_kernels():
+    assert select_ops({"base_model": "org/model"}) == []
+    assert config_kernels({"base_model": "org/model"}) == []
+
+
+def test_attention_without_a_hub_kernel_is_an_op_with_no_artifacts():
+    cfg = {"attn_implementation": "sdpa"}
+    assert select_ops(cfg) == [KernelOp("attention", "sdpa")]
+    assert config_kernels(cfg) == []
+
+
+def test_flash_attention_2():
+    (request,) = config_kernels({"attn_implementation": "flash_attention_2"})
+    assert request.kernel == hub_kernels.attention_kernel("flash_attention_2")
+    assert request.required
+
+
+@pytest.mark.parametrize(
+    "capability, op, expected",
+    [
+        (
+            "sm_90",
+            KernelOp("tree_attention", "flash_attention_3", ("flash_attention_2",)),
+            [TRL_TREE_ATTENTION, TREE_ATTENTION_FALLBACK],
+        ),
+        (
+            "sm_100",
+            KernelOp("tree_attention", "flash_attention_4", ("flash_attention_2",)),
+            [TRL_TREE_ATTENTION_SM100, TREE_ATTENTION_FALLBACK],
+        ),
+        (
+            None,
+            KernelOp(
+                "tree_attention",
+                "flash_attention_3",
+                ("flash_attention_4", "flash_attention_2"),
+            ),
+            [TRL_TREE_ATTENTION, TRL_TREE_ATTENTION_SM100, TREE_ATTENTION_FALLBACK],
+        ),
+    ],
+)
+def test_grpo_tree_attention_by_gpu(capability, op, expected):
+    assert select_ops({"rl": "grpo"}, capability=capability) == [op]
+    requests = config_kernels({"rl": "grpo"}, capability=capability)
+    assert _kernels(requests) == expected
+    assert not any(request.required for request in requests)
+
+
+def test_trl_tree_attention_matches_trl():
+    trainer = pytest.importorskip("trl.trainer.async_grpo_trainer")
+    import inspect
+
+    source = inspect.getsource(trainer._flash_attn)
+    for kernel in (TRL_TREE_ATTENTION, TRL_TREE_ATTENTION_SM100):
+        assert f'"{kernel.repo_id}", version={kernel.version}' in source
+
+
+@pytest.mark.parametrize(
+    "capability, gemm",
+    [("sm_90", "marlin"), ("sm_100", "deepgemm"), (None, "deepgemm")],
+)
+def test_kernels_plugin(monkeypatch, capability, gemm):
+    layer = HubKernel("kernels-community/fla", version=3)
+    monkeypatch.setattr(hub_kernels, "kernelize_kernels", lambda: [layer])
+    cfg = {"plugins": [PLUGIN], "use_sonicmoe": True, "use_kernels": True}
+    assert _ops(cfg, capability=capability) == [
+        ("experts", "sonicmoe"),
+        ("expert_gemm_nvfp4", gemm),
+        ("layer_kernelize", "transformers"),
+    ]
+    requests = {r.kernel: r for r in config_kernels(cfg, capability=capability)}
+    assert requests[SONIC_MOE].required
+    assert not requests[layer].required
+    assert (DEEP_GEMM in requests) is (gemm == "deepgemm")
+
+
+def test_scattermoe_experts_load_no_hub_kernel():
+    cfg = {"plugins": [PLUGIN], "use_scattermoe": True}
+    assert ("experts", "scattermoe") in _ops(cfg, capability="sm_90")
+    assert config_kernels(cfg, capability="sm_90") == []
+
+
+def test_use_kernels_off_skips_the_layer_mapping(monkeypatch):
+    monkeypatch.setattr(
+        hub_kernels, "kernelize_kernels", lambda: pytest.fail("not kernelized")
+    )
+    cfg = {"plugins": [PLUGIN], "use_kernels": False, "use_sonicmoe": True}
+    assert _kernels(config_kernels(cfg, capability="sm_90")) == [SONIC_MOE]
+
+
+def test_causal_conv_model_without_use_kernels():
+    facts = ModelFacts("mamba2", has_causal_conv=True)
+    (request,) = config_kernels({}, model=facts)
+    assert request == KernelRequest(
+        CAUSAL_CONV1D, "mamba2 causal conv", op="causal_conv", required=False
+    )
+    assert config_kernels({}, model=ModelFacts("llama")) == []
+
+
+def test_fla_mamba_backend():
+    cfg = {"model_config": {"mamba_backend": "fla"}}
+    facts = ModelFacts("mamba2", has_causal_conv=True)
+    assert _ops(cfg, model=facts) == [("causal_conv", "hub"), ("ssm_scan", "fla")]
+    requests = config_kernels(cfg, model=facts)
+    assert _kernels(requests) == [CAUSAL_CONV1D, FLA_MAMBA_SSM]
+    assert all(request.required for request in requests)
+
+
+def test_op_artifacts_rejects_an_unknown_op():
+    with pytest.raises(ValueError, match="unknown kernel op"):
+        op_artifacts(KernelOp("optimizer", "adamw"))
+
+
+def test_merge_requests_keeps_the_required_one():
+    kernel = HubKernel("org/k", version=1)
+    (merged,) = hub_kernels.merge_requests(
+        [
+            KernelRequest(kernel, "a", required=False),
+            KernelRequest(kernel, "b", op="attention"),
+            KernelRequest(kernel, "a", required=False),
+        ]
+    )
+    assert merged == KernelRequest(kernel, "a; b", op="attention", required=True)
+
+
+def test_all_kernels_cover_the_registry():
+    requests = hub_kernels.all_kernels("sm_100")
+    kernels = _kernels(requests)
+    for kernel in (
+        SONIC_MOE,
+        CAUSAL_CONV1D,
+        FLA_MAMBA_SSM,
+        TRL_TREE_ATTENTION_SM100,
+        TREE_ATTENTION_FALLBACK,
+        hub_kernels.attention_kernel("flash_attention_4"),
+    ):
+        assert kernel in kernels
+    assert TRL_TREE_ATTENTION not in kernels
+    assert not any(request.required for request in requests)
