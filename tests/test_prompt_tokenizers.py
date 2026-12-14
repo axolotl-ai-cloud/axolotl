@@ -14,7 +14,10 @@ from axolotl.prompt_strategies.llama2_chat import (
     LLama2ChatTokenizingStrategy,
 )
 from axolotl.prompt_strategies.orpo.chat_template import (
+    Message,
+    MessageList,
     ORPODatasetParsingStrategy,
+    ORPOPrompter,
     load,
 )
 from axolotl.prompt_strategies.user_defined import (
@@ -243,6 +246,27 @@ class TestOrpoTokenization:
         }
         messages = ORPODatasetParsingStrategy().get_prompt(sample).messages
         assert messages[-1].content == "q"
+
+    def test_orpo_passes_chat_template_kwargs(self):
+        calls = []
+
+        class _Tokenizer:
+            def apply_chat_template(self, conversation, **kwargs):
+                calls.append(kwargs)
+                return ""
+
+        prompter = ORPOPrompter("tmpl", _Tokenizer(), {"enable_thinking": False})
+        messages = MessageList(messages=[Message(role="user", content="q")])
+        list(prompter.build_prompt(messages))
+
+        assert calls == [
+            {
+                "tokenize": False,
+                "chat_template": "tmpl",
+                "add_generation_prompt": True,
+                "enable_thinking": False,
+            }
+        ]
 
 
 class TestBradleyTerryTokenization:
