@@ -27,6 +27,8 @@ def relu2_forward(x: torch.Tensor) -> torch.Tensor:
         return x.clamp_min(0).square()
     x = x.contiguous()
     result = torch.empty_like(x)
+    if x.numel() == 0:
+        return result
     _relu2_forward[(triton.cdiv(x.numel(), 1024),)](x, result, x.numel(), BLOCK=1024)
     return result
 
@@ -34,9 +36,17 @@ def relu2_forward(x: torch.Tensor) -> torch.Tensor:
 def relu2_backward(grad: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     if not (x.is_cuda or x.is_xpu):
         return grad * (2 * x.clamp_min(0))
+    if grad.shape != x.shape:
+        raise ValueError(
+            f"grad and x must have the same shape, got {grad.shape} and {x.shape}"
+        )
+    x = x.contiguous()
+    grad = grad.contiguous()
     result = torch.empty_like(x)
+    if x.numel() == 0:
+        return result
     _relu2_backward[(triton.cdiv(x.numel(), 1024),)](
-        grad.contiguous(), x.contiguous(), result, x.numel(), BLOCK=1024
+        grad, x, result, x.numel(), BLOCK=1024
     )
     return result
 

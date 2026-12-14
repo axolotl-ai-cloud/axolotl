@@ -114,8 +114,16 @@ def swiglu_forward(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     Returns:
         Output tensor of shape `[..., hidden_dim]`.
     """
+    if gate.shape != up.shape:
+        raise ValueError(
+            f"gate and up must have the same shape, got {gate.shape} and {up.shape}"
+        )
+    gate = gate.contiguous()
+    up = up.contiguous()
     n_elements = gate.numel()
     out = torch.empty(gate.shape, dtype=gate.dtype, device=gate.device)
+    if n_elements == 0:
+        return out
 
     grid = lambda meta: (triton.cdiv(n_elements, meta["block_size"]),)  # noqa: E731
     _swiglu_fwd_kernel[grid](
@@ -131,14 +139,31 @@ def swiglu_forward(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
 
 @swiglu_forward.register_fake
 def _(gate, up):
-    return torch.empty_like(gate)
+    if gate.shape != up.shape:
+        raise ValueError(
+            f"gate and up must have the same shape, got {gate.shape} and {up.shape}"
+        )
+    return torch.empty(gate.shape, dtype=gate.dtype, device=gate.device)
 
 
 @register_kernel_op("swiglu_bwd", mutates_args=("grad_output", "gate", "up"))
 def _swiglu_bwd_op(
     grad_output: torch.Tensor, gate: torch.Tensor, up: torch.Tensor
 ) -> None:
+    if not (grad_output.shape == gate.shape == up.shape):
+        raise ValueError(
+            "grad_output, gate, and up must have the same shape, got "
+            f"{grad_output.shape}, {gate.shape}, and {up.shape}"
+        )
+    if not (
+        grad_output.is_contiguous() and gate.is_contiguous() and up.is_contiguous()
+    ):
+        raise ValueError(
+            "grad_output, gate, and up must be contiguous for in-place swiglu_bwd"
+        )
     n_elements = grad_output.numel()
+    if n_elements == 0:
+        return
 
     grid = lambda meta: (triton.cdiv(n_elements, meta["block_size"]),)  # noqa: E731
     _swiglu_bwd_kernel[grid](
@@ -152,6 +177,17 @@ def _swiglu_bwd_op(
 
 @_swiglu_bwd_op.register_fake
 def _(grad_output, gate, up):
+    if not (grad_output.shape == gate.shape == up.shape):
+        raise ValueError(
+            "grad_output, gate, and up must have the same shape, got "
+            f"{grad_output.shape}, {gate.shape}, and {up.shape}"
+        )
+    if not (
+        grad_output.is_contiguous() and gate.is_contiguous() and up.is_contiguous()
+    ):
+        raise ValueError(
+            "grad_output, gate, and up must be contiguous for in-place swiglu_bwd"
+        )
     return None
 
 
@@ -171,7 +207,15 @@ def swiglu_backward(
             - Forward pass output (`h`)
             - Gradient with respect to gate (`df`)
             - Gradient with respect to up-projection (`de`)
+
+    Note:
+        Contiguous inputs are modified in-place; non-contiguous inputs are
+        materialized into contiguous buffers first so strided or expanded views
+        are not corrupted.
     """
+    grad_output = grad_output.contiguous()
+    gate = gate.contiguous()
+    up = up.contiguous()
     # op mutates in place; return the aliases here — op outputs must not alias inputs
     _swiglu_bwd_op(grad_output, gate, up)
     return grad_output, gate, up

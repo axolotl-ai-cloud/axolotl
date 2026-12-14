@@ -102,6 +102,29 @@ class TestFakeTensor:
             up = torch.empty_like(gate)
             out = torch.ops.axolotl.swiglu_fwd(gate, up)
             assert out.shape == gate.shape and out.dtype == gate.dtype
+            assert out.is_contiguous()
+
+    @requires_cuda
+    def test_activation_fwd_fake_contiguous_on_non_contiguous_inputs(self):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        import axolotl.kernels.geglu  # noqa: F401
+        import axolotl.kernels.swiglu  # noqa: F401
+
+        with FakeTensorMode():
+            gate_up = torch.empty(8, 32, device="cuda", dtype=torch.bfloat16)
+            gate, up = gate_up.chunk(2, dim=-1)
+            assert not gate.is_contiguous()
+            out_s = torch.ops.axolotl.swiglu_fwd(gate, up)
+            out_g = torch.ops.axolotl.geglu_fwd(gate, up, False)
+            assert out_s.shape == gate.shape and out_s.is_contiguous()
+            assert out_g.shape == gate.shape and out_g.is_contiguous()
+
+            go = torch.empty(8, 16, device="cuda", dtype=torch.bfloat16)
+            with pytest.raises(ValueError, match="contiguous"):
+                torch.ops.axolotl.swiglu_bwd(go, gate, up)
+            with pytest.raises(ValueError, match="contiguous"):
+                torch.ops.axolotl.geglu_bwd(go, gate, up, False)
 
 
 class TestNewOpsDispatchVisibility:
@@ -231,6 +254,13 @@ class TestOpcheck:
         torch.library.opcheck(swiglu_forward, (gate.clone(), up.clone()))
         torch.library.opcheck(_swiglu_bwd_op, (go, gate, up))
 
+        gate_up = torch.randn(8, 32, device="cuda")
+        g_chunk, u_chunk = gate_up.chunk(2, dim=-1)
+        g_exp = torch.randn(1, 16, device="cuda").expand(8, 16)
+        u_exp = torch.randn(8, 16, device="cuda")
+        torch.library.opcheck(swiglu_forward, (g_chunk, u_chunk))
+        torch.library.opcheck(swiglu_forward, (g_exp, u_exp))
+
     @requires_cuda
     def test_geglu_ops(self):
         from axolotl.kernels.geglu import _geglu_bwd_op, geglu_forward
@@ -240,6 +270,14 @@ class TestOpcheck:
         go = torch.randn(1, 8, 64, device="cuda")
         torch.library.opcheck(geglu_forward, (gate.clone(), up.clone()))
         torch.library.opcheck(_geglu_bwd_op, (go, gate, up))
+
+        gate_up = torch.randn(8, 32, device="cuda")
+        g_chunk, u_chunk = gate_up.chunk(2, dim=-1)
+        g_exp = torch.randn(1, 16, device="cuda").expand(8, 16)
+        u_exp = torch.randn(8, 16, device="cuda")
+        torch.library.opcheck(geglu_forward, (g_chunk, u_chunk, False))
+        torch.library.opcheck(geglu_forward, (g_chunk, u_chunk, True))
+        torch.library.opcheck(geglu_forward, (g_exp, u_exp, False))
 
     @requires_cuda
     def test_flash_d512_fwd(self):
@@ -270,6 +308,23 @@ class TestMutatingBwdUnderCompile:
             go.clone(), gate.clone(), up.clone()
         )
         torch.testing.assert_close(eager, compiled)
+
+    @requires_cuda
+    def test_swiglu_backward_non_contiguous_under_compile(self):
+        from axolotl.kernels.swiglu import swiglu_backward
+
+        def fn(go, gate, up):
+            h, dg, du = swiglu_backward(go, gate, up)
+            return h.sum() + dg.sum() * 2 + du.sum() * 3
+
+        gate_up = torch.randn(8, 32, device="cuda")
+        gate_up_orig = gate_up.clone()
+        gate, up = gate_up.chunk(2, dim=-1)
+        go = torch.randn(8, 16, device="cuda")
+        eager = fn(go.clone(), gate, up)
+        compiled = torch.compile(fn, fullgraph=True)(go.clone(), gate, up)
+        torch.testing.assert_close(eager, compiled)
+        assert torch.equal(gate_up, gate_up_orig)
 
 
 class TestFallbackShim:
