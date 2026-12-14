@@ -960,6 +960,8 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
   <li><a href="#functions" id="toc-functions" class="nav-link" data-scroll-target="#functions">Functions</a>
   <ul class="collapse">
   <li><a href="#axolotl.prompt_strategies.dpo.chat_template.argilla_chat" id="toc-axolotl.prompt_strategies.dpo.chat_template.argilla_chat" class="nav-link" data-scroll-target="#axolotl.prompt_strategies.dpo.chat_template.argilla_chat">argilla_chat</a></li>
+  <li><a href="#axolotl.prompt_strategies.dpo.chat_template.chat_template_setup" id="toc-axolotl.prompt_strategies.dpo.chat_template.chat_template_setup" class="nav-link" data-scroll-target="#axolotl.prompt_strategies.dpo.chat_template.chat_template_setup">chat_template_setup</a></li>
+  <li><a href="#axolotl.prompt_strategies.dpo.chat_template.split_completions" id="toc-axolotl.prompt_strategies.dpo.chat_template.split_completions" class="nav-link" data-scroll-target="#axolotl.prompt_strategies.dpo.chat_template.split_completions">split_completions</a></li>
   </ul></li>
   </ul></li>
   </ul>
@@ -988,6 +990,14 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
 <tr class="odd">
 <td><a href="#axolotl.prompt_strategies.dpo.chat_template.argilla_chat">argilla_chat</a></td>
 <td>DPO chat template strategy for argilla-style datasets.</td>
+</tr>
+<tr class="even">
+<td><a href="#axolotl.prompt_strategies.dpo.chat_template.chat_template_setup">chat_template_setup</a></td>
+<td>Build <code>setup(sample, tokenizer) -&gt; (to_message, render)</code> for a dataset config.</td>
+</tr>
+<tr class="odd">
+<td><a href="#axolotl.prompt_strategies.dpo.chat_template.split_completions">split_completions</a></td>
+<td>Cut <code>history</code> rendered with each response at their common prefix, so</td>
 </tr>
 </tbody>
 </table>
@@ -1074,9 +1084,25 @@ configured chat template.</p>
 {“role”: “assistant”, “content”: “…”}
 ]
 }</p>
-
-
 </section>
+</section>
+<section id="axolotl.prompt_strategies.dpo.chat_template.chat_template_setup" class="level3">
+<h3 class="anchored" data-anchor-id="axolotl.prompt_strategies.dpo.chat_template.chat_template_setup">chat_template_setup</h3>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb2"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a>prompt_strategies.dpo.chat_template.chat_template_setup(cfg, ds_cfg)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<p>Build <code>setup(sample, tokenizer) -&gt; (to_message, render)</code> for a dataset config.</p>
+</section>
+<section id="axolotl.prompt_strategies.dpo.chat_template.split_completions" class="level3">
+<h3 class="anchored" data-anchor-id="axolotl.prompt_strategies.dpo.chat_template.split_completions">split_completions</h3>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb3"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>prompt_strategies.dpo.chat_template.split_completions(</span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>    render,</span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>    history,</span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a>    responses,</span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<p>Cut <code>history</code> rendered with each response at their common prefix, so
+<code>prompt + completion</code> is the rstripped render even when the generation prompt
+differs from a rendered turn (thinking tags).</p>
+
+
 </section>
 </section>
 </section>

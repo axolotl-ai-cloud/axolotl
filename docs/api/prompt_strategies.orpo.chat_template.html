@@ -967,6 +967,8 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
   </ul></li>
   <li><a href="#functions" id="toc-functions" class="nav-link" data-scroll-target="#functions">Functions</a>
   <ul class="collapse">
+  <li><a href="#axolotl.prompt_strategies.orpo.chat_template.argilla_chat" id="toc-axolotl.prompt_strategies.orpo.chat_template.argilla_chat" class="nav-link" data-scroll-target="#axolotl.prompt_strategies.orpo.chat_template.argilla_chat">argilla_chat</a></li>
+  <li><a href="#axolotl.prompt_strategies.orpo.chat_template.default" id="toc-axolotl.prompt_strategies.orpo.chat_template.default" class="nav-link" data-scroll-target="#axolotl.prompt_strategies.orpo.chat_template.default">default</a></li>
   <li><a href="#axolotl.prompt_strategies.orpo.chat_template.load" id="toc-axolotl.prompt_strategies.orpo.chat_template.load" class="nav-link" data-scroll-target="#axolotl.prompt_strategies.orpo.chat_template.load">load</a></li>
   </ul></li>
   </ul></li>
@@ -1078,7 +1080,11 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
 </section>
 <section id="axolotl.prompt_strategies.orpo.chat_template.ORPOPrompter" class="level3">
 <h3 class="anchored" data-anchor-id="axolotl.prompt_strategies.orpo.chat_template.ORPOPrompter">ORPOPrompter</h3>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb7"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a>prompt_strategies.orpo.chat_template.ORPOPrompter(chat_template, tokenizer)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb7"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a>prompt_strategies.orpo.chat_template.ORPOPrompter(</span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a>    chat_template,</span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a>    tokenizer,</span>
+<span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a>    chat_template_kwargs<span class="op">=</span><span class="va">None</span>,</span>
+<span id="cb7-5"><a href="#cb7-5" aria-hidden="true" tabindex="-1"></a>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>Single Turn prompter for ORPO</p>
 </section>
 <section id="axolotl.prompt_strategies.orpo.chat_template.ORPOTokenizingStrategy" class="level3">
@@ -1107,14 +1113,32 @@ labels</p>
 </thead>
 <tbody>
 <tr class="odd">
+<td><a href="#axolotl.prompt_strategies.orpo.chat_template.argilla_chat">argilla_chat</a></td>
+<td>Full chosen/rejected conversations, as DPO <code>chat_template.argilla_chat</code>.</td>
+</tr>
+<tr class="even">
+<td><a href="#axolotl.prompt_strategies.orpo.chat_template.default">default</a></td>
+<td>Conversation plus chosen/rejected messages, as DPO <code>chat_template.default</code>.</td>
+</tr>
+<tr class="odd">
 <td><a href="#axolotl.prompt_strategies.orpo.chat_template.load">load</a></td>
 <td>chatml transforms for datasets with system, input, chosen, rejected</td>
 </tr>
 </tbody>
 </table>
+<section id="axolotl.prompt_strategies.orpo.chat_template.argilla_chat" class="level3">
+<h3 class="anchored" data-anchor-id="axolotl.prompt_strategies.orpo.chat_template.argilla_chat">argilla_chat</h3>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb9"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb9-1"><a href="#cb9-1" aria-hidden="true" tabindex="-1"></a>prompt_strategies.orpo.chat_template.argilla_chat(cfg, dataset_idx<span class="op">=</span><span class="dv">0</span>, <span class="op">**</span>kwargs)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<p>Full chosen/rejected conversations, as DPO <code>chat_template.argilla_chat</code>.</p>
+</section>
+<section id="axolotl.prompt_strategies.orpo.chat_template.default" class="level3">
+<h3 class="anchored" data-anchor-id="axolotl.prompt_strategies.orpo.chat_template.default">default</h3>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb10"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb10-1"><a href="#cb10-1" aria-hidden="true" tabindex="-1"></a>prompt_strategies.orpo.chat_template.default(cfg, dataset_idx<span class="op">=</span><span class="dv">0</span>, <span class="op">**</span>kwargs)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<p>Conversation plus chosen/rejected messages, as DPO <code>chat_template.default</code>.</p>
+</section>
 <section id="axolotl.prompt_strategies.orpo.chat_template.load" class="level3">
 <h3 class="anchored" data-anchor-id="axolotl.prompt_strategies.orpo.chat_template.load">load</h3>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb9"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb9-1"><a href="#cb9-1" aria-hidden="true" tabindex="-1"></a>prompt_strategies.orpo.chat_template.load(tokenizer, cfg, ds_cfg<span class="op">=</span><span class="va">None</span>, <span class="op">**</span>kwargs)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb11"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb11-1"><a href="#cb11-1" aria-hidden="true" tabindex="-1"></a>prompt_strategies.orpo.chat_template.load(tokenizer, cfg, ds_cfg<span class="op">=</span><span class="va">None</span>, <span class="op">**</span>kwargs)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>chatml transforms for datasets with system, input, chosen, rejected</p>
 
 

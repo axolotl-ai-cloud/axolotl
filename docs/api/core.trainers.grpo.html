@@ -1006,30 +1006,39 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
 </thead>
 <tbody>
 <tr class="odd">
+<td><a href="#axolotl.core.trainers.grpo.GRPOStrategy.get_chat_template_kwargs">get_chat_template_kwargs</a></td>
+<td>Top-level <code>chat_template_kwargs</code>, overridden per key by the <code>trl:</code> block’s.</td>
+</tr>
+<tr class="even">
 <td><a href="#axolotl.core.trainers.grpo.GRPOStrategy.get_reward_func">get_reward_func</a></td>
 <td>Returns the reward function from the given fully qualified name, or the path to the reward function model.</td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td><a href="#axolotl.core.trainers.grpo.GRPOStrategy.get_rollout_func">get_rollout_func</a></td>
 <td>Returns the rollout function from the given fully qualified name.</td>
 </tr>
-<tr class="odd">
+<tr class="even">
 <td><a href="#axolotl.core.trainers.grpo.GRPOStrategy.get_vllm_kwargs">get_vllm_kwargs</a></td>
 <td>Map <code>trl.vllm_*</code> and the <code>vllm:</code> block onto TRL’s vLLM training args.</td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td><a href="#axolotl.core.trainers.grpo.GRPOStrategy.is_async">is_async</a></td>
 <td><code>trl.async_prefetch</code> runs on TRL’s AsyncGRPOTrainer.</td>
 </tr>
-<tr class="odd">
+<tr class="even">
 <td><a href="#axolotl.core.trainers.grpo.GRPOStrategy.set_async_training_args_kwargs">set_async_training_args_kwargs</a></td>
 <td>Map the <code>trl:</code> block onto AxolotlAsyncGRPOConfig (TRL’s AsyncGRPOConfig).</td>
 </tr>
 </tbody>
 </table>
+<section id="axolotl.core.trainers.grpo.GRPOStrategy.get_chat_template_kwargs" class="level5">
+<h5 class="anchored" data-anchor-id="axolotl.core.trainers.grpo.GRPOStrategy.get_chat_template_kwargs">get_chat_template_kwargs</h5>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb2"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a>core.trainers.grpo.GRPOStrategy.get_chat_template_kwargs(cfg)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<p>Top-level <code>chat_template_kwargs</code>, overridden per key by the <code>trl:</code> block’s.</p>
+</section>
 <section id="axolotl.core.trainers.grpo.GRPOStrategy.get_reward_func" class="level5">
 <h5 class="anchored" data-anchor-id="axolotl.core.trainers.grpo.GRPOStrategy.get_reward_func">get_reward_func</h5>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb2"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a>core.trainers.grpo.GRPOStrategy.get_reward_func(reward_func_fqn)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb3"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>core.trainers.grpo.GRPOStrategy.get_reward_func(reward_func_fqn)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>Returns the reward function from the given fully qualified name, or the path to the reward function model.</p>
 <section id="parameters" class="level6 doc-section doc-section-parameters">
 <h6 class="doc-section doc-section-parameters anchored" data-anchor-id="parameters">Parameters</h6>
@@ -1109,7 +1118,7 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
 </section>
 <section id="axolotl.core.trainers.grpo.GRPOStrategy.get_rollout_func" class="level5">
 <h5 class="anchored" data-anchor-id="axolotl.core.trainers.grpo.GRPOStrategy.get_rollout_func">get_rollout_func</h5>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb3"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>core.trainers.grpo.GRPOStrategy.get_rollout_func(rollout_func_fqn)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb4"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a>core.trainers.grpo.GRPOStrategy.get_rollout_func(rollout_func_fqn)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>Returns the rollout function from the given fully qualified name.</p>
 <section id="parameters-1" class="level6 doc-section doc-section-parameters">
 <h6 class="doc-section doc-section-parameters anchored" data-anchor-id="parameters-1">Parameters</h6>
@@ -1160,19 +1169,19 @@ gtag('config', 'G-9KYCVJBNMQ', { 'anonymize_ip': true});
 </section>
 <section id="axolotl.core.trainers.grpo.GRPOStrategy.get_vllm_kwargs" class="level5">
 <h5 class="anchored" data-anchor-id="axolotl.core.trainers.grpo.GRPOStrategy.get_vllm_kwargs">get_vllm_kwargs</h5>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb4"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a>core.trainers.grpo.GRPOStrategy.get_vllm_kwargs(trl, vllm_cfg)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb5"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a>core.trainers.grpo.GRPOStrategy.get_vllm_kwargs(trl, vllm_cfg)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>Map <code>trl.vllm_*</code> and the <code>vllm:</code> block onto TRL’s vLLM training args.</p>
 <p>Unset values are omitted so TRL’s defaults apply (notably colocate’s 0.3 GPU
 memory utilization, which leaves room for training on the shared GPU).</p>
 </section>
 <section id="axolotl.core.trainers.grpo.GRPOStrategy.is_async" class="level5">
 <h5 class="anchored" data-anchor-id="axolotl.core.trainers.grpo.GRPOStrategy.is_async">is_async</h5>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb5"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a>core.trainers.grpo.GRPOStrategy.is_async(cfg)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb6"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a>core.trainers.grpo.GRPOStrategy.is_async(cfg)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p><code>trl.async_prefetch</code> runs on TRL’s AsyncGRPOTrainer.</p>
 </section>
 <section id="axolotl.core.trainers.grpo.GRPOStrategy.set_async_training_args_kwargs" class="level5">
 <h5 class="anchored" data-anchor-id="axolotl.core.trainers.grpo.GRPOStrategy.set_async_training_args_kwargs">set_async_training_args_kwargs</h5>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb6"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a>core.trainers.grpo.GRPOStrategy.set_async_training_args_kwargs(cfg)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb7"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a>core.trainers.grpo.GRPOStrategy.set_async_training_args_kwargs(cfg)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>Map the <code>trl:</code> block onto AxolotlAsyncGRPOConfig (TRL’s AsyncGRPOConfig).</p>
 
 
