@@ -3,9 +3,15 @@
 import pytest
 import torch
 
-from axolotl.kernels.relu2 import apply_relu2, relu2_backward, relu2_forward
+pytest.importorskip("triton", reason="triton required for relu2 kernel tests")
 
-from tests.accelerator import DEVICE_TYPE, gpu_available
+from axolotl.kernels.relu2 import (  # noqa: E402
+    apply_relu2,
+    relu2_backward,
+    relu2_forward,
+)
+
+from tests.accelerator import DEVICE_TYPE, gpu_available  # noqa: E402
 
 
 def _make_layout(base: torch.Tensor, layout: str) -> torch.Tensor:
@@ -40,7 +46,6 @@ def test_relu2_cpu_non_contiguous(layout):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("layout", ["transposed", "chunk", "expanded"])
 def test_relu2_gpu_non_contiguous_forward_and_backward(dtype, layout):
-    pytest.importorskip("triton")
     torch.manual_seed(0)
 
     base = torch.randn(8, 16, device=DEVICE_TYPE, dtype=dtype)
@@ -67,8 +72,6 @@ def test_relu2_gpu_non_contiguous_forward_and_backward(dtype, layout):
 @pytest.mark.skipif(not gpu_available(), reason="GPU required")
 def test_relu2_gpu_transposed_exact_issue_repro():
     """Exact transposed autograd reproducer from issue #4348."""
-    pytest.importorskip("triton")
-
     t = torch.tensor(
         [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], device=DEVICE_TYPE, dtype=torch.float32
     )
@@ -85,8 +88,6 @@ def test_relu2_gpu_transposed_exact_issue_repro():
 @pytest.mark.skipif(not gpu_available(), reason="GPU required")
 @pytest.mark.parametrize("shape", [(0, 16), (4, 0), (0,)])
 def test_relu2_gpu_empty_tensors(shape):
-    pytest.importorskip("triton")
-
     x = torch.empty(shape, device=DEVICE_TYPE, dtype=torch.float32)
     grad = torch.empty(shape, device=DEVICE_TYPE, dtype=torch.float32)
 
@@ -100,8 +101,6 @@ def test_relu2_gpu_empty_tensors(shape):
 @pytest.mark.gpu
 @pytest.mark.skipif(not gpu_available(), reason="GPU required")
 def test_relu2_backward_shape_mismatch_raises():
-    pytest.importorskip("triton")
-
     x = torch.randn(4, 8, device=DEVICE_TYPE)
     grad = torch.randn(8, 4, device=DEVICE_TYPE)
 
