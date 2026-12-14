@@ -10,6 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
+from axolotl.kernels.activation_layout import input_strides, strided_offsets
 from axolotl.kernels.op_registry import register_kernel_op
 
 
@@ -20,6 +21,9 @@ def _swiglu_fwd_kernel(
     out_ptr,
     n_elements,
     block_size: tl.constexpr,
+    SHAPE: tl.constexpr = (),
+    GATE_STRIDES: tl.constexpr = (),
+    UP_STRIDES: tl.constexpr = (),
 ):
     """
     SwiGLU forward kernel. The kernel computes activation in fp32 precision for better
@@ -37,8 +41,12 @@ def _swiglu_fwd_kernel(
     mask = offsets < n_elements
 
     # Load gate in fp32, keep up in original dtype
-    gate = tl.load(gate_ptr + offsets, mask=mask, other=0).to(tl.float32)
-    up = tl.load(up_ptr + offsets, mask=mask, other=0)
+    gate = tl.load(
+        gate_ptr + strided_offsets(offsets, SHAPE, GATE_STRIDES), mask=mask, other=0
+    ).to(tl.float32)
+    up = tl.load(
+        up_ptr + strided_offsets(offsets, SHAPE, UP_STRIDES), mask=mask, other=0
+    )
 
     # Compute activation in fp32 then convert back
     f = gate * tl.sigmoid(gate)
@@ -53,11 +61,18 @@ def _swiglu_bwd_kernel(
     grad_out_ptr,
     gate_ptr,
     up_ptr,
+    h_ptr,
+    grad_gate_ptr,
+    grad_up_ptr,
     n_elements,
     block_size: tl.constexpr,
+    SHAPE: tl.constexpr = (),
+    GRAD_STRIDES: tl.constexpr = (),
+    GATE_STRIDES: tl.constexpr = (),
+    UP_STRIDES: tl.constexpr = (),
 ):
     """
-    SwiGLU backward kernel. Stores gradient results in-place.
+    SwiGLU backward kernel with strided reads and contiguous writes.
 
     Args:
         grad_out_ptr: Pointer to gradient output tensor `[*, hidden_dim]`.
@@ -66,20 +81,21 @@ def _swiglu_bwd_kernel(
         n_elements: Total number of elements in the input tensors.
         block_size: Size of thread blocks for parallel computation.
 
-    Note:
-        After kernel execution, tensors are modified in-place:
-        - `grad_out_ptr` contains forward output (`h`)
-        - `gate_ptr` contains gradient w.r.t gate (`grad_gate`)
-        - `up_ptr` contains gradient w.r.t up (`grad_up`)
     """
     block_idx = tl.program_id(0)
     offsets = block_idx * block_size + tl.arange(0, block_size)
     mask = offsets < n_elements
 
     # Load values - only convert gate to fp32
-    grad_out = tl.load(grad_out_ptr + offsets, mask=mask, other=0)
-    gate = tl.load(gate_ptr + offsets, mask=mask, other=0).to(tl.float32)
-    up = tl.load(up_ptr + offsets, mask=mask, other=0)
+    grad_out = tl.load(
+        grad_out_ptr + strided_offsets(offsets, SHAPE, GRAD_STRIDES), mask=mask, other=0
+    )
+    gate = tl.load(
+        gate_ptr + strided_offsets(offsets, SHAPE, GATE_STRIDES), mask=mask, other=0
+    ).to(tl.float32)
+    up = tl.load(
+        up_ptr + strided_offsets(offsets, SHAPE, UP_STRIDES), mask=mask, other=0
+    )
 
     # Compute SiLU and forward output
     sigmoid_gate = tl.sigmoid(gate)
@@ -96,9 +112,9 @@ def _swiglu_bwd_kernel(
     grad_gate = grad_gate.to(grad_out.dtype)
 
     # Store results with correct gradient ordering
-    tl.store(grad_out_ptr + offsets, h, mask=mask)
-    tl.store(gate_ptr + offsets, grad_gate, mask=mask)  # grad wrt gate
-    tl.store(up_ptr + offsets, grad_up, mask=mask)  # grad wrt up
+    tl.store(h_ptr + offsets, h, mask=mask)
+    tl.store(grad_gate_ptr + offsets, grad_gate, mask=mask)  # grad wrt gate
+    tl.store(grad_up_ptr + offsets, grad_up, mask=mask)  # grad wrt up
 
 
 @register_kernel_op("swiglu_fwd")
@@ -118,8 +134,6 @@ def swiglu_forward(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         raise ValueError(
             f"gate and up must have the same shape, got {gate.shape} and {up.shape}"
         )
-    gate = gate.contiguous()
-    up = up.contiguous()
     n_elements = gate.numel()
     out = torch.empty(gate.shape, dtype=gate.dtype, device=gate.device)
     if n_elements == 0:
@@ -130,6 +144,9 @@ def swiglu_forward(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         gate_ptr=gate,
         up_ptr=up,
         out_ptr=out,
+        SHAPE=gate.shape,
+        GATE_STRIDES=input_strides(gate),
+        UP_STRIDES=input_strides(up),
         n_elements=n_elements,
         block_size=1024,
     )
@@ -168,6 +185,9 @@ def _swiglu_bwd_op(
     grid = lambda meta: (triton.cdiv(n_elements, meta["block_size"]),)  # noqa: E731
     _swiglu_bwd_kernel[grid](
         grad_out_ptr=grad_output,
+        h_ptr=grad_output,
+        grad_gate_ptr=gate,
+        grad_up_ptr=up,
         gate_ptr=gate,
         up_ptr=up,
         n_elements=n_elements,
@@ -191,6 +211,49 @@ def _(grad_output, gate, up):
     return None
 
 
+@register_kernel_op("swiglu_bwd_strided")
+def _swiglu_bwd_strided_op(
+    grad_output: torch.Tensor,
+    gate: torch.Tensor,
+    up: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if not (grad_output.shape == gate.shape == up.shape):
+        raise ValueError("grad_output, gate, and up must have the same shape")
+    h = torch.empty(
+        grad_output.shape, dtype=grad_output.dtype, device=grad_output.device
+    )
+    dg = torch.empty(gate.shape, dtype=gate.dtype, device=gate.device)
+    du = torch.empty(up.shape, dtype=up.dtype, device=up.device)
+    n_elements = gate.numel()
+    if n_elements:
+        grid = lambda meta: (triton.cdiv(n_elements, meta["block_size"]),)  # noqa: E731
+        _swiglu_bwd_kernel[grid](
+            grad_out_ptr=grad_output,
+            gate_ptr=gate,
+            up_ptr=up,
+            h_ptr=h,
+            grad_gate_ptr=dg,
+            grad_up_ptr=du,
+            n_elements=n_elements,
+            SHAPE=gate.shape,
+            GRAD_STRIDES=input_strides(grad_output),
+            GATE_STRIDES=input_strides(gate),
+            UP_STRIDES=input_strides(up),
+            block_size=1024,
+        )
+    return h, dg, du
+
+
+@_swiglu_bwd_strided_op.register_fake
+def _(grad_output, gate, up):
+    if not (grad_output.shape == gate.shape == up.shape):
+        raise ValueError("grad_output, gate, and up must have the same shape")
+    return tuple(
+        torch.empty(t.shape, dtype=t.dtype, device=t.device)
+        for t in (grad_output, gate, up)
+    )
+
+
 def swiglu_backward(
     grad_output: torch.Tensor, gate: torch.Tensor, up: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -209,13 +272,14 @@ def swiglu_backward(
             - Gradient with respect to up-projection (`de`)
 
     Note:
-        Contiguous inputs are modified in-place; non-contiguous inputs are
-        materialized into contiguous buffers first so strided or expanded views
-        are not corrupted.
+        When all inputs are contiguous, they are modified in-place and must not
+        overlap each other. Otherwise, inputs are preserved and results are
+        written to new contiguous buffers.
     """
-    grad_output = grad_output.contiguous()
-    gate = gate.contiguous()
-    up = up.contiguous()
+    if not (
+        grad_output.is_contiguous() and gate.is_contiguous() and up.is_contiguous()
+    ):
+        return _swiglu_bwd_strided_op(grad_output, gate, up)
     # op mutates in place; return the aliases here — op outputs must not alias inputs
     _swiglu_bwd_op(grad_output, gate, up)
     return grad_output, gate, up
