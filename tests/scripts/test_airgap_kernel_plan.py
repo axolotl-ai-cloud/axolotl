@@ -88,6 +88,7 @@ def test_build_target_reads_the_pins(tmp_path):
     assert target.as_json() == {
         "compute_capability": "sm_100",
         "source": "declared",
+        "world_size": None,
         "platform": {
             "arch": "aarch64",
             "cuda": "13.0",
@@ -138,6 +139,17 @@ def test_target_capabilities(gpu, bf16, fp8):
     assert env == {"torch_version": "2.14.0"}
 
 
+@pytest.mark.parametrize(
+    "declared, in_config, expected",
+    [(None, None, 1), (None, 4, 4), (2, None, 2), (2, 4, 2)],
+)
+def test_target_capabilities_world_size(declared, in_config, expected):
+    capabilities, _ = mod.target_capabilities(
+        _target(world_size=declared), "2.14.0", in_config
+    )
+    assert capabilities["n_gpu"] == expected
+
+
 def test_scratch_kernels_cache_restores_the_environment(monkeypatch):
     monkeypatch.setenv("KERNELS_CACHE", "/bundle/hf/hub")
     with mod.scratch_kernels_cache():
@@ -168,6 +180,11 @@ def test_validated_config_normalizes_like_training(tmp_path):
         """
     )
     (tmp_path / "legacy.yml").write_text(base + "flash_attention: true\n")
+    # 3 samples a step only fill groups of 2 generations across 2 ranks
+    (tmp_path / "grpo.yml").write_text(
+        base.replace("micro_batch_size: 1", "micro_batch_size: 3")
+        + "rl: grpo\nworld_size: 2\ntrl:\n  num_generations: 2\n"
+    )
     (tmp_path / "sonic.yml").write_text(
         base
         + "plugins:\n  - axolotl.integrations.kernels.KernelsPlugin\n"
@@ -190,6 +207,17 @@ def test_validated_config_normalizes_like_training(tmp_path):
         for name in ("legacy", "sonic"):
             cfg = mod.validated_config(Path(sys.argv[1]) / f"{{name}}.yml", target, "2.14.0")
             out[name] = [[op.op, op.impl] for op in select_ops(cfg, capability="sm_90")]
+        grpo = Path(sys.argv[1]) / "grpo.yml"
+        for world_size in (None, 2, 1):
+            ranks = mod.Target(
+                arch="x86_64", cuda="13.0", torch="2.14", python="3.14",
+                compute_capability="sm_90", world_size=world_size,
+            )
+            try:
+                mod.validated_config(grpo, ranks, "2.14.0")
+                out[f"grpo-{{world_size}}"] = "valid"
+            except mod.PlanError:
+                out[f"grpo-{{world_size}}"] = "rejected"
         print("OPS=" + json.dumps(out))
         """
     )
@@ -203,6 +231,9 @@ def test_validated_config_normalizes_like_training(tmp_path):
     (line,) = [ln for ln in result.stdout.splitlines() if ln.startswith("OPS=")]
     ops = json.loads(line.removeprefix("OPS="))
     assert ops["legacy"] == [["attention", "flash_attention_2"]]
+    assert ops["grpo-None"] == "valid"
+    assert ops["grpo-2"] == "valid"
+    assert ops["grpo-1"] == "rejected"
     assert ops["sonic"] == [
         ["experts", "sonicmoe"],
         ["expert_gemm_nvfp4", "marlin"],
@@ -381,6 +412,52 @@ def test_build_plan_fails_a_required_kernel():
     assert [entry["repo_id"] for entry in plan["errors"]] == ["org/missing"]
 
 
+def test_required_dependency_of_a_skipped_optional_kernel_is_an_error():
+    from kernels._rust import KernelDependency, KernelVersion
+
+    variant = "torch-stable-abi210-cu130-x86_64-linux"
+    dependency = KernelDependency("org/dep", KernelVersion.Version(1))
+    hub = FakeHub(
+        {"org/parent": {variant: mod.VariantInfo(kernel_depends=[dependency])}}
+    )
+    requests = [
+        KernelRequest(HubKernel("org/dep", version=1), "optional use", None, False),
+        KernelRequest(HubKernel("org/parent", version=1), "config", "experts"),
+    ]
+    plan = mod.build_plan(requests, _target(), hub)
+
+    assert [kernel["repo_id"] for kernel in plan["kernels"]] == ["org/parent"]
+    assert plan["skipped"] == []
+    (error,) = plan["errors"]
+    assert error["repo_id"] == "org/dep"
+    assert error["reason"] == "optional use; dependency of org/parent"
+
+
+def test_required_request_upgrades_an_optional_kernel_and_its_dependencies():
+    from kernels._rust import KernelDependency, KernelVersion
+
+    variant = "torch-stable-abi210-cu130-x86_64-linux"
+    leaf = KernelDependency("org/leaf", KernelVersion.Version(1))
+    middle = KernelDependency("org/middle", KernelVersion.Version(1))
+    hub = FakeHub(
+        {
+            "org/middle": {variant: mod.VariantInfo(kernel_depends=[leaf])},
+            "org/parent": {variant: mod.VariantInfo(kernel_depends=[middle])},
+        }
+    )
+    requests = [
+        KernelRequest(HubKernel("org/middle", version=1), "optional use", None, False),
+        KernelRequest(HubKernel("org/parent", version=1), "config", "experts"),
+    ]
+    plan = mod.build_plan(requests, _target(), hub)
+
+    required = {kernel["repo_id"]: kernel["required"] for kernel in plan["kernels"]}
+    assert required == {"org/middle": True, "org/parent": True}
+    assert plan["skipped"] == []
+    # org/leaf was skipped while only an optional kernel needed it
+    assert [error["repo_id"] for error in plan["errors"]] == ["org/leaf"]
+
+
 def test_plan_command_writes_plan_and_deps(tmp_path, monkeypatch, capsys):
     variant = "torch-stable-abi210-cu130-x86_64-linux"
     hub = FakeHub({"org/name": {variant: mod.VariantInfo(python_depends=["einops"])}})
@@ -398,7 +475,8 @@ def test_plan_command_writes_plan_and_deps(tmp_path, monkeypatch, capsys):
         *("--out", str(tmp_path / "plan.json")),
         *("--deps-out", str(tmp_path / "deps.in")),
     ]
-    monkeypatch.setattr(mod, "base_model_type", lambda cfg: None)
+    discovery = {"model_type": None, "complete": True, "why": None}
+    monkeypatch.setattr(mod, "discover_model", lambda cfg: (None, discovery))
     validated = []
     monkeypatch.setattr(
         mod,
@@ -409,7 +487,14 @@ def test_plan_command_writes_plan_and_deps(tmp_path, monkeypatch, capsys):
     assert mod.main(argv) == 0
     assert validated == [("cfg.yml", "2.14.0")]
     plan = json.loads((tmp_path / "plan.json").read_text())
-    assert list(plan)[:4] == ["schema_version", "config_sha256", "versions", "target"]
+    assert list(plan)[:5] == [
+        "schema_version",
+        "config_sha256",
+        "versions",
+        "model",
+        "target",
+    ]
+    assert plan["model"] == discovery
     assert plan["schema_version"] == 1
     assert (
         plan["config_sha256"] == hashlib.sha256(b"base_model: org/model\n").hexdigest()
@@ -425,6 +510,7 @@ def test_plan_command_writes_plan_and_deps(tmp_path, monkeypatch, capsys):
     assert plan["target"] == {
         "compute_capability": None,
         "source": "deferred",
+        "world_size": None,
         "platform": {
             "arch": "x86_64",
             "cuda": "13.0",
@@ -439,11 +525,46 @@ def test_plan_command_writes_plan_and_deps(tmp_path, monkeypatch, capsys):
     assert (tmp_path / "deps.in").read_text() == "einops\n"
     assert "org/name@main" in capsys.readouterr().err
 
+    discovery.update(complete=False, why="no config.json for org/model")
+    assert mod.main(argv) == 0
+    assert "warning: model facts are incomplete" in capsys.readouterr().err
+    assert mod.main([*argv, "--strict"]) == 1
+    assert "error: model facts are incomplete" in capsys.readouterr().err
+    discovery.update(complete=True, why=None)
+
     hub.repos.clear()
     assert mod.main(argv) == 1
 
 
-def test_check_command(tmp_path, monkeypatch, capsys):
+def test_discover_model_records_what_it_could_not_read(tmp_path, monkeypatch):
+    def write(model_type):
+        (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
+        return {"base_model": str(tmp_path)}
+
+    facts, record = mod.discover_model(write("gpt_oss"))
+    assert record == {"model_type": "gpt_oss", "complete": True, "why": None}
+    assert facts.compatible_flash_implementations
+
+    facts, record = mod.discover_model(write("custom_remote_code"))
+    assert facts == ModelFacts(model_type="custom_remote_code")
+    assert not record["complete"] and "no modeling module" in record["why"]
+
+    (tmp_path / "config.json").unlink()
+    import huggingface_hub
+
+    def unreachable(*args, **kwargs):
+        raise OSError("offline")
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", unreachable)
+    facts, record = mod.discover_model({"base_model": "org/unreachable-model"})
+    assert facts == ModelFacts()
+    assert not record["complete"] and "org/unreachable-model" in record["why"]
+
+    _, record = mod.discover_model({})
+    assert record["why"] == "the config names no base model"
+
+
+def _check_fixture(tmp_path, monkeypatch, *, commit="c0ffee", variant="v"):
     import kernels
 
     config = tmp_path / "config.yaml"
@@ -451,43 +572,92 @@ def test_check_command(tmp_path, monkeypatch, capsys):
     plan = {
         "schema_version": 1,
         "config_sha256": hashlib.sha256(config.read_bytes()).hexdigest(),
+        "versions": mod.package_versions(),
         "kernels": [
-            {"repo_id": "org/ok", "ref": "v2", "variant": "v", "load": {"version": 2}},
             {
-                "repo_id": "org/gone",
-                "ref": "main",
+                "repo_id": "org/ok",
+                "ref": "v2",
+                "commit": "c0ffee",
                 "variant": "v",
-                "load": {"revision": "main"},
-            },
+                "load": {"version": 2},
+            }
         ],
-        "python_depends": ["pytest", "surely-not-installed[cu13]"],
+        "python_depends": ["pytest"],
     }
-    path = tmp_path / "plan.json"
-    path.write_text(json.dumps(plan))
     calls = []
 
     def install_kernel(repo_id, **kwargs):
         calls.append((repo_id, kwargs))
         if repo_id == "org/gone":
             raise FileNotFoundError("Cannot find a local snapshot")
-        return tmp_path / "build" / "v"
+        return tmp_path / "snapshots" / commit / "build" / variant
 
     monkeypatch.setattr(kernels, "install_kernel", install_kernel)
+    path = tmp_path / "plan.json"
+    return plan, path, config, calls
 
-    assert mod.main(["check", str(path)]) == 1
-    assert calls == [
-        ("org/ok", {"local_files_only": True, "version": 2}),
-        ("org/gone", {"local_files_only": True, "revision": "main"}),
-    ]
+
+def test_check_passes_a_bundle_that_matches_the_lock(tmp_path, monkeypatch, capsys):
+    plan, path, config, calls = _check_fixture(tmp_path, monkeypatch)
+    path.write_text(json.dumps(plan))
+
+    assert mod.main(["check", str(path), "--config", str(config)]) == 0
+    assert calls == [("org/ok", {"local_files_only": True, "version": 2})]
     out = capsys.readouterr().out
-    assert "ok   org/ok@v2: v" in out
-    assert "FAIL org/gone@main" in out
-    assert "surely-not-installed[cu13] is not installed" in out
-    assert "pytest" not in out.replace("surely", "")
-    assert "warning" not in out
+    assert "ok   org/ok@v2: v at c0ffee" in out
+    assert "FAIL" not in out and "warn" not in out
 
-    assert mod.main(["check", str(path), "--config", str(config)]) == 1
-    assert "warning" not in capsys.readouterr().out
-    config.write_text("base_model: org/other\n")
-    assert mod.main(["check", str(path), "--config", str(config)]) == 1
-    assert "differs from the config this plan was built for" in capsys.readouterr().out
+
+def test_check_fails_missing_kernels_and_dependencies(tmp_path, monkeypatch, capsys):
+    plan, path, _, calls = _check_fixture(tmp_path, monkeypatch)
+    plan["kernels"].append(
+        {
+            "repo_id": "org/gone",
+            "ref": "main",
+            "commit": "c0ffee",
+            "variant": "v",
+            "load": {"revision": "main"},
+        }
+    )
+    plan["python_depends"].append("surely-not-installed[cu13]")
+    path.write_text(json.dumps(plan))
+
+    for flags in ([], ["--permissive"]):
+        assert mod.main(["check", str(path), *flags]) == 1
+        out = capsys.readouterr().out
+        assert "FAIL org/gone@main" in out
+        assert "surely-not-installed[cu13] is not installed" in out
+    assert calls[1] == ("org/gone", {"local_files_only": True, "revision": "main"})
+
+
+@pytest.mark.parametrize(
+    "drift, message",
+    [
+        ({"commit": "deadbeef"}, "commit deadbeef, planned c0ffee"),
+        ({"variant": "other"}, "variant other, planned v"),
+        ({"versions": {"kernels": "0.0.1"}}, "the plan was built with 0.0.1"),
+        ({"config": "base_model: org/other\n"}, "differs from the config"),
+        ({"schema_version": 2}, "schema_version 2"),
+    ],
+)
+def test_check_enforces_the_lock(tmp_path, monkeypatch, capsys, drift, message):
+    plan, path, config, _ = _check_fixture(
+        tmp_path,
+        monkeypatch,
+        commit=drift.get("commit", "c0ffee"),
+        variant=drift.get("variant", "v"),
+    )
+    plan["versions"].update(drift.get("versions", {}))
+    plan["schema_version"] = drift.get("schema_version", 1)
+    if "config" in drift:
+        config.write_text(drift["config"])
+    path.write_text(json.dumps(plan))
+    argv = ["check", str(path), "--config", str(config)]
+
+    assert mod.main(argv) == 1
+    out = capsys.readouterr().out
+    assert "FAIL" in out and message in out
+
+    assert mod.main([*argv, "--permissive"]) == 0
+    out = capsys.readouterr().out
+    assert "warn" in out and message in out and "FAIL" not in out

@@ -3,8 +3,9 @@
 
     kernel_plan.py plan  --config cfg.yml --kernels auto --arch x86_64 \
         --torch-backend cu130 --python-version 3.14 --requirements pins.txt \
-        [--gpu sm90] --out kernels.plan.json [--deps-out kernel-deps.in]
-    kernel_plan.py check kernels.plan.json [--config cfg.yml]
+        [--gpu sm90] [--world-size 8] [--strict] \
+        --out kernels.plan.json [--deps-out kernel-deps.in]
+    kernel_plan.py check kernels.plan.json [--config cfg.yml] [--permissive]
 
 ``plan`` runs on the online staging host. It picks the kernels the validated
 config needs and, for each one, the build variant of the *target*, which is
@@ -54,11 +55,13 @@ class Target:
     python: str
     tvm_ffi: str | None = None
     compute_capability: str | None = None
+    world_size: int | None = None
 
     def as_json(self) -> dict:
         return {
             "compute_capability": self.compute_capability,
             "source": "declared" if self.compute_capability else "deferred",
+            "world_size": self.world_size,
             "platform": {
                 "arch": self.arch,
                 "cuda": self.cuda,
@@ -103,6 +106,7 @@ def build_target(
     python_version: str,
     pins: dict[str, str],
     gpu: str | None,
+    world_size: int | None = None,
 ) -> Target:
     from axolotl.utils.hub_kernels import parse_target_gpu
 
@@ -120,15 +124,19 @@ def build_target(
         python=_minor(python_version),
         tvm_ffi=_minor(tvm_ffi) if tvm_ffi else None,
         compute_capability=compute_capability,
+        world_size=world_size,
     )
 
 
-def target_capabilities(target: Target, torch_version: str) -> tuple[dict, dict]:
+def target_capabilities(
+    target: Target, torch_version: str, config_world_size: int | None = None
+) -> tuple[dict, dict]:
     """``validate_config`` capabilities for the declared target, in the shape
     ``axolotl.cli.config.gpu_capabilities`` probes on a GPU host.
 
     An undeclared GPU is assumed to support every precision, so validation does
-    not reject a config for hardware nobody named.
+    not reject a config for hardware nobody named. The rank count is the declared
+    world size, else the config's ``world_size``, else one.
     """
     from axolotl.utils.hub_kernels import capability_tuple
 
@@ -137,7 +145,7 @@ def target_capabilities(target: Target, torch_version: str) -> tuple[dict, dict]
         "bf16": known is None or known >= (8, 0),
         "fp8": known is None or known >= (9, 0),
         "tf32": known is None or known >= (8, 0),
-        "n_gpu": 1,
+        "n_gpu": int(target.world_size or config_world_size or 1),
         "compute_capability": target.compute_capability,
     }
     return capabilities, {"torch_version": torch_version}
@@ -167,7 +175,9 @@ def validated_config(path: Path, target: Target, torch_version: str) -> dict:
 
     cfg = DictDefault(yaml.safe_load(path.read_text()) or {})
     cfg.axolotl_config_path = str(path)
-    capabilities, env_capabilities = target_capabilities(target, torch_version)
+    capabilities, env_capabilities = target_capabilities(
+        target, torch_version, cfg.get("world_size")
+    )
     try:
         with scratch_kernels_cache():
             prepare_plugins(cfg)
@@ -332,19 +342,38 @@ def select_requests(selectors: list[str], cfg, model, compute_capability):
 
 
 def build_plan(requests, target: Target, hub) -> dict:
+    """Resolve each request and its kernel dependencies for ``target``.
+
+    A repo and ref can be reached more than once: as an optional kernel and again
+    as the dependency of a required one. It is resolved once, and a later
+    required request upgrades the first result and everything below it.
+    """
     kernels: list[dict] = []
     skipped: list[dict] = []
     errors: list[dict] = []
+    resolved: dict[tuple[str, str], dict] = {}
     queue = list(requests)
-    seen = set()
     while queue:
         request = queue.pop(0)
         kernel = request.kernel
-        if (kernel.repo_id, kernel.ref) in seen:
+        key = (kernel.repo_id, kernel.ref)
+        state = resolved.get(key)
+        if state is not None:
+            if request.required and not state["required"]:
+                state["required"] = True
+                entry = state["entry"]
+                entry["reason"] = f"{entry['reason']}; {request.reason}"
+                if state["rejected"]:
+                    skipped.remove(entry)
+                    errors.append(entry)
+                else:
+                    entry["required"] = True
+                    queue += [
+                        _dependency_request(dep, request) for dep in state["depends"]
+                    ]
             continue
-        seen.add((kernel.repo_id, kernel.ref))
 
-        def reject(why, request=request):
+        def reject(why, request=request, key=key):
             entry = {
                 "repo_id": request.kernel.repo_id,
                 "ref": request.kernel.ref,
@@ -353,6 +382,12 @@ def build_plan(requests, target: Target, hub) -> dict:
                 "why": why,
             }
             (errors if request.required else skipped).append(entry)
+            resolved[key] = {
+                "required": request.required,
+                "rejected": True,
+                "entry": entry,
+                "depends": [],
+            }
 
         try:
             commit = hub.commit(kernel)
@@ -371,20 +406,25 @@ def build_plan(requests, target: Target, hub) -> dict:
                 f"{', '.join(info.archs or [])}, not {target.compute_capability}"
             )
             continue
-        kernels.append(
-            {
-                "repo_id": kernel.repo_id,
-                "ref": kernel.ref,
-                "commit": commit,
-                "variant": variant,
-                "include": f"build/{variant}/*",
-                "load": kernel.load_kwargs,
-                "op": request.op,
-                "required": request.required,
-                "reason": request.reason,
-                "python_depends": pip_requirements(info.python_depends, target),
-            }
-        )
+        entry = {
+            "repo_id": kernel.repo_id,
+            "ref": kernel.ref,
+            "commit": commit,
+            "variant": variant,
+            "include": f"build/{variant}/*",
+            "load": kernel.load_kwargs,
+            "op": request.op,
+            "required": request.required,
+            "reason": request.reason,
+            "python_depends": pip_requirements(info.python_depends, target),
+        }
+        kernels.append(entry)
+        resolved[key] = {
+            "required": request.required,
+            "rejected": False,
+            "entry": entry,
+            "depends": list(info.kernel_depends),
+        }
         queue += [_dependency_request(dep, request) for dep in info.kernel_depends]
 
     return {
@@ -398,11 +438,11 @@ def build_plan(requests, target: Target, hub) -> dict:
     }
 
 
-def base_model_type(cfg) -> str | None:
-    """The base model's ``model_type``; fetched from the Hub for a repo id."""
+def base_model_type(cfg) -> tuple[str | None, str | None]:
+    """The base model's ``model_type`` and, when it is unknown, why."""
     name = cfg.get("base_model_config") or cfg.get("base_model")
     if not name:
-        return None
+        return None, "the config names no base model"
     try:
         local = Path(name) / "config.json"
         if local.is_file():
@@ -413,10 +453,35 @@ def base_model_type(cfg) -> str | None:
             path = hf_hub_download(
                 name, "config.json", revision=cfg.get("revision_of_model")
             )
-        return json.loads(Path(path).read_text()).get("model_type")
+        model_type = json.loads(Path(path).read_text()).get("model_type")
     except Exception as err:  # noqa: BLE001
-        print(f"warning: no model_type for {name}: {err}", file=sys.stderr)
-        return None
+        return None, f"no config.json for {name}: {type(err).__name__}: {err}"
+    if not model_type:
+        return None, f"{name}'s config.json has no model_type"
+    return model_type, None
+
+
+def discover_model(cfg) -> tuple[Any, dict]:
+    """The model facts selection uses, and a record of how complete they are.
+
+    Without them a model-declared flash kernel or a causal conv kernel can be
+    missing from the plan, so the plan says when discovery fell short.
+    """
+    import importlib.util
+
+    from axolotl.utils.hub_kernels import model_facts
+
+    model_type, why = base_model_type(cfg)
+    if model_type is not None:
+        module = f"transformers.models.{model_type}.modeling_{model_type}"
+        try:
+            found = importlib.util.find_spec(module) is not None
+        except ImportError:
+            found = False
+        if not found:
+            why = f"transformers has no modeling module for model_type {model_type!r}"
+    record = {"model_type": model_type, "complete": why is None, "why": why}
+    return model_facts(model_type), record
 
 
 def config_sha256(path: Path) -> str:
@@ -434,8 +499,6 @@ def package_versions() -> dict[str, str | None]:
 
 
 def cmd_plan(args) -> int:
-    from axolotl.utils.hub_kernels import model_facts
-
     config = Path(args.config)
     pins = read_pins(Path(args.requirements))
     target = build_target(
@@ -444,6 +507,7 @@ def cmd_plan(args) -> int:
         python_version=args.python_version,
         pins=pins,
         gpu=args.gpu,
+        world_size=args.world_size,
     )
     selectors = args.kernels.replace(",", " ").split()
     if "all" in selectors and target.compute_capability is None:
@@ -454,16 +518,19 @@ def cmd_plan(args) -> int:
         )
     cfg: Any = {}
     model = None
+    discovery = None
     if "auto" in selectors:
         cfg = validated_config(config, target, pins["torch"])
-        model = model_facts(base_model_type(cfg))
+        model, discovery = discover_model(cfg)
     requests = select_requests(selectors, cfg, model, target.compute_capability)
     plan = {
         "schema_version": SCHEMA_VERSION,
         "config_sha256": config_sha256(config),
         "versions": package_versions(),
+        "model": discovery,
         **build_plan(requests, target, Hub()),
     }
+    incomplete = None if discovery is None or discovery["complete"] else discovery
 
     Path(args.out).write_text(json.dumps(plan, indent=2) + "\n")
     if args.deps_out:
@@ -488,38 +555,74 @@ def cmd_plan(args) -> int:
             f"{entry['why']}",
             file=sys.stderr,
         )
-    return 1 if plan["errors"] else 0
+    if incomplete is not None:
+        print(
+            f"{'error' if args.strict else 'warning'}: model facts are incomplete, "
+            f"so model-specific kernels may be missing: {incomplete['why']}",
+            file=sys.stderr,
+        )
+    return 1 if plan["errors"] or (incomplete is not None and args.strict) else 0
 
 
 def cmd_check(args) -> int:
+    """Resolve every planned kernel offline and compare it with the lock.
+
+    A difference from the lock (commit, variant, package version) fails unless
+    ``--permissive`` asks only whether each kernel is available.
+    """
     from kernels import install_kernel
 
     plan = json.loads(Path(args.plan).read_text())
+    failures = 0
+
+    def differs(message: str) -> None:
+        nonlocal failures
+        if args.permissive:
+            print(f"warn {message}")
+        else:
+            failures += 1
+            print(f"FAIL {message}")
+
     if plan.get("schema_version") != SCHEMA_VERSION:
-        print(
-            f"warning: plan schema_version {plan.get('schema_version')!r}, "
+        differs(
+            f"plan schema_version {plan.get('schema_version')!r}, "
             f"this script reads {SCHEMA_VERSION}"
         )
     if args.config and config_sha256(Path(args.config)) != plan.get("config_sha256"):
-        print(
-            f"warning: {args.config} differs from the config this plan was built "
-            "for; the kernels it needs may have changed"
+        differs(
+            f"{args.config} differs from the config this plan was built for; "
+            "the kernels it needs may have changed"
         )
-    failures = 0
+    installed = package_versions()
+    for name, planned in (plan.get("versions") or {}).items():
+        if planned is not None and installed.get(name) != planned:
+            differs(
+                f"{name} is {installed.get(name)}, the plan was built with {planned}"
+            )
+
     for kernel in plan["kernels"]:
         label = f"{kernel['repo_id']}@{kernel['ref']}"
         try:
-            path = install_kernel(
-                kernel["repo_id"], local_files_only=True, **kernel["load"]
+            path = Path(
+                install_kernel(
+                    kernel["repo_id"], local_files_only=True, **kernel["load"]
+                )
             )
         except Exception as err:  # noqa: BLE001
             failures += 1
             print(f"FAIL {label}: {type(err).__name__}: {err}")
             continue
-        if Path(path).name != kernel["variant"]:
-            print(f"ok   {label}: {Path(path).name} (planned {kernel['variant']})")
+        # <cache>/snapshots/<commit>/build/<variant>
+        commit = path.parent.parent.name
+        problems = []
+        if path.name != kernel["variant"]:
+            problems.append(f"variant {path.name}, planned {kernel['variant']}")
+        if kernel.get("commit") and commit != kernel["commit"]:
+            problems.append(f"commit {commit}, planned {kernel['commit']}")
+        if problems:
+            differs(f"{label}: {'; '.join(problems)}")
         else:
-            print(f"ok   {label}: {kernel['variant']}")
+            print(f"ok   {label}: {kernel['variant']} at {commit[:12]}")
     for requirement in plan.get("python_depends", []):
         name = re.split(r"[\[<>=!~ ]", requirement, maxsplit=1)[0]
         try:
@@ -542,13 +645,28 @@ def main(argv: list[str] | None = None) -> int:
     plan.add_argument("--python-version", required=True)
     plan.add_argument("--requirements", required=True)
     plan.add_argument("--gpu")
+    plan.add_argument(
+        "--world-size",
+        type=int,
+        help="training ranks on the target (default: the config's world_size, else 1)",
+    )
+    plan.add_argument(
+        "--strict",
+        action="store_true",
+        help="fail when the base model's kernel facts cannot be read",
+    )
     plan.add_argument("--out", required=True)
     plan.add_argument("--deps-out")
     plan.set_defaults(func=cmd_plan)
 
     check = commands.add_parser("check", help="resolve planned kernels offline")
     check.add_argument("plan")
-    check.add_argument("--config", help="warn when it differs from the planned one")
+    check.add_argument("--config", help="compare its hash with the planned config's")
+    check.add_argument(
+        "--permissive",
+        action="store_true",
+        help="only require each kernel to resolve; report lock differences as warnings",
+    )
     check.set_defaults(func=cmd_check)
 
     args = parser.parse_args(argv)

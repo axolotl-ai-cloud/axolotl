@@ -58,7 +58,7 @@ BUNDLE=$HOME/axolotl-airgap AXOLOTL_REF=$AXOLOTL_REF TARGET_ARCH=x86_64 TARGET_G
 scripts/airgap/build_bundle.sh kernel_plan hf_cache manifest archive   # rerun a subset
 ```
 
-`KERNELS` defaults to `auto`, and `TARGET_GPU` takes `ampere`, `ada`, `hopper`, `blackwell`, `smNN` or a compute capability such as `9.0`. `EXTRAS` defaults to `fla,ringmaster,ray,deepspeed` (`ringmaster,ray` for an aarch64 target); set `PREPROCESS=0` to skip tokenizing on staging and `SPLIT_SIZE=4000M` to split the archive. When the staging and target architectures differ, the script downloads the wheels but leaves the DeepSpeed build to you, as described in [Build DeepSpeed](#sec-wheelhouse-deepspeed).
+`KERNELS` defaults to `auto`, and `TARGET_GPU` takes `ampere`, `ada`, `hopper`, `blackwell`, `smNN` or a compute capability such as `9.0`. Set `TARGET_WORLD_SIZE` to the number of training ranks when the config does not set `world_size`. `EXTRAS` defaults to `fla,ringmaster,ray,deepspeed` (`ringmaster,ray` for an aarch64 target); set `PREPROCESS=0` to skip tokenizing on staging and `SPLIT_SIZE=4000M` to split the archive. When the staging and target architectures differ, the script downloads the wheels but leaves the DeepSpeed build to you, as described in [Build DeepSpeed](#sec-wheelhouse-deepspeed).
 
 The same work, condensed to one command per step. Each one is explained in full in the sections that follow, which is where to go when a step fails or your target differs from the worked example:
 
@@ -162,7 +162,9 @@ The staging script's `kernel_plan` step works this out with `scripts/airgap/kern
 | `fa2`, `fa3`, `fa4` | `flash_attention_2`, `kernels-community/flash-attn3`, `flash_attention_4` |
 | `<org>/<name>[@<ref>]` | That repo, at a branch, tag or commit; without a ref, the version transformers uses for an attention kernel |
 
-`auto` validates the config the way `axolotl train` does, against the declared target instead of the staging host's GPU, so legacy flags, `expert_backend` and the defaults a plugin sets are already applied. A config that does not validate for the target stops the script. It then reads the base model's `model_type` and maps each kernel op the config uses to its repos:
+A named kernel is an extra download. It does not change what the code loads: `kernels-community/sonic-moe@other-branch` puts that branch in the bundle, and training still loads `ep-support`. Keep `auto` in the list so the refs the runtime asks for are bundled too. To load a different attention kernel, set `attn_implementation` in the config, which `auto` then follows.
+
+`auto` validates the config the way `axolotl train` does, against the declared target instead of the staging host's GPU, so legacy flags, `expert_backend` and the defaults a plugin sets are already applied. A config that does not validate for the target stops the script. Checks that depend on the number of ranks use `TARGET_WORLD_SIZE`, then the config's `world_size`, then one. It then reads the base model's `model_type` and maps each kernel op the config uses to its repos:
 
 | Op | Config | Kernels |
 |---|---|---|
@@ -181,6 +183,11 @@ The staging script's `kernel_plan` step works this out with `scripts/airgap/kern
 - `target`: the declared `compute_capability` (`sm_90` form, or `null` with `source: deferred`) and the `platform` (arch, CUDA, torch, Python, tvm-ffi) the variants were resolved for.
 - `kernels`: one entry per repo and ref with its `op`, whether it is `required`, the `commit` the ref pointed to and the `variant` to download.
 - `config_sha256` and `versions` (axolotl, transformers, trl, kernels, huggingface_hub) of the staging environment.
+- `model`: the base model's `model_type` and whether its kernel facts could be read. When the model's `config.json` cannot be fetched, or transformers has no modeling module for the type, a model-declared flash kernel or a causal-conv kernel can be missing from the plan. The script warns, and `KERNEL_PLAN_STRICT=1` makes that an error.
+
+Each kernel is downloaded at the commit in the plan, and the script writes the `refs/<ref>` entry that maps the version or branch to that commit, so a branch that moves after planning does not change the bundle.
+
+A kernel's Python dependencies are added to the resolve, which can move other pins. The script resolves and plans again until a plan asks for the dependencies the pins were resolved with, and rebuilds the staging environment when torch, tvm-ffi or a library holding the kernel tables changed. To hold a dependency such as `nvidia-cutlass-dsl` at a version, list it in a pip constraints file and pass `CONSTRAINTS=/path/to/constraints.txt`. A constraint that cannot be met fails the resolve.
 
 Validation can itself fetch a kernel for the staging host's own GPU. The planner points `KERNELS_CACHE` at a scratch directory for that step, so only planned variants reach the bundle.
 
@@ -773,7 +780,7 @@ HF_HUB_OFFLINE=1 HF_HOME=$BUNDLE/hf HF_HUB_CACHE=$BUNDLE/hf/hub \
   python $BUNDLE/axolotl/scripts/airgap/kernel_plan.py check $BUNDLE/kernels.plan.json --config config.yaml
 ```
 
-Expect torch `2.14.0+cu130`, CUDA `13.0`, `True` and your GPU's compute capability, such as `(8, 0)` for A100 or `(9, 0)` for H100. `get_kernel` should return without error, and `kernel_plan.py check` should print `ok` for each kernel with the variant it resolved on this machine. With `--config` it also warns when the config was edited after the bundle was built, since the kernels it needs may have changed. If `torch.cuda.is_available()` is `False`, check the driver (R580 or newer).
+Expect torch `2.14.0+cu130`, CUDA `13.0`, `True` and your GPU's compute capability, such as `(8, 0)` for A100 or `(9, 0)` for H100. `get_kernel` should return without error, and `kernel_plan.py check` should print `ok` for each kernel with the variant and commit it resolved on this machine. It fails when a kernel resolves to a different commit or variant than the plan, when an installed package version differs from the one the plan was built with, or, with `--config`, when the config was edited after the bundle was built. `--permissive` reports those differences as warnings and only requires each kernel to resolve. If `torch.cuda.is_available()` is `False`, check the driver (R580 or newer).
 
 This whole target sequence (uv from the tarball, Python 3.14.4 from the file mirror, the venv, `uv pip sync --offline` of all 257 base pins and the Axolotl wheel, `uv pip check`) was run end to end on x86_64 with `UV_OFFLINE=1` set for every command. aarch64 was not tested.
 

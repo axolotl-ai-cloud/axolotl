@@ -281,13 +281,34 @@ def test_grpo_tree_attention_by_gpu(capability, op, expected):
     assert not any(request.required for request in requests)
 
 
-def test_trl_tree_attention_matches_trl():
+@pytest.mark.parametrize("capability", ["sm_90", "sm_100", "sm_120"])
+def test_trl_loads_the_planned_tree_attention_kernel(monkeypatch, capability):
+    """The plan's TRL pins are a copy; run TRL's loader to prove they agree."""
     trainer = pytest.importorskip("trl.trainer.async_grpo_trainer")
     import inspect
 
-    source = inspect.getsource(trainer._flash_attn)
-    for kernel in (TRL_TREE_ATTENTION, TRL_TREE_ATTENTION_SM100):
-        assert f'"{kernel.repo_id}", version={kernel.version}' in source
+    import kernels
+    import torch
+
+    loader = inspect.unwrap(trainer._flash_attn)
+    if loader.__module__ != trainer.__name__:
+        pytest.skip("TRL's kernel loader is patched in this process")
+    calls = []
+    monkeypatch.setattr(
+        kernels, "get_kernel", lambda repo_id, **kw: calls.append((repo_id, kw))
+    )
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda *args: hub_kernels.capability_tuple(capability),
+    )
+    loader()
+
+    (op,) = select_ops({"rl": "grpo"}, capability=capability)
+    planned = op_artifacts(op, capability=capability)[0].kernel
+    assert calls == [(planned.repo_id, planned.load_kwargs)]
 
 
 @pytest.mark.parametrize(

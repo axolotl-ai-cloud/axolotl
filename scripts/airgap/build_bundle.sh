@@ -22,6 +22,10 @@
 #                   none; fa2 fa3 fa4; or org/name[@ref]. Combine freely.
 #   TARGET_GPU      smNN, a compute capability, or ampere|ada|hopper|blackwell (unset: any)
 #                   picks GPU-specific kernels and drops builds the GPU cannot run
+#   TARGET_WORLD_SIZE  training ranks on the target (the config's world_size, else 1)
+#   KERNEL_PLAN_STRICT 1 fails the plan when the base model's kernel facts are unknown (0)
+#   CONSTRAINTS     pip constraints file for the resolve, e.g. to hold a kernel's
+#                   Python dependencies at known versions (none)
 #   EXTRAS          comma separated pyproject extras   (fla,ringmaster,ray,deepspeed; aarch64: ringmaster,ray)
 #                   deepspeed is sdist-only and is built here with DS_BUILD_OPS=0
 #   PREPROCESS      1 tokenizes the dataset on staging (1)
@@ -37,6 +41,9 @@ TARGET_ARCH=${TARGET_ARCH:-$(uname -m)}
 TORCH_BACKEND=${TORCH_BACKEND:-cu130}
 KERNELS=${KERNELS:-auto}
 TARGET_GPU=${TARGET_GPU:-}
+TARGET_WORLD_SIZE=${TARGET_WORLD_SIZE:-}
+KERNEL_PLAN_STRICT=${KERNEL_PLAN_STRICT:-0}
+CONSTRAINTS=${CONSTRAINTS:-}
 if [ "${TARGET_ARCH:-$(uname -m)}" = aarch64 ]; then EXTRAS=${EXTRAS-ringmaster,ray}; else EXTRAS=${EXTRAS-fla,ringmaster,ray,deepspeed}; fi
 PREPROCESS=${PREPROCESS:-1}
 SPLIT_SIZE=${SPLIT_SIZE:-}
@@ -102,6 +109,10 @@ step_resolve() {
   local inputs=(pyproject.toml)
   # written by the kernel_plan step, which then resolves again
   [ ! -s "$BUNDLE/kernel-deps.in" ] || inputs+=("$BUNDLE/kernel-deps.in")
+  if [ -n "$CONSTRAINTS" ]; then
+    [ -f "$CONSTRAINTS" ] || die "CONSTRAINTS not found: $CONSTRAINTS"
+    extra+=(--constraint "$(cd "$(dirname "$CONSTRAINTS")" && pwd)/$(basename "$CONSTRAINTS")")
+  fi
   (cd "$BUNDLE/axolotl" && uv pip compile "${inputs[@]}" "${extra[@]}" \
       --python-version "$PY_MINOR" \
       --python-platform "$TARGET_ARCH-manylinux_2_28" \
@@ -175,31 +186,56 @@ write_config() {
   echo 'dataset_prepared_path: /opt/axolotl/bundle/prepared' >> "$BUNDLE/config.yaml"
 }
 
-step_kernel_plan() {
-  log "plan Hub kernels ($KERNELS) for ${TARGET_GPU:-any GPU}"
-  local py="$STAGING_VENV/bin/python"
-  [ -x "$py" ] || die "run the staging_env step first"
-  # plan from the config that ships, so its hash in the plan matches on the target
-  write_config
-  local gpu=()
-  [ -z "$TARGET_GPU" ] || gpu=(--gpu "$TARGET_GPU")
-  "$py" "$BUNDLE/axolotl/scripts/airgap/kernel_plan.py" plan \
+run_kernel_plan() {
+  local args=()
+  [ -z "$TARGET_GPU" ] || args+=(--gpu "$TARGET_GPU")
+  [ -z "$TARGET_WORLD_SIZE" ] || args+=(--world-size "$TARGET_WORLD_SIZE")
+  [ "$KERNEL_PLAN_STRICT" != 1 ] || args+=(--strict)
+  "$STAGING_VENV/bin/python" "$BUNDLE/axolotl/scripts/airgap/kernel_plan.py" plan \
     --config "$BUNDLE/config.yaml" --kernels "$KERNELS" --arch "$TARGET_ARCH" \
     --torch-backend "$TORCH_BACKEND" --python-version "$PY_MINOR" \
-    --requirements "$BUNDLE/requirements.target.txt" ${gpu[@]+"${gpu[@]}"} \
+    --requirements "$BUNDLE/requirements.target.txt" ${args[@]+"${args[@]}"} \
     --out "$BUNDLE/kernels.plan.json" --deps-out "$BUNDLE/kernel-deps.in"
+}
 
-  [ -s "$BUNDLE/kernel-deps.in" ] || return 0
+# The pins the planner reads its kernel tables and variant rules from.
+planner_pins() {
+  grep -E -i '^(torch|transformers|trl|kernels|huggingface[-_]hub|apache[-_]tvm[-_]ffi)==' "$1" | sort
+}
+
+step_kernel_plan() {
+  log "plan Hub kernels ($KERNELS) for ${TARGET_GPU:-any GPU}"
+  [ -x "$STAGING_VENV/bin/python" ] || die "run the staging_env step first"
+  # plan from the config that ships, so its hash in the plan matches on the target
+  write_config
+  local deps="$BUNDLE/kernel-deps.in" old_deps="$BUNDLE/kernel-deps.before"
   local before="$BUNDLE/requirements.before-kernels.txt" added="$BUNDLE/requirements.kernel-deps.txt"
-  cp "$BUNDLE/requirements.target.txt" "$before"
-  step_resolve
-  comm -13 <(sort "$before") <(sort "$BUNDLE/requirements.target.txt") > "$added"
-  if [ -s "$added" ]; then
-    log "kernel dependencies add pins"
-    cat "$added"
-    download_wheels "$added"
-  fi
-  rm -f "$before" "$added"
+  local round
+  # A kernel's Python dependencies change the pins, and the pins (torch, tvm-ffi,
+  # the libraries holding the kernel tables) decide the plan. Repeat until a plan
+  # asks for the dependencies the pins were resolved with.
+  for round in 1 2 3 4; do
+    if [ -f "$deps" ]; then cp "$deps" "$old_deps"; else : > "$old_deps"; fi
+    run_kernel_plan
+    if cmp -s "$deps" "$old_deps"; then
+      rm -f "$old_deps"
+      return 0
+    fi
+    log "kernel dependencies changed (round $round); resolving again"
+    cat "$deps"
+    cp "$BUNDLE/requirements.target.txt" "$before"
+    step_resolve
+    comm -13 <(sort "$before") <(sort "$BUNDLE/requirements.target.txt") \
+      | { grep -v -E -i "$NOWHEEL_RE" || true; } > "$added"
+    [ ! -s "$added" ] || download_wheels "$added"
+    if ! cmp -s <(planner_pins "$before") <(planner_pins "$BUNDLE/requirements.target.txt"); then
+      log "planner inputs changed; rebuilding the staging environment"
+      step_staging_env
+    fi
+    rm -f "$before" "$added"
+  done
+  rm -f "$old_deps"
+  die "the kernel plan and its Python dependencies did not settle after $round rounds"
 }
 
 step_hf_cache() {
@@ -213,13 +249,19 @@ step_hf_cache() {
   local d; for d in $datasets; do "$hf" download "$d" --repo-type dataset; done
 
   [ -f "$BUNDLE/kernels.plan.json" ] || die "run the kernel_plan step first"
-  local repo ref include
-  # by ref name: offline, kernels maps a version or branch to a commit through refs/<ref>
-  while IFS=$'\t' read -r repo ref include; do
-    "$hf" download "$repo" --repo-type kernel --revision "$ref" --include "$include"
+  local repo ref commit include refs
+  while IFS=$'\t' read -r repo ref commit include; do
+    # the planned commit, not wherever the branch points by now
+    "$hf" download "$repo" --repo-type kernel --revision "$commit" --include "$include"
+    # offline, kernels maps a version or branch to a commit through refs/<ref>
+    if [ "$ref" != "$commit" ]; then
+      refs="$HF_HOME/hub/kernels--${repo//\//--}/refs"
+      mkdir -p "$(dirname "$refs/$ref")"
+      printf '%s' "$commit" > "$refs/$ref"
+    fi
   done < <("$STAGING_VENV/bin/python" -c 'import json, sys
 for k in json.load(open(sys.argv[1]))["kernels"]:
-    print(k["repo_id"], k["ref"], k["include"], sep="\t")' "$BUNDLE/kernels.plan.json")
+    print(k["repo_id"], k["ref"], k["commit"], k["include"], sep="\t")' "$BUNDLE/kernels.plan.json")
   ls "$HF_HOME/hub"
 }
 
@@ -247,6 +289,7 @@ step_manifest() {
     echo "extras:         $EXTRAS"
     echo "kernels:        $KERNELS"
     echo "target_gpu:     ${TARGET_GPU:-any}"
+    echo "target_world:   ${TARGET_WORLD_SIZE:-from config}"
     echo "wheel_count:    $(find wheelhouse -name '*.whl' | wc -l)"
     echo "hf_refs:"
     find hf/hub -path '*/refs/*' -type f | sort | while read -r r; do
