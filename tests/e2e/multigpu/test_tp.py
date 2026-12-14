@@ -111,6 +111,8 @@ class TestTensorParallel:
         assert len(ref_loss) == 10
         assert all(0 < loss < 5.0 for loss in ref_loss)
         assert tp_loss == pytest.approx(ref_loss, rel=loss_rel)
+        ref_grad_norm = _scalars(runs["single"], "train/grad_norm")
+        assert len(ref_grad_norm) == 10
         assert _scalars(runs["tp"], "train/grad_norm") == pytest.approx(
-            _scalars(runs["single"], "train/grad_norm"), rel=grad_norm_rel
+            ref_grad_norm, rel=grad_norm_rel
         )
