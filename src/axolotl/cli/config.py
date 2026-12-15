@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 import requests
 import torch
 import yaml
-from transformers.utils import is_torch_bf16_gpu_available, is_torch_tf32_available
+from transformers.utils import is_torch_tf32_available
 
 from axolotl.telemetry.errors import send_errors
 from axolotl.telemetry.manager import TelemetryManager
@@ -23,6 +23,7 @@ from axolotl.utils.config import (
 )
 from axolotl.utils.dict import DictDefault
 from axolotl.utils.distributed import log_mesh_spelling, resolve_cfg_mesh
+from axolotl.utils.environment import is_bf16_natively_supported
 from axolotl.utils.forkserver import preload_forkserver_modules
 from axolotl.utils.logging import get_logger
 from axolotl.utils.mlflow_ import setup_mlflow_env_vars
@@ -380,7 +381,7 @@ def gpu_capabilities() -> tuple[dict, dict]:
         gpu_version = None
 
     capabilities = {
-        "bf16": is_torch_bf16_gpu_available(),
+        "bf16": is_bf16_natively_supported(),
         "fp8": compute_supports_fp8(),
         "tf32": is_torch_tf32_available(),
         "n_gpu": int(os.environ.get("WORLD_SIZE", 1)),

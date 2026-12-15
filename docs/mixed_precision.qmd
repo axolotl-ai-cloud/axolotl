@@ -26,7 +26,11 @@ FP16 is the traditional half-precision format, supported on older GPUs but can b
 
 ```{.yaml}
 fp16: true
+# full fine-tunes: keep FP32 master weights
+float32: true
 ```
+
+A full fine-tune needs `float32: true` with `fp16: true`: with FP16 weights the gradient scaler fails with `Attempting to unscale FP16 gradients`. LoRA and QLoRA adapters work with `fp16: true` alone.
 
 ### FP16 Considerations {#sec-fp16-considerations}
 
@@ -45,6 +49,8 @@ BF16 (Brain Float 16) offers better numerical stability than FP16 and is the rec
 
 ```{.yaml}
 # Automatic BF16 detection (recommended)
+# BF16 only on GPUs with native support (Ampere or newer); Turing/Volta (e.g. T4)
+# fall back to FP16, and full fine-tunes also get `float32: true`
 bf16: auto
 
 # Or explicitly enable

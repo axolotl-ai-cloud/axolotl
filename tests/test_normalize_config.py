@@ -6,6 +6,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
+
 from axolotl.utils.config import (
     MULTIMODAL_AUTO_MODEL_MAPPING,
     normalize_cfg_datasets,
@@ -382,7 +384,7 @@ class NormalizeConfigTestCase(unittest.TestCase):
         assert cfg.datasets[0].chat_template == "gemma"
         assert cfg.datasets[1].chat_template == "chatml"
 
-    @patch("axolotl.utils.config.is_torch_bf16_gpu_available")
+    @patch("axolotl.utils.config.is_bf16_natively_supported")
     def test_bf16_auto_setter_available(self, mock_bf16_avail):
         cfg = self._get_base_cfg()
         cfg.bf16 = "auto"
@@ -393,7 +395,7 @@ class NormalizeConfigTestCase(unittest.TestCase):
         self.assertTrue(cfg.bf16)
         self.assertFalse(cfg.fp16)
 
-    @patch("axolotl.utils.config.is_torch_bf16_gpu_available")
+    @patch("axolotl.utils.config.is_bf16_natively_supported")
     def test_bf16_auto_setter_not_available(self, mock_bf16_avail):
         cfg = self._get_base_cfg()
         cfg.bf16 = "auto"
@@ -404,8 +406,26 @@ class NormalizeConfigTestCase(unittest.TestCase):
 
         self.assertFalse(cfg.bf16)
         self.assertTrue(cfg.fp16)
+        # full fine-tune: fp16 AMP needs FP32 master weights
+        self.assertTrue(cfg.float32)
+        self.assertEqual(cfg.torch_dtype, torch.float32)
 
-    @patch("axolotl.utils.config.is_torch_bf16_gpu_available")
+    @patch("axolotl.utils.config.is_bf16_natively_supported")
+    def test_bf16_auto_setter_not_available_adapter(self, mock_bf16_avail):
+        cfg = self._get_base_cfg()
+        cfg.bf16 = "auto"
+        cfg.fp16 = None
+        cfg.adapter = "lora"
+        mock_bf16_avail.return_value = False
+
+        normalize_config(cfg)
+
+        self.assertFalse(cfg.bf16)
+        self.assertTrue(cfg.fp16)
+        self.assertFalse(cfg.float32)
+        self.assertEqual(cfg.torch_dtype, torch.float16)
+
+    @patch("axolotl.utils.config.is_bf16_natively_supported")
     def test_bf16_disables_fp16(self, mock_bf16_avail):
         cfg = self._get_base_cfg()
         cfg.bf16 = True

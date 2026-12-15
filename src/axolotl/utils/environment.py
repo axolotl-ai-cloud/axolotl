@@ -10,6 +10,7 @@ from accelerate.utils.environment import (
     check_cuda_p2p_ib_support as accelerate_check_cuda_p2p_ib_support,
 )
 from packaging.version import Version, parse
+from transformers.utils import is_torch_bf16_gpu_available
 
 from axolotl.utils.logging import get_logger
 
@@ -44,6 +45,17 @@ def check_cuda_p2p_support() -> bool:
         return can_p2p
 
     return True
+
+
+def is_bf16_natively_supported() -> bool:
+    """`is_torch_bf16_gpu_available`, but on CUDA count only native bf16 (Ampere+).
+
+    `torch.cuda.is_bf16_supported()` also counts emulated bf16 by default, which is
+    True on Turing/Volta GPUs (e.g. T4) where bf16 runs far slower than fp16.
+    """
+    if torch.cuda.is_available():
+        return torch.cuda.is_bf16_supported(including_emulation=False)
+    return is_torch_bf16_gpu_available()
 
 
 def get_package_version(package: str) -> Version:

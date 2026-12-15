@@ -15,7 +15,6 @@ import torch
 import torch.cuda
 from datasets import Dataset, IterableDataset, disable_caching, enable_caching
 from torch.utils.data import DataLoader, RandomSampler, SequentialSampler
-from transformers.utils import is_torch_bf16_gpu_available
 
 from axolotl.utils.activation_checkpointing import fsdp_checkpointing_enabled
 from axolotl.utils.data.packing import (  # noqa: F401  (re-exported)
@@ -31,7 +30,10 @@ from axolotl.utils.distributed import (
     reduce_and_broadcast,
     resolve_cfg_mesh,
 )
-from axolotl.utils.environment import check_cuda_p2p_ib_support
+from axolotl.utils.environment import (
+    check_cuda_p2p_ib_support,
+    is_bf16_natively_supported,
+)
 from axolotl.utils.logging import get_logger
 from axolotl.utils.samplers import MultipackBatchSampler, get_dataset_lengths
 
@@ -676,7 +678,7 @@ def prepare_optim_env(cfg):
 
     if cfg.fp8:
         os.environ["ACCELERATE_MIXED_PRECISION"] = "fp8"
-    elif (cfg.bf16 == "auto" and is_torch_bf16_gpu_available()) or cfg.bf16 is True:
+    elif (cfg.bf16 == "auto" and is_bf16_natively_supported()) or cfg.bf16 is True:
         os.environ["ACCELERATE_MIXED_PRECISION"] = "bf16"
     elif cfg.fp16:
         os.environ["ACCELERATE_MIXED_PRECISION"] = "fp16"

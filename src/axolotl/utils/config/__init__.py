@@ -9,7 +9,6 @@ import torch
 from packaging.version import Version
 from pydantic import ValidationError
 from pydantic_core import PydanticUndefined, PydanticUndefinedType
-from transformers.utils import is_torch_bf16_gpu_available
 from transformers.utils.import_utils import (
     is_torch_npu_available,
     is_torch_xpu_available,
@@ -35,6 +34,7 @@ from axolotl.utils.activation_checkpointing import (
 )
 from axolotl.utils.bench import log_gpu_memory_usage
 from axolotl.utils.dict import DictDefault
+from axolotl.utils.environment import is_bf16_natively_supported
 from axolotl.utils.logging import get_logger
 from axolotl.utils.schemas.datasets import (
     DPODataset,
@@ -175,7 +175,7 @@ def resolve_dtype(cfg):
     if (
         not cfg.fp16 and cfg.bf16 == "auto" and not cfg.use_ray
     ):  # if we use ray we want to defer this check to the worker node
-        if is_torch_bf16_gpu_available():
+        if is_bf16_natively_supported():
             LOG.debug("bf16 support detected, enabling for this configuration.")
             cfg.bf16 = True
         else:
@@ -183,6 +183,14 @@ def resolve_dtype(cfg):
             cfg.bf16 = False
             if cfg.fp16 is None and not cfg.float16:
                 cfg.fp16 = True
+                if not cfg.adapter and not cfg.float32:
+                    # fp16 AMP cannot unscale fp16 gradients, so keep FP32 master weights
+                    cfg.float32 = True
+                    LOG.warning(
+                        "bf16: auto found no native bf16 support, so this full "
+                        "fine-tune uses fp16 autocast with FP32 master weights "
+                        "(`float32: true`). Set `bf16: true` to force emulated bf16."
+                    )
 
     if cfg.fp16 and cfg.bf16 == "auto":
         cfg.bf16 = False
