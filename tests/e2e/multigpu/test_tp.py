@@ -4,12 +4,20 @@ import os
 from pathlib import Path
 
 import pytest
+import torch
 import yaml
 from accelerate.test_utils import execute_subprocess_async, get_torch_dist_unique_port
 
 from axolotl.utils.dict import DictDefault
 
 from tests.e2e.utils import most_recent_subdir, requires_flash_attn
+
+pytestmark = [
+    pytest.mark.gpu,
+    pytest.mark.skipif(
+        torch.cuda.device_count() < 2, reason="requires two CUDA devices"
+    ),
+]
 
 
 def _train(cfg: DictDefault, num_processes: int) -> None:
