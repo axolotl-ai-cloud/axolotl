@@ -9,8 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
-from axolotl.kernels.activation_layout import input_strides, strided_offsets
 from axolotl.kernels.op_registry import register_kernel_op
+from axolotl.kernels.utils import validate_elementwise_inputs
 
 
 @triton.jit
@@ -32,9 +32,6 @@ def _geglu_fwd_kernel(
     n_elements,
     BLOCK_SIZE: tl.constexpr,
     APPROXIMATE: tl.constexpr,
-    SHAPE: tl.constexpr = (),
-    GATE_STRIDES: tl.constexpr = (),
-    UP_STRIDES: tl.constexpr = (),
 ):
     """GEGLU forward kernel.
 
@@ -50,12 +47,8 @@ def _geglu_fwd_kernel(
     offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
-    gate = tl.load(
-        gate_ptr + strided_offsets(offsets, SHAPE, GATE_STRIDES), mask=mask, other=0
-    ).to(tl.float32)
-    up = tl.load(
-        up_ptr + strided_offsets(offsets, SHAPE, UP_STRIDES), mask=mask, other=0
-    )
+    gate = tl.load(gate_ptr + offsets, mask=mask, other=0).to(tl.float32)
+    up = tl.load(up_ptr + offsets, mask=mask, other=0)
 
     # Compute activation in fp32 then convert back
     gelu_gate = _gelu_partial(gate, APPROXIMATE) * gate
@@ -73,16 +66,15 @@ def geglu_forward(
 
     Args:
         gate: Input gate tensor of shape [..., hidden_dim].
-        up: Up-projection tensor of shape [..., hidden_dim].
+        up: Up-projection tensor with the same element count as gate.
         approximate: Use the tanh approximation of GELU (`gelu_pytorch_tanh`).
 
     Returns:
         torch.Tensor: Output tensor of shape [..., hidden_dim].
     """
-    if gate.shape != up.shape:
-        raise ValueError(
-            f"gate and up must have the same shape, got {gate.shape} and {up.shape}"
-        )
+    validate_elementwise_inputs(gate, up)
+    gate = gate.contiguous()
+    up = up.contiguous()
     n_elements = gate.numel()
     out = torch.empty(gate.shape, dtype=gate.dtype, device=gate.device)
     if n_elements == 0:
@@ -93,9 +85,6 @@ def geglu_forward(
         gate_ptr=gate,
         up_ptr=up,
         out_ptr=out,
-        SHAPE=gate.shape,
-        GATE_STRIDES=input_strides(gate),
-        UP_STRIDES=input_strides(up),
         n_elements=n_elements,
         BLOCK_SIZE=1024,
         APPROXIMATE=approximate,
@@ -108,18 +97,11 @@ def _geglu_bwd_kernel(
     grad_out_ptr,
     gate_ptr,
     up_ptr,
-    h_ptr,
-    grad_gate_ptr,
-    grad_up_ptr,
     n_elements,
     BLOCK_SIZE: tl.constexpr,
     APPROXIMATE: tl.constexpr,
-    SHAPE: tl.constexpr = (),
-    GRAD_STRIDES: tl.constexpr = (),
-    GATE_STRIDES: tl.constexpr = (),
-    UP_STRIDES: tl.constexpr = (),
 ):
-    """GEGLU backward kernel with strided reads and contiguous writes.
+    """GEGLU backward kernel. Stores gradient results in-place.
 
     Args:
         grad_out_ptr: Pointer to gradient output tensor [*, hidden_dim].
@@ -128,20 +110,19 @@ def _geglu_bwd_kernel(
         n_elements: Total number of elements in the input tensors.
         BLOCK_SIZE: Size of thread blocks for parallel computation.
 
+    Note:
+        After kernel execution, tensors are modified in-place:
+        - `grad_out_ptr` contains GEGLU activation output (`h`)
+        - `gate_ptr` contains gradient w.r.t gate (`grad_gate`)
+        - `up_ptr` contains gradient w.r.t up (`grad_up`)
     """
     block_idx = tl.program_id(0)
     offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
-    grad_out = tl.load(
-        grad_out_ptr + strided_offsets(offsets, SHAPE, GRAD_STRIDES), mask=mask, other=0
-    )
-    gate = tl.load(
-        gate_ptr + strided_offsets(offsets, SHAPE, GATE_STRIDES), mask=mask, other=0
-    ).to(tl.float32)
-    up = tl.load(
-        up_ptr + strided_offsets(offsets, SHAPE, UP_STRIDES), mask=mask, other=0
-    )
+    grad_out = tl.load(grad_out_ptr + offsets, mask=mask, other=0)
+    gate = tl.load(gate_ptr + offsets, mask=mask, other=0).to(tl.float32)
+    up = tl.load(up_ptr + offsets, mask=mask, other=0)
 
     # Forward pass
     gelu_partial = _gelu_partial(gate, APPROXIMATE)
@@ -167,17 +148,14 @@ def _geglu_bwd_kernel(
     grad_gate = grad_gate.to(grad_out.dtype)
 
     # Store results
-    tl.store(h_ptr + offsets, h, mask=mask)
-    tl.store(grad_gate_ptr + offsets, grad_gate, mask=mask)
-    tl.store(grad_up_ptr + offsets, grad_up, mask=mask)
+    tl.store(grad_out_ptr + offsets, h, mask=mask)
+    tl.store(gate_ptr + offsets, grad_gate, mask=mask)
+    tl.store(up_ptr + offsets, grad_up, mask=mask)
 
 
 @geglu_forward.register_fake
 def _(gate, up, approximate=False):
-    if gate.shape != up.shape:
-        raise ValueError(
-            f"gate and up must have the same shape, got {gate.shape} and {up.shape}"
-        )
+    validate_elementwise_inputs(gate, up)
     return torch.empty(gate.shape, dtype=gate.dtype, device=gate.device)
 
 
@@ -188,17 +166,7 @@ def _geglu_bwd_op(
     up: torch.Tensor,
     approximate: bool = False,
 ) -> None:
-    if not (grad_output.shape == gate.shape == up.shape):
-        raise ValueError(
-            "grad_output, gate, and up must have the same shape, got "
-            f"{grad_output.shape}, {gate.shape}, and {up.shape}"
-        )
-    if not (
-        grad_output.is_contiguous() and gate.is_contiguous() and up.is_contiguous()
-    ):
-        raise ValueError(
-            "grad_output, gate, and up must be contiguous for in-place geglu_bwd"
-        )
+    validate_elementwise_inputs(grad_output, gate, up, inplace=True)
     n_elements = grad_output.numel()
     if n_elements == 0:
         return
@@ -206,9 +174,6 @@ def _geglu_bwd_op(
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)  # noqa: E731
     _geglu_bwd_kernel[grid](
         grad_out_ptr=grad_output,
-        h_ptr=grad_output,
-        grad_gate_ptr=gate,
-        grad_up_ptr=up,
         gate_ptr=gate,
         up_ptr=up,
         n_elements=n_elements,
@@ -219,63 +184,8 @@ def _geglu_bwd_op(
 
 @_geglu_bwd_op.register_fake
 def _(grad_output, gate, up, approximate=False):
-    if not (grad_output.shape == gate.shape == up.shape):
-        raise ValueError(
-            "grad_output, gate, and up must have the same shape, got "
-            f"{grad_output.shape}, {gate.shape}, and {up.shape}"
-        )
-    if not (
-        grad_output.is_contiguous() and gate.is_contiguous() and up.is_contiguous()
-    ):
-        raise ValueError(
-            "grad_output, gate, and up must be contiguous for in-place geglu_bwd"
-        )
+    validate_elementwise_inputs(grad_output, gate, up, inplace=True)
     return None
-
-
-@register_kernel_op("geglu_bwd_strided")
-def _geglu_bwd_strided_op(
-    grad_output: torch.Tensor,
-    gate: torch.Tensor,
-    up: torch.Tensor,
-    approximate: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if not (grad_output.shape == gate.shape == up.shape):
-        raise ValueError("grad_output, gate, and up must have the same shape")
-    h = torch.empty(
-        grad_output.shape, dtype=grad_output.dtype, device=grad_output.device
-    )
-    dg = torch.empty(gate.shape, dtype=gate.dtype, device=gate.device)
-    du = torch.empty(up.shape, dtype=up.dtype, device=up.device)
-    n_elements = gate.numel()
-    if n_elements:
-        grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)  # noqa: E731
-        _geglu_bwd_kernel[grid](
-            grad_out_ptr=grad_output,
-            gate_ptr=gate,
-            up_ptr=up,
-            h_ptr=h,
-            grad_gate_ptr=dg,
-            grad_up_ptr=du,
-            n_elements=n_elements,
-            SHAPE=gate.shape,
-            GRAD_STRIDES=input_strides(grad_output),
-            GATE_STRIDES=input_strides(gate),
-            UP_STRIDES=input_strides(up),
-            BLOCK_SIZE=1024,
-            APPROXIMATE=approximate,
-        )
-    return h, dg, du
-
-
-@_geglu_bwd_strided_op.register_fake
-def _(grad_output, gate, up, approximate=False):
-    if not (grad_output.shape == gate.shape == up.shape):
-        raise ValueError("grad_output, gate, and up must have the same shape")
-    return tuple(
-        torch.empty(t.shape, dtype=t.dtype, device=t.device)
-        for t in (grad_output, gate, up)
-    )
 
 
 def geglu_backward(
@@ -299,14 +209,9 @@ def geglu_backward(
             - Gradient with respect to up (`grad_up`)
 
     Note:
-        When all inputs are contiguous, they are modified in-place and must not
-        overlap each other. Otherwise, inputs are preserved and results are
-        written to new contiguous buffers.
+        Inputs must be contiguous, non-overlapping buffers with equal element
+        counts. All three inputs are overwritten; strided inputs are rejected.
     """
-    if not (
-        grad_output.is_contiguous() and gate.is_contiguous() and up.is_contiguous()
-    ):
-        return _geglu_bwd_strided_op(grad_output, gate, up, approximate)
     # op mutates in place; return the aliases here — op outputs must not alias inputs
     _geglu_bwd_op(grad_output, gate, up, approximate)
     return grad_output, gate, up

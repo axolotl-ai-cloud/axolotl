@@ -50,6 +50,7 @@ class TestOpsRegistered:
 
 
 class TestDispatchVisibility:
+    @pytest.mark.gpu
     @requires_cuda
     def test_swiglu_visible_to_dispatch_mode(self):
         from axolotl.kernels.swiglu import swiglu_forward
@@ -60,6 +61,7 @@ class TestDispatchVisibility:
             swiglu_forward(gate, up)
         assert any("axolotl.swiglu_fwd" in s for s in rec.seen)
 
+    @pytest.mark.gpu
     @requires_cuda
     def test_flash_d512_visible_to_dispatch_mode(self):
         from axolotl.monkeypatch.attention.flash_attn_d512 import flash_d512
@@ -74,6 +76,7 @@ class TestDispatchVisibility:
 
 
 class TestFakeTensor:
+    @pytest.mark.gpu
     @requires_cuda
     def test_flash_d512_fwd_fake_shapes(self):
         from torch._subclasses.fake_tensor import FakeTensorMode
@@ -91,6 +94,7 @@ class TestFakeTensor:
             assert o.shape == q.shape and o.dtype == q.dtype
             assert lse.shape == (8, 128) and lse.dtype == torch.float32
 
+    @pytest.mark.gpu
     @requires_cuda
     def test_swiglu_fwd_fake_shapes(self):
         from torch._subclasses.fake_tensor import FakeTensorMode
@@ -104,6 +108,7 @@ class TestFakeTensor:
             assert out.shape == gate.shape and out.dtype == gate.dtype
             assert out.is_contiguous()
 
+    @pytest.mark.gpu
     @requires_cuda
     def test_activation_fwd_fake_contiguous_on_non_contiguous_inputs(self):
         from torch._subclasses.fake_tensor import FakeTensorMode
@@ -128,6 +133,7 @@ class TestFakeTensor:
 
 
 class TestNewOpsDispatchVisibility:
+    @pytest.mark.gpu
     @requires_cuda
     def test_rms_norm_gated_visible_to_dispatch_mode(self):
         from axolotl.kernels.rms_norm_gated import FusedRMSNormGated
@@ -139,6 +145,7 @@ class TestNewOpsDispatchVisibility:
             mod(x, gate=g)
         assert any("axolotl.rms_norm_gated_fwd" in s for s in rec.seen)
 
+    @pytest.mark.gpu
     @requires_cuda
     def test_ebft_ops_visible_to_dispatch_mode(self):
         from axolotl.core.trainers.ebft.kernels import (
@@ -170,6 +177,7 @@ class TestNewOpsDispatchVisibility:
 
 
 class TestNewOpsFakeTensor:
+    @pytest.mark.gpu
     @requires_cuda
     def test_rms_norm_gated_fwd_fake_shapes(self):
         from torch._subclasses.fake_tensor import FakeTensorMode
@@ -184,6 +192,7 @@ class TestNewOpsFakeTensor:
             assert y.shape == x.shape and y.dtype == x.dtype
             assert rstd.shape == (16,) and rstd.dtype == torch.float32
 
+    @pytest.mark.gpu
     @requires_cuda
     def test_ebft_fake_shapes(self):
         from torch._subclasses.fake_tensor import FakeTensorMode
@@ -211,6 +220,7 @@ class TestNewOpsFakeTensor:
 
 
 class TestCompile:
+    @pytest.mark.gpu
     @requires_cuda
     def test_swiglu_compiles_fullgraph(self):
         from axolotl.kernels.swiglu import swiglu_forward
@@ -224,6 +234,7 @@ class TestCompile:
         compiled = torch.compile(fn, fullgraph=True)(gate, up)
         torch.testing.assert_close(eager, compiled)
 
+    @pytest.mark.gpu
     @requires_cuda
     def test_flash_d512_compiles_fullgraph(self):
         from axolotl.monkeypatch.attention.flash_attn_d512 import flash_d512
@@ -244,6 +255,7 @@ class TestOpcheck:
     """torch.library.opcheck validates schema, fake fidelity, aliasing, and
     functionalization in one shot."""
 
+    @pytest.mark.gpu
     @requires_cuda
     def test_swiglu_ops(self):
         from axolotl.kernels.swiglu import _swiglu_bwd_op, swiglu_forward
@@ -261,6 +273,7 @@ class TestOpcheck:
         torch.library.opcheck(swiglu_forward, (g_chunk, u_chunk))
         torch.library.opcheck(swiglu_forward, (g_exp, u_exp))
 
+    @pytest.mark.gpu
     @requires_cuda
     def test_geglu_ops(self):
         from axolotl.kernels.geglu import _geglu_bwd_op, geglu_forward
@@ -279,6 +292,7 @@ class TestOpcheck:
         torch.library.opcheck(geglu_forward, (g_chunk, u_chunk, True))
         torch.library.opcheck(geglu_forward, (g_exp, u_exp, False))
 
+    @pytest.mark.gpu
     @requires_cuda
     def test_flash_d512_fwd(self):
         from axolotl.monkeypatch.attention.flash_attn_d512 import _flash_d512_fwd_op
@@ -292,6 +306,7 @@ class TestOpcheck:
 
 
 class TestMutatingBwdUnderCompile:
+    @pytest.mark.gpu
     @requires_cuda
     def test_swiglu_backward_functionalizes_correctly(self):
         """The mutate-then-read-back wrapper must survive compile's
@@ -308,23 +323,6 @@ class TestMutatingBwdUnderCompile:
             go.clone(), gate.clone(), up.clone()
         )
         torch.testing.assert_close(eager, compiled)
-
-    @requires_cuda
-    def test_swiglu_backward_non_contiguous_under_compile(self):
-        from axolotl.kernels.swiglu import swiglu_backward
-
-        def fn(go, gate, up):
-            h, dg, du = swiglu_backward(go, gate, up)
-            return h.sum() + dg.sum() * 2 + du.sum() * 3
-
-        gate_up = torch.randn(8, 32, device="cuda")
-        gate_up_orig = gate_up.clone()
-        gate, up = gate_up.chunk(2, dim=-1)
-        go = torch.randn(8, 16, device="cuda")
-        eager = fn(go.clone(), gate, up)
-        compiled = torch.compile(fn, fullgraph=True)(go.clone(), gate, up)
-        torch.testing.assert_close(eager, compiled)
-        assert torch.equal(gate_up, gate_up_orig)
 
 
 class TestFallbackShim:

@@ -4,11 +4,16 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from tests.accelerator import DEVICE_TYPE
+from tests.accelerator import DEVICE_TYPE, gpu_available
 
 pytest.importorskip("triton")
 
 from axolotl.kernels.swiglu import _swiglu_bwd_op, swiglu_backward, swiglu_forward
+
+pytestmark = [
+    pytest.mark.gpu,
+    pytest.mark.skipif(not gpu_available(), reason="GPU required"),
+]
 
 
 def test_swiglu_forward_values():
@@ -104,31 +109,16 @@ def test_swiglu_forward_non_contiguous(layout):
 
 @pytest.mark.parametrize("layout", ["chunk", "transposed", "expanded"])
 def test_swiglu_backward_non_contiguous(layout):
-    gate, up, backing = _non_contiguous_pair(layout)
-    backing_before = backing.clone() if backing is not None else None
-    grad_output = torch.randn(
-        gate.shape[1], gate.shape[0], device=DEVICE_TYPE, dtype=torch.float32
-    ).T
-    assert not gate.is_contiguous()
-    assert not grad_output.is_contiguous()
-
-    gate_ref = gate.detach().clone().requires_grad_(True)
-    up_ref = up.detach().clone().requires_grad_(True)
-    torch_out = F.silu(gate_ref) * up_ref
-    torch_out.backward(grad_output)
-
-    h, grad_gate, grad_up = swiglu_backward(grad_output, gate, up)
-
-    assert torch.allclose(h, torch_out, rtol=1e-3, atol=1e-5)
-    assert torch.allclose(grad_gate, gate_ref.grad, rtol=1e-3, atol=1e-5)
-    assert torch.allclose(grad_up, up_ref.grad, rtol=1e-3, atol=1e-5)
-    if backing_before is not None:
-        assert torch.equal(backing, backing_before), (
-            "Non-contiguous sibling views must not be corrupted in-place"
-        )
+    gate, up, _ = _non_contiguous_pair(layout)
+    grad_output = torch.randn_like(gate, memory_format=torch.contiguous_format)
+    before = tuple(t.clone() for t in (grad_output, gate, up))
+    with pytest.raises(ValueError, match="contiguous"):
+        swiglu_backward(grad_output, gate, up)
+    for actual, expected in zip((grad_output, gate, up), before, strict=True):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-def test_swiglu_bwd_op_rejects_non_contiguous_and_mismatched_shapes():
+def test_swiglu_bwd_op_rejects_non_contiguous_and_mismatched_sizes():
     gate_up = torch.randn(8, 32, device=DEVICE_TYPE)
     gate, up = gate_up.chunk(2, dim=-1)
     grad_output = torch.randn(8, 16, device=DEVICE_TYPE)
@@ -139,10 +129,10 @@ def test_swiglu_bwd_op_rejects_non_contiguous_and_mismatched_shapes():
     with pytest.raises(ValueError, match="contiguous"):
         _swiglu_bwd_op(grad_output.T, gate.contiguous().T, up.contiguous().T)
 
-    with pytest.raises(ValueError, match="same shape"):
+    with pytest.raises(ValueError, match="same number of elements"):
         swiglu_forward(grad_output, torch.randn(8, 8, device=DEVICE_TYPE))
 
-    with pytest.raises(ValueError, match="same shape"):
+    with pytest.raises(ValueError, match="same number of elements"):
         _swiglu_bwd_op(
             grad_output,
             gate.contiguous(),

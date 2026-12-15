@@ -70,8 +70,7 @@ def test_relu2_gpu_non_contiguous_forward_and_backward(dtype, layout):
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not gpu_available(), reason="GPU required")
-def test_relu2_gpu_transposed_exact_issue_repro():
-    """Exact transposed autograd reproducer from issue #4348."""
+def test_relu2_gpu_transposed_exact_gradient():
     t = torch.tensor(
         [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], device=DEVICE_TYPE, dtype=torch.float32
     )
@@ -100,9 +99,18 @@ def test_relu2_gpu_empty_tensors(shape):
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not gpu_available(), reason="GPU required")
-def test_relu2_backward_shape_mismatch_raises():
+def test_relu2_backward_size_mismatch_raises():
+    x = torch.randn(4, 8, device=DEVICE_TYPE)
+    grad = torch.randn(8, 5, device=DEVICE_TYPE)
+
+    with pytest.raises(ValueError, match="same number of elements"):
+        relu2_backward(grad, x)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not gpu_available(), reason="GPU required")
+def test_relu2_backward_accepts_equal_numel_reshaped_gradient():
     x = torch.randn(4, 8, device=DEVICE_TYPE)
     grad = torch.randn(8, 4, device=DEVICE_TYPE)
-
-    with pytest.raises(ValueError, match="same shape"):
-        relu2_backward(grad, x)
+    expected = grad.reshape_as(x) * (2 * x.clamp_min(0))
+    torch.testing.assert_close(relu2_backward(grad, x), expected)
