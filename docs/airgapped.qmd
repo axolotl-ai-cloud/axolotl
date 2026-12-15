@@ -162,7 +162,42 @@ The staging script's `kernel_plan` step works this out with `scripts/airgap/kern
 | `fa2`, `fa3`, `fa4` | `flash_attention_2`, `kernels-community/flash-attn3`, `flash_attention_4` |
 | `<org>/<name>[@<ref>]` | That repo, at a branch, tag or commit; without a ref, the version transformers uses for an attention kernel |
 
-A named kernel is an extra download. It does not change what the code loads: `kernels-community/sonic-moe@other-branch` puts that branch in the bundle, and training still loads `ep-support`. Keep `auto` in the list so the refs the runtime asks for are bundled too. To load a different attention kernel, set `attn_implementation` in the config, which `auto` then follows.
+A named kernel is an extra download. It does not change what the code loads: `kernels-community/sonic-moe@other-branch` puts that branch in the bundle, and training still loads `ep-support`. Keep `auto` in the list so the refs the runtime asks for are bundled too. To change the ref training loads, [replace the pin](#sec-airgap-kernel-pins). To load a different attention kernel, set `attn_implementation` in the config, which `auto` then follows.
+
+#### Replace a kernel pin {#sec-airgap-kernel-pins}
+
+Axolotl loads five kernels at refs it pins itself. Each has a name:
+
+| Pin | Default |
+| --- | --- |
+| `sonic-moe` | `kernels-community/sonic-moe@ep-support` |
+| `deep-gemm` | `kernels-community/deep-gemm@v2` |
+| `causal-conv1d` | `kernels-community/causal-conv1d`, version 2 |
+| `mamba-ssm` | `kernels-community/mamba-ssm`, version 4 |
+| `tree-attention-fallback` | `kernels-community/flash-attn2`, version 3 |
+
+A replacement changes both what training loads and what `auto` bundles. Set it in the config:
+
+```yaml
+hub_kernel_pins:
+  sonic-moe: my-org/sonic-moe@my-branch
+  causal-conv1d:
+    repo_id: my-org/causal-conv1d
+    version: 3
+```
+
+`org/name@ref` takes a branch, tag or commit. The mapping form takes `repo_id` with either `version` (the `vN` branch) or `revision`.
+
+A Python package can ship pins instead, through the `axolotl.hub_kernel_pins` entry-point group. The entry-point name is the pin name, and it points at a string or mapping in the same forms:
+
+```toml
+[project.entry-points."axolotl.hub_kernel_pins"]
+sonic-moe = "my_package.kernels:SONIC_MOE"
+```
+
+The config wins over an entry point, and an entry point wins over the default. Two packages that pin the same name to different refs are an error. An entry-point pin applies wherever its package is installed, so install the package in the staging environment and add it to the wheelhouse, or the target loads a ref that is not in the bundle. The config's pins are applied only with `auto` in `KERNELS`.
+
+The kernels that transformers and TRL load themselves are not pins: the attention kernel follows `attn_implementation`, and the others follow the transformers and TRL versions.
 
 `auto` validates the config the way `axolotl train` does, against the declared target instead of the staging host's GPU, so legacy flags, `expert_backend` and the defaults a plugin sets are already applied. A config that does not validate for the target stops the script. Checks that depend on the number of ranks use `TARGET_WORLD_SIZE`, then the config's `world_size`, then one. It then reads the base model's `model_type` and maps each kernel op the config uses to its repos:
 

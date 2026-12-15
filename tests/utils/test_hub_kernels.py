@@ -28,6 +28,108 @@ from axolotl.utils.hub_kernels import (  # noqa: E402
 )
 
 PLUGIN = "axolotl.integrations.kernels.KernelsPlugin"
+
+
+@pytest.fixture(autouse=True)
+def _default_pins():
+    yield
+    hub_kernels.set_config_pins(None)
+    hub_kernels._entry_point_pins.cache_clear()
+
+
+def _entry_points(monkeypatch, **pins):
+    import importlib.metadata
+    from types import SimpleNamespace
+
+    points = [
+        SimpleNamespace(name=name, value=f"pkg{i}:PIN", load=lambda value=value: value)
+        for i, (name, value) in enumerate(
+            (name.rstrip("_").replace("_", "-"), value) for name, value in pins.items()
+        )
+    ]
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda group: points if group == hub_kernels.PIN_ENTRY_POINT_GROUP else [],
+    )
+    hub_kernels._entry_point_pins.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("me/deep-gemm@fix", HubKernel("me/deep-gemm", revision="fix")),
+        (
+            {"repo_id": "me/deep-gemm", "version": 3},
+            HubKernel("me/deep-gemm", version=3),
+        ),
+        (HubKernel("me/deep-gemm", version=3), HubKernel("me/deep-gemm", version=3)),
+    ],
+)
+def test_parse_pin(value, expected):
+    assert hub_kernels.parse_pin(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["me/deep-gemm", "deep-gemm@v2", "me/deep-gemm@", {"repo": "me/x"}, 3],
+)
+def test_parse_pin_rejects(value):
+    with pytest.raises(ValueError):
+        hub_kernels.parse_pin(value)
+
+
+def test_parse_pin_rejects_version_and_revision_together():
+    with pytest.raises(ValueError, match="exactly one"):
+        hub_kernels.parse_pin({"repo_id": "me/x", "version": 1, "revision": "a"})
+
+
+def test_unknown_pin_name_lists_the_known_ones():
+    with pytest.raises(ValueError, match="flash-attn2.*known pins: sonic-moe"):
+        hub_kernels.set_config_pins({"flash-attn2": "me/fa2@v9"})
+
+
+def test_pin_precedence_is_config_then_entry_point_then_default(monkeypatch):
+    assert hub_kernels.kernel_pin("deep-gemm") == DEEP_GEMM
+    _entry_points(monkeypatch, deep_gemm="ep/deep-gemm@a", mamba_ssm="ep/ssm@b")
+    assert hub_kernels.kernel_pin("deep-gemm").repo_id == "ep/deep-gemm"
+    hub_kernels.set_config_pins({"deep-gemm": "cfg/deep-gemm@c"})
+    assert hub_kernels.kernel_pin("deep-gemm") == HubKernel(
+        "cfg/deep-gemm", revision="c"
+    )
+    assert hub_kernels.kernel_pin("mamba-ssm").repo_id == "ep/ssm"
+    assert hub_kernels.kernel_pin("causal-conv1d") == CAUSAL_CONV1D
+    hub_kernels.set_config_pins(None)
+    assert hub_kernels.kernel_pin("deep-gemm").repo_id == "ep/deep-gemm"
+
+
+def test_entry_point_pin_errors_name_the_entry_point(monkeypatch):
+    _entry_points(monkeypatch, flash_attn2="me/fa2@v9")
+    with pytest.raises(ValueError, match="entry point pkg0:PIN: unknown"):
+        hub_kernels.kernel_pin("deep-gemm")
+
+
+def test_entry_points_that_disagree_fail(monkeypatch):
+    _entry_points(monkeypatch, deep_gemm="a/deep-gemm@a", deep_gemm_="b/deep-gemm@b")
+    with pytest.raises(ValueError, match="already pinned to a/deep-gemm@a"):
+        hub_kernels.kernel_pin("deep-gemm")
+
+
+def test_config_pins_reach_the_plan():
+    hub_kernels.set_config_pins(
+        {
+            "sonic-moe": "me/sonic-moe@fix",
+            "tree-attention-fallback": {"repo_id": "me/fa2", "version": 9},
+        }
+    )
+    cfg = {"plugins": [PLUGIN], "use_sonicmoe": True, "rl": "grpo"}
+    kernels = [r.kernel for r in config_kernels(cfg, capability="sm_90")]
+    assert HubKernel("me/sonic-moe", revision="fix") in kernels
+    assert HubKernel("me/fa2", version=9) in kernels
+    assert SONIC_MOE not in kernels and TREE_ATTENTION_FALLBACK not in kernels
+    assert hub_kernels.lazy_kernels()["sonic-moe"].repo_id == "me/sonic-moe"
+
+
 VLLM_FA3 = "kernels-community/vllm-flash-attn3"
 
 
@@ -216,13 +318,24 @@ def test_lazy_kernels_pin_sonic_moe():
     assert lazy["deep-gemm"].ref == DEEP_GEMM.ref
 
 
-def test_sonic_moe_matches_the_plugin_entry():
+def test_sonic_moe_matches_the_plugin_entry(monkeypatch):
     pytest.importorskip("triton")
-    from axolotl.integrations.kernels.plugin import _SONICMOE_HUB_ENTRY
+    from transformers.integrations.hub_kernels import _HUB_KERNEL_MAPPING
 
-    assert _SONICMOE_HUB_ENTRY == {
+    from axolotl.integrations.kernels.plugin import _fix_sonicmoe_hub_version
+
+    monkeypatch.setitem(_HUB_KERNEL_MAPPING, "sonic-moe", {"repo_id": "x/y"})
+    assert _fix_sonicmoe_hub_version()
+    assert _HUB_KERNEL_MAPPING["sonic-moe"] == {
         "repo_id": "kernels-community/sonic-moe",
         "revision": "ep-support",
+    }
+
+    hub_kernels.set_config_pins({"sonic-moe": "me/sonic-moe@fix"})
+    assert _fix_sonicmoe_hub_version()
+    assert _HUB_KERNEL_MAPPING["sonic-moe"] == {
+        "repo_id": "me/sonic-moe",
+        "revision": "fix",
     }
 
 

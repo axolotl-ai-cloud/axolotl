@@ -209,8 +209,9 @@ def tree_flash_attn():
         from kernels import get_kernel
 
         # Same varlen API, and it aligns the causal mask bottom-right like FA3.
-        from axolotl.utils.hub_kernels import TREE_ATTENTION_FALLBACK as fallback
+        from axolotl.utils.hub_kernels import kernel_pin
 
+        fallback = kernel_pin("tree-attention-fallback")
         return _WideValues(get_kernel(fallback.repo_id, **fallback.load_kwargs))
     if str(getattr(kernel, "__version__", "")).startswith("4."):
         # FA4's CuTe kernels register no torch op, so selective checkpointing could

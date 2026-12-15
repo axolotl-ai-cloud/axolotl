@@ -554,7 +554,10 @@ def cmd_plan(args) -> int:
     model = None
     discovery = None
     if "auto" in selectors:
+        from axolotl.utils.hub_kernels import set_config_pins
+
         cfg = validated_config(config, target, pins["torch"])
+        set_config_pins(cfg.get("hub_kernel_pins"))
         model, discovery = discover_model(cfg)
     requests = select_requests(selectors, cfg, model, target.compute_capability)
     plan = {

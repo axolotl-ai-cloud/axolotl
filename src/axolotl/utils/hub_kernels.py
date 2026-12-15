@@ -1,6 +1,8 @@
 """Hub kernels Axolotl loads, and the ones a given config needs.
 
-The pins Axolotl owns are constants here and the load sites read them. Pins that
+The pins Axolotl owns default to the constants here, and the load sites read them
+through ``kernel_pin``. The ``hub_kernel_pins`` config field and the
+``axolotl.hub_kernel_pins`` entry-point group replace a default. Pins that
 transformers owns are read from transformers when asked for, so an offline bundle
 built from this module holds the same refs the runtime resolves.
 
@@ -14,6 +16,7 @@ inside the functions that need them.
 
 from __future__ import annotations
 
+import functools
 import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
@@ -91,11 +94,94 @@ TREE_ATTENTION_FALLBACK = HubKernel("kernels-community/flash-attn2", version=3)
 TRL_TREE_ATTENTION = HubKernel("kernels-community/flash-attn3", version=1)
 TRL_TREE_ATTENTION_SM100 = HubKernel("kernels-community/flash-attn4", version=1)
 
-_TREE_ATTENTION_KERNELS = {
-    "flash_attention_3": TRL_TREE_ATTENTION,
-    "flash_attention_4": TRL_TREE_ATTENTION_SM100,
-    "flash_attention_2": TREE_ATTENTION_FALLBACK,
+PIN_ENTRY_POINT_GROUP = "axolotl.hub_kernel_pins"
+
+# Only the kernels Axolotl loads itself: TRL and transformers resolve their own refs,
+# so replacing those here would change the bundle and not what training loads.
+DEFAULT_PINS: dict[str, HubKernel] = {
+    "sonic-moe": SONIC_MOE,
+    "deep-gemm": DEEP_GEMM,
+    "causal-conv1d": CAUSAL_CONV1D,
+    "mamba-ssm": FLA_MAMBA_SSM,
+    "tree-attention-fallback": TREE_ATTENTION_FALLBACK,
 }
+
+_config_pins: dict[str, HubKernel] = {}
+
+
+def parse_pin(value: Any) -> HubKernel:
+    """A pin from ``org/name@ref`` or a ``repo_id`` + ``version``/``revision`` mapping."""
+    if isinstance(value, HubKernel):
+        return value
+    if isinstance(value, Mapping):
+        try:
+            return HubKernel(**value)
+        except TypeError as err:
+            raise ValueError(
+                f"{dict(value)!r}: use repo_id with version or revision"
+            ) from err
+    if isinstance(value, str):
+        repo_id, _, ref = (part.strip() for part in value.partition("@"))
+        if "/" in repo_id and ref:
+            return HubKernel(repo_id, revision=ref)
+    raise ValueError(
+        f"{value!r}: use 'org/name@ref' or a mapping of repo_id with version or revision"
+    )
+
+
+def parse_pins(pins: Mapping[str, Any] | None, source: str) -> dict[str, HubKernel]:
+    """Validate replacement pins by name; ``source`` names them in errors."""
+    parsed = {}
+    for name, value in (pins or {}).items():
+        if name not in DEFAULT_PINS:
+            raise ValueError(
+                f"{source}: unknown hub kernel pin {name!r}; "
+                f"known pins: {', '.join(DEFAULT_PINS)}"
+            )
+        try:
+            parsed[name] = parse_pin(value)
+        except ValueError as err:
+            raise ValueError(f"{source}: {name}: {err}") from err
+    return parsed
+
+
+@functools.cache
+def _entry_point_pins() -> dict[str, HubKernel]:
+    from importlib.metadata import entry_points
+
+    pins: dict[str, HubKernel] = {}
+    for point in entry_points(group=PIN_ENTRY_POINT_GROUP):
+        source = f"entry point {point.value}"
+        (pin,) = parse_pins({point.name: point.load()}, source).values()
+        if pins.setdefault(point.name, pin) != pin:
+            raise ValueError(
+                f"{source}: {point.name} is already pinned to "
+                f"{pins[point.name].repo_id}@{pins[point.name].ref} by another package"
+            )
+    return pins
+
+
+def set_config_pins(pins: Mapping[str, Any] | None) -> None:
+    """Replace the process's config-level pins with a config's ``hub_kernel_pins``."""
+    parsed = parse_pins(pins, "hub_kernel_pins")
+    _config_pins.clear()
+    _config_pins.update(parsed)
+
+
+def kernel_pin(name: str) -> HubKernel:
+    """The pin a load site uses: the config's, else an entry point's, else the default."""
+    if name in _config_pins:
+        return _config_pins[name]
+    return _entry_point_pins().get(name, DEFAULT_PINS[name])
+
+
+def _tree_attention_kernel(impl: str) -> HubKernel | None:
+    if impl == "flash_attention_2":
+        return kernel_pin("tree-attention-fallback")
+    return {
+        "flash_attention_3": TRL_TREE_ATTENTION,
+        "flash_attention_4": TRL_TREE_ATTENTION_SM100,
+    }.get(impl)
 
 
 def parse_target_gpu(value: str | None) -> str | None:
@@ -232,7 +318,7 @@ def lazy_kernels() -> dict[str, HubKernel]:
             version=None if revision is not None else int(version),
             revision=None if revision is None else str(revision),
         )
-    kernels["sonic-moe"] = SONIC_MOE
+    kernels["sonic-moe"] = kernel_pin("sonic-moe")
     return kernels
 
 
@@ -351,20 +437,26 @@ def op_artifacts(
 
     if op.op == "tree_attention":
         return [
-            request(_TREE_ATTENTION_KERNELS[impl], "rl: grpo tree attention", False)
+            request(kernel, "rl: grpo tree attention", False)
             for impl in (op.impl, *op.allowed)
-            if impl in _TREE_ATTENTION_KERNELS
+            if (kernel := _tree_attention_kernel(impl)) is not None
         ]
 
     if op.op == "experts":
         if op.impl != "sonicmoe":
             return []
-        return [request(SONIC_MOE, "kernels plugin: sonicmoe experts", True)]
+        return [
+            request(kernel_pin("sonic-moe"), "kernels plugin: sonicmoe experts", True)
+        ]
 
     if op.op == "expert_gemm_nvfp4":
         if op.impl != "deepgemm" or (known is not None and known[0] != 10):
             return []
-        return [request(DEEP_GEMM, "kernels plugin: grouped NVFP4 experts", False)]
+        return [
+            request(
+                kernel_pin("deep-gemm"), "kernels plugin: grouped NVFP4 experts", False
+            )
+        ]
 
     if op.op == "layer_kernelize":
         return [
@@ -373,12 +465,16 @@ def op_artifacts(
         ]
 
     if op.op == "causal_conv":
-        return [request(CAUSAL_CONV1D, f"{model.model_type} causal conv", False)]
+        return [
+            request(
+                kernel_pin("causal-conv1d"), f"{model.model_type} causal conv", False
+            )
+        ]
 
     if op.op == "ssm_scan":
         return [
             request(kernel, "model_config.mamba_backend: fla", True)
-            for kernel in (FLA_MAMBA_SSM, CAUSAL_CONV1D)
+            for kernel in (kernel_pin("mamba-ssm"), kernel_pin("causal-conv1d"))
         ]
 
     raise ValueError(f"unknown kernel op {op.op!r}")
@@ -416,16 +512,13 @@ def all_kernels(capability: str | None = None) -> list[KernelRequest]:
         KernelRequest(kernel, f"transformers kernel: {name}", required=False)
         for name, kernel in lazy_kernels().items()
     )
-    requests.append(
-        KernelRequest(
-            DEEP_GEMM, "Axolotl kernel", op="expert_gemm_nvfp4", required=False
+    requests.extend(
+        KernelRequest(kernel_pin(name), "Axolotl kernel", op=op, required=False)
+        for name, op in (
+            ("deep-gemm", "expert_gemm_nvfp4"),
+            ("causal-conv1d", "causal_conv"),
+            ("mamba-ssm", "ssm_scan"),
         )
-    )
-    requests.append(
-        KernelRequest(CAUSAL_CONV1D, "Axolotl kernel", op="causal_conv", required=False)
-    )
-    requests.append(
-        KernelRequest(FLA_MAMBA_SSM, "Axolotl kernel", op="ssm_scan", required=False)
     )
     requests.extend(
         KernelRequest(

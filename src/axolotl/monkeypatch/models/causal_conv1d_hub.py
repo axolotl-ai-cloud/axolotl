@@ -16,13 +16,10 @@ import importlib
 import importlib.util
 import inspect
 
-from axolotl.utils.hub_kernels import CAUSAL_CONV1D
+from axolotl.utils.hub_kernels import kernel_pin
 from axolotl.utils.logging import get_logger
 
 LOG = get_logger(__name__)
-
-HUB_REPO = CAUSAL_CONV1D.repo_id
-HUB_VERSION = CAUSAL_CONV1D.version
 
 
 @functools.cache
@@ -31,17 +28,18 @@ def hub_causal_conv1d():
     if importlib.util.find_spec("causal_conv1d") is not None:
         LOG.info("causal conv: using the installed causal_conv1d package")
         return None
+    pin = kernel_pin("causal-conv1d")
     try:
         from kernels import get_kernel
 
-        kernel = get_kernel(HUB_REPO, version=HUB_VERSION)
+        kernel = get_kernel(pin.repo_id, **pin.load_kwargs)
     except Exception as err:  # noqa: BLE001
         LOG.warning(
-            f"causal conv: {HUB_REPO} v{HUB_VERSION} is unavailable ({err}); "
+            f"causal conv: {pin.repo_id}@{pin.ref} is unavailable ({err}); "
             "transformers keeps its PyTorch reference conv"
         )
         return None
-    LOG.info(f"causal conv: using the {HUB_REPO} v{HUB_VERSION} hub kernel")
+    LOG.info(f"causal conv: using the {pin.repo_id}@{pin.ref} hub kernel")
     return kernel
 
 
@@ -94,5 +92,7 @@ def patch_causal_conv1d(model_type: str | None) -> bool:
         original = getattr(module, name)
         original = getattr(original, "_original", original)
         setattr(module, name, _bind(getattr(kernel, name), original))
-    LOG.info(f"Bound {model_type}'s {', '.join(names)} to {HUB_REPO}")
+    LOG.info(
+        f"Bound {model_type}'s {', '.join(names)} to {kernel_pin('causal-conv1d').repo_id}"
+    )
     return True

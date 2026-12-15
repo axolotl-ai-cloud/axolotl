@@ -458,6 +458,42 @@ def test_required_request_upgrades_an_optional_kernel_and_its_dependencies():
     assert [error["repo_id"] for error in plan["errors"]] == ["org/leaf"]
 
 
+def test_plan_command_applies_the_config_pins(tmp_path, monkeypatch):
+    from axolotl.utils import hub_kernels
+
+    variant = "torch-stable-abi210-cu130-x86_64-linux"
+    hub = FakeHub({"me/sonic-moe": {variant: mod.VariantInfo()}})
+    monkeypatch.setattr(mod, "Hub", lambda: hub)
+    (tmp_path / "cfg.yml").write_text("base_model: org/model\n")
+    (tmp_path / "pins.txt").write_text("torch==2.14.0+cu130\n")
+    cfg = {
+        "plugins": ["axolotl.integrations.kernels.KernelsPlugin"],
+        "use_sonicmoe": True,
+        "hub_kernel_pins": {"sonic-moe": "me/sonic-moe@fix"},
+    }
+    monkeypatch.setattr(mod, "validated_config", lambda *_: cfg)
+    monkeypatch.setattr(mod, "discover_model", lambda cfg: (None, None))
+    argv = [
+        "plan",
+        *("--config", str(tmp_path / "cfg.yml")),
+        *("--kernels", "auto"),
+        *("--arch", "x86_64"),
+        *("--torch-backend", "cu130"),
+        *("--python-version", "3.14.4"),
+        *("--requirements", str(tmp_path / "pins.txt")),
+        *("--gpu", "hopper"),
+        *("--out", str(tmp_path / "plan.json")),
+    ]
+    try:
+        assert mod.main(argv) == 0
+    finally:
+        hub_kernels.set_config_pins(None)
+    plan = json.loads((tmp_path / "plan.json").read_text())
+    assert [(k["repo_id"], k["ref"]) for k in plan["kernels"]] == [
+        ("me/sonic-moe", "fix")
+    ]
+
+
 def test_plan_command_writes_plan_and_deps(tmp_path, monkeypatch, capsys):
     variant = "torch-stable-abi210-cu130-x86_64-linux"
     hub = FakeHub({"org/name": {variant: mod.VariantInfo(python_depends=["einops"])}})

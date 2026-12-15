@@ -38,9 +38,10 @@ def _dg():
     if _DG is None:
         from kernels import get_kernel
 
-        from axolotl.utils.hub_kernels import DEEP_GEMM
+        from axolotl.utils.hub_kernels import kernel_pin
 
-        _DG = get_kernel(DEEP_GEMM.repo_id, **DEEP_GEMM.load_kwargs)
+        pin = kernel_pin("deep-gemm")
+        _DG = get_kernel(pin.repo_id, **pin.load_kwargs)
     return _DG
 
 

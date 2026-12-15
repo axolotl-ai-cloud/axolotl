@@ -15,7 +15,7 @@ from axolotl.integrations.kernels.adapters import get_active_adapters
 from axolotl.integrations.kernels.quant_training_guard import (
     relax_quantized_training_guard,
 )
-from axolotl.utils.hub_kernels import SONIC_MOE
+from axolotl.utils.hub_kernels import kernel_pin
 from axolotl.utils.logging import get_logger
 
 LOG = get_logger(__name__)
@@ -88,18 +88,17 @@ def _seed_ep_padding(cfg, model) -> None:
     LOG.info("Seeded SonicMoE EP padding marks: %d tokens, %s pairs", tokens, pairs)
 
 
-_SONICMOE_HUB_ENTRY = {"repo_id": SONIC_MOE.repo_id, **SONIC_MOE.load_kwargs}
-
-
 def _fix_sonicmoe_hub_version() -> bool:
-    """Pin sonic-moe to the ``ep-support`` build. transformers maps it to kernel version 4,
-    which faults with an illegal memory access in the B200 training backward."""
+    """Pin sonic-moe to Axolotl's build (``ep-support`` by default). transformers maps it to
+    kernel version 4, which faults with an illegal memory access in the B200 training backward."""
     from transformers.integrations.hub_kernels import _HUB_KERNEL_MAPPING
 
+    pin = kernel_pin("sonic-moe")
+    pinned = {"repo_id": pin.repo_id, **pin.load_kwargs}
     entry = _HUB_KERNEL_MAPPING.get("sonic-moe")
-    if entry is None or entry == _SONICMOE_HUB_ENTRY:
+    if entry is None or entry == pinned:
         return False
-    _HUB_KERNEL_MAPPING["sonic-moe"] = dict(_SONICMOE_HUB_ENTRY)
+    _HUB_KERNEL_MAPPING["sonic-moe"] = pinned
     return True
 
 
