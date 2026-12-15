@@ -527,7 +527,9 @@ def setup_deepspeed_env(cfg, stage=None):
         if stage == 3:
             os.environ["ACCELERATE_DEEPSPEED_ZERO3_INIT"] = "true"
 
-    device_count = torch.cuda.device_count()
+    device_count = (
+        torch.accelerator.device_count() if torch.accelerator.is_available() else 0
+    )
     if device_count == 1:
         os.environ.setdefault("WORLD_SIZE", "1")
         os.environ.setdefault("LOCAL_RANK", "0")
@@ -546,9 +548,12 @@ def setup_deepspeed_env(cfg, stage=None):
         os.environ["LOCAL_RANK"] = "0"  # force it in case not set
         os.environ["RANK"] = os.environ.get("LOCAL_RANK", "0")
         import deepspeed.comm as dist
+        from deepspeed.accelerator import get_accelerator
 
         dist.init_distributed(
-            dist_backend="nccl", auto_mpi_discovery=False, dist_init_required=True
+            dist_backend=get_accelerator().communication_backend_name(),
+            auto_mpi_discovery=False,
+            dist_init_required=True,
         )
     init_distributed_state()
 
