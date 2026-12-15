@@ -19,10 +19,20 @@ def _all_reduce_scalar(
 ) -> torch.Tensor:
     if not (dist.is_available() and dist.is_initialized()):
         return value
-    if dist.get_backend(group) != "nccl" or value.device.type != "cpu":
+    # nccl and xccl only reduce accelerator tensors
+    if (
+        dist.get_backend(group) not in ("nccl", "xccl")
+        or value.device.type != "cpu"
+        or not torch.accelerator.is_available()
+    ):
         dist.all_reduce(value, op=op, group=group)
         return value
-    staged = value.to(torch.device("cuda", torch.cuda.current_device()))
+    staged = value.to(
+        torch.device(
+            torch.accelerator.current_accelerator().type,
+            torch.accelerator.current_device_index(),
+        )
+    )
     dist.all_reduce(staged, op=op, group=group)
     return staged.to(value.device)
 
