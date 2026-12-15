@@ -130,4 +130,5 @@ def test_contiguous_shapes_reuse_compiled_kernels(activation):
         sizes.append(
             tuple(len(k.device_caches[device][0]) for k in (fwd_kernel, bwd_kernel))
         )
+    assert all(size > 0 for size in sizes[0])
     assert sizes[0] == sizes[1] == sizes[2]

@@ -97,20 +97,22 @@ def test_relu2_gpu_empty_tensors(shape):
     assert dx.shape == shape and dx.is_contiguous()
 
 
-@pytest.mark.gpu
-@pytest.mark.skipif(not gpu_available(), reason="GPU required")
-def test_relu2_backward_size_mismatch_raises():
-    x = torch.randn(4, 8, device=DEVICE_TYPE)
-    grad = torch.randn(8, 5, device=DEVICE_TYPE)
-
-    with pytest.raises(ValueError, match="same number of elements"):
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            DEVICE_TYPE,
+            marks=[
+                pytest.mark.gpu,
+                pytest.mark.skipif(not gpu_available(), reason="GPU required"),
+            ],
+        ),
+    ],
+)
+@pytest.mark.parametrize("grad_shape", [(8, 4), (1, 8), (8, 5)])
+def test_relu2_backward_rejects_mismatched_shapes(device, grad_shape):
+    x = torch.randn(4, 8, device=device)
+    grad = torch.randn(grad_shape, device=device)
+    with pytest.raises(ValueError, match="same shape"):
         relu2_backward(grad, x)
-
-
-@pytest.mark.gpu
-@pytest.mark.skipif(not gpu_available(), reason="GPU required")
-def test_relu2_backward_accepts_equal_numel_reshaped_gradient():
-    x = torch.randn(4, 8, device=DEVICE_TYPE)
-    grad = torch.randn(8, 4, device=DEVICE_TYPE)
-    expected = grad.reshape_as(x) * (2 * x.clamp_min(0))
-    torch.testing.assert_close(relu2_backward(grad, x), expected)

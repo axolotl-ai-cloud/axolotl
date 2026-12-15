@@ -4,8 +4,6 @@ import torch
 import triton
 import triton.language as tl
 
-from axolotl.kernels.utils import validate_elementwise_inputs
-
 
 @triton.jit
 def _relu2_forward(x, out, count, BLOCK: tl.constexpr):
@@ -36,9 +34,10 @@ def relu2_forward(x: torch.Tensor) -> torch.Tensor:
 
 
 def relu2_backward(grad: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    if grad.shape != x.shape:
+        raise ValueError("grad and x must have the same shape")
     if not (x.is_cuda or x.is_xpu):
         return grad * (2 * x.clamp_min(0))
-    validate_elementwise_inputs(grad, x)
     x = x.contiguous()
     grad = grad.contiguous()
     result = torch.empty_like(x)
