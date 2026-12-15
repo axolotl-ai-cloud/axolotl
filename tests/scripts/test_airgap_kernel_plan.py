@@ -463,7 +463,7 @@ def test_plan_command_writes_plan_and_deps(tmp_path, monkeypatch, capsys):
     hub = FakeHub({"org/name": {variant: mod.VariantInfo(python_depends=["einops"])}})
     monkeypatch.setattr(mod, "Hub", lambda: hub)
     (tmp_path / "cfg.yml").write_text("base_model: org/model\n")
-    (tmp_path / "pins.txt").write_text("torch==2.14.0+cu130\n")
+    (tmp_path / "pins.txt").write_text("torch==2.14.0+cu130\neinops==0.8.1\n")
     argv = [
         "plan",
         *("--config", str(tmp_path / "cfg.yml")),
@@ -523,6 +523,7 @@ def test_plan_command_writes_plan_and_deps(tmp_path, monkeypatch, capsys):
     assert kernel["repo_id"] == "org/name"
     assert kernel["op"] is None and kernel["required"] is True
     assert (tmp_path / "deps.in").read_text() == "einops\n"
+    assert plan["python_depends_resolved"] == {"einops": "0.8.1"}
     assert "org/name@main" in capsys.readouterr().err
 
     discovery.update(complete=False, why="no config.json for org/model")
@@ -547,7 +548,7 @@ def test_discover_model_records_what_it_could_not_read(tmp_path, monkeypatch):
 
     facts, record = mod.discover_model(write("custom_remote_code"))
     assert facts == ModelFacts(model_type="custom_remote_code")
-    assert not record["complete"] and "no modeling module" in record["why"]
+    assert not record["complete"] and "cannot import" in record["why"]
 
     (tmp_path / "config.json").unlink()
     import huggingface_hub
@@ -562,6 +563,54 @@ def test_discover_model_records_what_it_could_not_read(tmp_path, monkeypatch):
 
     _, record = mod.discover_model({})
     assert record["why"] == "the config names no base model"
+
+
+def test_discover_model_reports_a_modeling_module_that_fails_to_import(
+    tmp_path, monkeypatch
+):
+    import importlib
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "gpt_oss"}))
+    real_import = importlib.import_module
+
+    def broken(name, *args, **kwargs):
+        if name.endswith("modeling_gpt_oss"):
+            raise ImportError("libsomething.so: cannot open shared object file")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", broken)
+    facts, record = mod.discover_model({"base_model": str(tmp_path)})
+
+    assert facts == ModelFacts(model_type="gpt_oss")
+    assert not record["complete"]
+    assert "libsomething.so" in record["why"]
+
+
+def test_resolved_dependencies_read_the_target_pins():
+    pins = {"nvidia-cutlass-dsl": "4.5.0", "apache-tvm-ffi": "0.1.9"}
+    requirements = ["nvidia-cutlass-dsl[cu13]", "apache-tvm-ffi", "einops"]
+    assert mod.resolved_dependencies(requirements, pins) == {
+        "nvidia-cutlass-dsl": "4.5.0",
+        "apache-tvm-ffi": "0.1.9",
+        "einops": None,
+    }
+
+
+def test_dependency_problem():
+    import importlib.metadata
+
+    installed = importlib.metadata.version("pytest")
+    assert mod.dependency_problem("pytest", None) is None
+    assert mod.dependency_problem("pytest", installed) is None
+    assert mod.dependency_problem(f"pytest[extra]=={installed}", installed) is None
+    assert mod.dependency_problem("pytest==0.0.1", None) == f"is {installed}"
+    assert (
+        mod.dependency_problem("pytest", "0.0.1")
+        == f"is {installed}, the bundle resolved 0.0.1"
+    )
+    assert mod.dependency_problem("surely-not-installed[cu13]", None) == (
+        "is not installed"
+    )
 
 
 def _check_fixture(tmp_path, monkeypatch, *, commit="c0ffee", variant="v"):
@@ -638,6 +687,8 @@ def test_check_fails_missing_kernels_and_dependencies(tmp_path, monkeypatch, cap
         ({"versions": {"kernels": "0.0.1"}}, "the plan was built with 0.0.1"),
         ({"config": "base_model: org/other\n"}, "differs from the config"),
         ({"schema_version": 2}, "schema_version 2"),
+        ({"depends": ["pytest==0.0.1"]}, "kernel dependency pytest==0.0.1 is"),
+        ({"resolved": {"pytest": "0.0.1"}}, "the bundle resolved 0.0.1"),
     ],
 )
 def test_check_enforces_the_lock(tmp_path, monkeypatch, capsys, drift, message):
@@ -649,6 +700,8 @@ def test_check_enforces_the_lock(tmp_path, monkeypatch, capsys, drift, message):
     )
     plan["versions"].update(drift.get("versions", {}))
     plan["schema_version"] = drift.get("schema_version", 1)
+    plan["python_depends"] = drift.get("depends", plan["python_depends"])
+    plan["python_depends_resolved"] = drift.get("resolved", {})
     if "config" in drift:
         config.write_text(drift["config"])
     path.write_text(json.dumps(plan))

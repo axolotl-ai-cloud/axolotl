@@ -179,6 +179,8 @@ step_staging_env() {
     uv venv --clear --python 3.12 "$STAGING_VENV"
     uv pip install --python "$STAGING_VENV/bin/python" --torch-backend "$TORCH_BACKEND" "$whl"
   fi
+  # written last: the pins this environment was completely built from
+  planner_pins "$BUNDLE/requirements.target.txt" > "$STAGING_VENV/.planner-pins"
 }
 
 write_config() {
@@ -203,38 +205,48 @@ planner_pins() {
   grep -E -i '^(torch|transformers|trl|kernels|huggingface[-_]hub|apache[-_]tvm[-_]ffi)==' "$1" | sort
 }
 
+# The kernel dependencies and pins a plan was made with.
+kernel_plan_state() {
+  cat "$BUNDLE/kernel-deps.in"
+  sha256sum < "$BUNDLE/requirements.target.txt"
+}
+
 step_kernel_plan() {
   log "plan Hub kernels ($KERNELS) for ${TARGET_GPU:-any GPU}"
   [ -x "$STAGING_VENV/bin/python" ] || die "run the staging_env step first"
   # plan from the config that ships, so its hash in the plan matches on the target
   write_config
-  local deps="$BUNDLE/kernel-deps.in" old_deps="$BUNDLE/kernel-deps.before"
-  local before="$BUNDLE/requirements.before-kernels.txt" added="$BUNDLE/requirements.kernel-deps.txt"
-  local round
+  local before="$BUNDLE/requirements.before-kernels.txt" round settled
   # A kernel's Python dependencies change the pins, and the pins (torch, tvm-ffi,
   # the libraries holding the kernel tables) decide the plan. Repeat until a plan
-  # asks for the dependencies the pins were resolved with.
+  # is made from pins and a staging environment that already hold its dependencies.
   for round in 1 2 3 4; do
-    if [ -f "$deps" ]; then cp "$deps" "$old_deps"; else : > "$old_deps"; fi
     run_kernel_plan
-    if cmp -s "$deps" "$old_deps"; then
-      rm -f "$old_deps"
+    # Written only once the wheels are in and the staging environment is in sync, so
+    # a run that died part way is not mistaken for a finished one.
+    local applied="$STAGING_VENV/.kernel-deps.applied"
+    if [ -f "$applied" ] && [ "$(kernel_plan_state)" = "$(cat "$applied")" ]; then
       return 0
     fi
-    log "kernel dependencies changed (round $round); resolving again"
-    cat "$deps"
-    cp "$BUNDLE/requirements.target.txt" "$before"
-    step_resolve
-    comm -13 <(sort "$before") <(sort "$BUNDLE/requirements.target.txt") \
-      | { grep -v -E -i "$NOWHEEL_RE" || true; } > "$added"
-    [ ! -s "$added" ] || download_wheels "$added"
-    if ! cmp -s <(planner_pins "$before") <(planner_pins "$BUNDLE/requirements.target.txt"); then
+    settled=1
+    if [ -s "$BUNDLE/kernel-deps.in" ]; then
+      log "apply kernel dependencies (round $round)"
+      cat "$BUNDLE/kernel-deps.in"
+      cp "$BUNDLE/requirements.target.txt" "$before"
+      step_resolve
+      cmp -s "$before" "$BUNDLE/requirements.target.txt" || settled=0
+      rm -f "$before"
+      # every pin, not the difference: an earlier attempt may have stopped mid-download
+      download_wheels "$BUNDLE/requirements.binary.txt"
+    fi
+    if ! cmp -s <(planner_pins "$BUNDLE/requirements.target.txt") "$STAGING_VENV/.planner-pins" 2>/dev/null; then
       log "planner inputs changed; rebuilding the staging environment"
       step_staging_env
+      settled=0
     fi
-    rm -f "$before" "$added"
+    kernel_plan_state > "$STAGING_VENV/.kernel-deps.applied"
+    [ "$settled" = 0 ] || return 0
   done
-  rm -f "$old_deps"
   die "the kernel plan and its Python dependencies did not settle after $round rounds"
 }
 

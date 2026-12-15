@@ -467,25 +467,59 @@ def discover_model(cfg) -> tuple[Any, dict]:
     Without them a model-declared flash kernel or a causal conv kernel can be
     missing from the plan, so the plan says when discovery fell short.
     """
-    import importlib.util
+    import importlib
 
     from axolotl.utils.hub_kernels import model_facts
 
     model_type, why = base_model_type(cfg)
     if model_type is not None:
         module = f"transformers.models.{model_type}.modeling_{model_type}"
+        # model_facts reads this module and returns no facts when it cannot
         try:
-            found = importlib.util.find_spec(module) is not None
-        except ImportError:
-            found = False
-        if not found:
-            why = f"transformers has no modeling module for model_type {model_type!r}"
+            importlib.import_module(module)
+        except Exception as err:  # noqa: BLE001
+            why = f"cannot import {module}: {type(err).__name__}: {err}"
     record = {"model_type": model_type, "complete": why is None, "why": why}
     return model_facts(model_type), record
 
 
 def config_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _distribution(requirement: str) -> str:
+    name = re.split(r"[\[<>=!~; ]", requirement.strip(), maxsplit=1)[0]
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def resolved_dependencies(
+    requirements: Iterable[str], pins: dict[str, str]
+) -> dict[str, str | None]:
+    """The version the target's pins hold each kernel dependency at, if any yet."""
+    return {
+        _distribution(requirement): pins.get(_distribution(requirement))
+        for requirement in requirements
+    }
+
+
+def dependency_problem(requirement: str, resolved: str | None) -> str | None:
+    """Why the installed distribution does not satisfy a kernel dependency."""
+    from packaging.requirements import InvalidRequirement, Requirement
+
+    name = _distribution(requirement)
+    try:
+        installed = importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return "is not installed"
+    try:
+        specifier = Requirement(requirement).specifier
+    except InvalidRequirement:
+        specifier = None
+    if specifier and not specifier.contains(installed, prereleases=True):
+        return f"is {installed}"
+    if resolved is not None and installed != resolved:
+        return f"is {installed}, the bundle resolved {resolved}"
+    return None
 
 
 def package_versions() -> dict[str, str | None]:
@@ -530,6 +564,9 @@ def cmd_plan(args) -> int:
         "model": discovery,
         **build_plan(requests, target, Hub()),
     }
+    plan["python_depends_resolved"] = resolved_dependencies(
+        plan["python_depends"], pins
+    )
     incomplete = None if discovery is None or discovery["complete"] else discovery
 
     Path(args.out).write_text(json.dumps(plan, indent=2) + "\n")
@@ -623,13 +660,19 @@ def cmd_check(args) -> int:
             differs(f"{label}: {'; '.join(problems)}")
         else:
             print(f"ok   {label}: {kernel['variant']} at {commit[:12]}")
+    resolved = plan.get("python_depends_resolved") or {}
     for requirement in plan.get("python_depends", []):
-        name = re.split(r"[\[<>=!~ ]", requirement, maxsplit=1)[0]
-        try:
-            importlib.metadata.version(name)
-        except importlib.metadata.PackageNotFoundError:
+        problem = dependency_problem(
+            requirement, resolved.get(_distribution(requirement))
+        )
+        if problem is None:
+            continue
+        message = f"kernel dependency {requirement} {problem}"
+        if problem == "is not installed":
             failures += 1
-            print(f"FAIL kernel dependency {requirement} is not installed")
+            print(f"FAIL {message}")
+        else:
+            differs(message)
     return 1 if failures else 0
 
 
