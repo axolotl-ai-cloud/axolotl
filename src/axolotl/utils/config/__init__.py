@@ -34,7 +34,10 @@ from axolotl.utils.activation_checkpointing import (
 )
 from axolotl.utils.bench import log_gpu_memory_usage
 from axolotl.utils.dict import DictDefault
-from axolotl.utils.environment import is_bf16_natively_supported
+from axolotl.utils.environment import (
+    fp16_fallback_conflict,
+    is_bf16_natively_supported,
+)
 from axolotl.utils.logging import get_logger
 from axolotl.utils.schemas.datasets import (
     DPODataset,
@@ -177,6 +180,12 @@ def resolve_dtype(cfg):
     ):  # if we use ray we want to defer this check to the worker node
         if is_bf16_natively_supported():
             LOG.debug("bf16 support detected, enabling for this configuration.")
+            cfg.bf16 = True
+        elif conflict := fp16_fallback_conflict(cfg):
+            LOG.warning(
+                f"bf16: auto found no native bf16 support, but {conflict} rules out "
+                "the fp16 fallback, so training keeps slow emulated bf16."
+            )
             cfg.bf16 = True
         else:
             LOG.debug("bf16 support not detected, disabling for this configuration.")

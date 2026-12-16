@@ -32,6 +32,7 @@ from axolotl.utils.distributed import (
 )
 from axolotl.utils.environment import (
     check_cuda_p2p_ib_support,
+    fp16_fallback_conflict,
     is_bf16_natively_supported,
 )
 from axolotl.utils.logging import get_logger
@@ -678,7 +679,11 @@ def prepare_optim_env(cfg):
 
     if cfg.fp8:
         os.environ["ACCELERATE_MIXED_PRECISION"] = "fp8"
-    elif (cfg.bf16 == "auto" and is_bf16_natively_supported()) or cfg.bf16 is True:
+    elif cfg.bf16 is True or (
+        # Ray never resolves `auto`, so its workers train in bf16
+        cfg.bf16 == "auto"
+        and (cfg.use_ray or is_bf16_natively_supported() or fp16_fallback_conflict(cfg))
+    ):
         os.environ["ACCELERATE_MIXED_PRECISION"] = "bf16"
     elif cfg.fp16:
         os.environ["ACCELERATE_MIXED_PRECISION"] = "fp16"

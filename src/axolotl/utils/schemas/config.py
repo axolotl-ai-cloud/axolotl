@@ -2087,7 +2087,7 @@ class AxolotlConfigWCapabilities(AxolotlInputConfig):
                 and (self.bf16 is True or self.bfloat16 is True)
             ):
                 LOG.warning(
-                    "bf16 requested, but this GPU has no native bf16 support (requires Ampere series or above). Training may fail or fall back to slow emulation; `fp16: true` with `float32: true` is faster on these GPUs."
+                    "bf16 requested, but this GPU has no native bf16 support (requires Ampere series or above). Training may fail or fall back to slow emulation. For faster training, replace bf16 with `fp16: true` (full fine-tunes also need `float32: true`)."
                 )
         return self
 

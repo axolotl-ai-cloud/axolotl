@@ -58,6 +58,24 @@ def is_bf16_natively_supported() -> bool:
     return is_torch_bf16_gpu_available()
 
 
+def fp16_fallback_conflict(cfg) -> str | None:
+    """The explicit setting that rules out the `bf16: auto` fp16 fallback, if any.
+
+    Without native bf16, `bf16: auto` falls back to fp16 AMP, plus `float32: true`
+    for full fine-tunes. When that would contradict the config, `auto` keeps
+    emulated bf16 instead.
+    """
+    if cfg.bfloat16:
+        return "`bfloat16: true`"
+    if cfg.adapter or cfg.fp16 is False or cfg.float16:
+        return None  # no `float32` is set for these
+    if cfg.float32 is False:
+        return "`float32: false`"
+    if cfg.cut_cross_entropy and not cfg.fsdp_config:
+        return "`cut_cross_entropy: true` without FSDP2"
+    return None
+
+
 def get_package_version(package: str) -> Version:
     version_str = version(package)
     return parse(version_str)

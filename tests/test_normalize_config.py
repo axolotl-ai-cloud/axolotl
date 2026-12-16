@@ -426,6 +426,29 @@ class NormalizeConfigTestCase(unittest.TestCase):
         self.assertEqual(cfg.torch_dtype, torch.float16)
 
     @patch("axolotl.utils.config.is_bf16_natively_supported")
+    def test_bf16_auto_keeps_emulated_bf16_on_conflict(self, mock_bf16_avail):
+        # settings that the fp16 fallback would contradict keep emulated bf16
+        mock_bf16_avail.return_value = False
+        for overrides in (
+            {"bfloat16": True},
+            {"bfloat16": True, "adapter": "lora"},
+            {"float32": False},
+            {"cut_cross_entropy": True},
+        ):
+            with self.subTest(**overrides):
+                cfg = self._get_base_cfg()
+                cfg.bf16 = "auto"
+                cfg.fp16 = None
+                cfg.update(overrides)
+
+                normalize_config(cfg)
+
+                self.assertTrue(cfg.bf16)
+                self.assertFalse(cfg.fp16)
+                self.assertFalse(cfg.float32)
+                self.assertEqual(cfg.torch_dtype, torch.bfloat16)
+
+    @patch("axolotl.utils.config.is_bf16_natively_supported")
     def test_bf16_disables_fp16(self, mock_bf16_avail):
         cfg = self._get_base_cfg()
         cfg.bf16 = True
