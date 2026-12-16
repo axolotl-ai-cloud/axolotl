@@ -404,7 +404,9 @@ def select_ops(
         else:
             ops.append(KernelOp("expert_gemm_nvfp4", "marlin"))
 
-    fla_mamba = (cfg.get("model_config") or {}).get("mamba_backend") == "fla"
+    # validation stores the `model_config` alias as `overrides_of_model_config`
+    model_config = cfg.get("overrides_of_model_config") or cfg.get("model_config")
+    fla_mamba = (model_config or {}).get("mamba_backend") == "fla"
     if cfg.get("use_kernels"):
         ops.append(KernelOp("layer_kernelize", "transformers"))
     elif model.has_causal_conv or fla_mamba:

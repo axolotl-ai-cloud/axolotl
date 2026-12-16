@@ -466,8 +466,9 @@ def test_causal_conv_model_without_use_kernels():
     assert config_kernels({}, model=ModelFacts("llama")) == []
 
 
-def test_fla_mamba_backend():
-    cfg = {"model_config": {"mamba_backend": "fla"}}
+@pytest.mark.parametrize("key", ["model_config", "overrides_of_model_config"])
+def test_fla_mamba_backend(key):
+    cfg = {key: {"mamba_backend": "fla"}}
     facts = ModelFacts("mamba2", has_causal_conv=True)
     assert _ops(cfg, model=facts) == [("causal_conv", "hub"), ("ssm_scan", "fla")]
     requests = config_kernels(cfg, model=facts)
