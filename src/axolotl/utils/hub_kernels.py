@@ -385,9 +385,13 @@ def select_ops(
     known = capability_tuple(capability)
     ops: list[KernelOp] = []
 
-    attn = effective_attention(cfg.get("attn_implementation"), model)
+    requested = cfg.get("attn_implementation")
+    attn = effective_attention(requested, model)
     if attn:
         ops.append(KernelOp("attention", attn))
+    # config validation loads the requested flash kernel before transformers rewrites it
+    if requested in ("flash_attention_2", "flash_attention_3") and attn != requested:
+        ops.append(KernelOp("attention_validation", requested))
 
     if cfg.get("rl") == "grpo":
         ops.append(_tree_attention_op(capability))
@@ -436,6 +440,12 @@ def op_artifacts(
         if kernel is None:
             return []
         return [request(kernel, f"attn_implementation: {impl}", True)]
+
+    if op.op == "attention_validation":
+        kernel = attention_kernel(op.impl)
+        if kernel is None:
+            return []
+        return [request(kernel, f"attn_implementation: {op.impl} validation", True)]
 
     if op.op == "tree_attention":
         return [

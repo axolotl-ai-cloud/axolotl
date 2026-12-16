@@ -328,8 +328,11 @@ def test_select_requests_auto_uses_the_model_facts():
         compatible_flash_implementations=("kernels-community/vllm-flash-attn3",),
     )
     cfg = {"attn_implementation": "flash_attention_2"}
-    (request,) = mod.select_requests(["auto"], cfg, facts, None)
-    assert request.kernel.repo_id == "kernels-community/vllm-flash-attn3"
+    requests = mod.select_requests(["auto"], cfg, facts, None)
+    assert [request.kernel.repo_id for request in requests] == [
+        "kernels-community/vllm-flash-attn3",
+        "kernels-community/flash-attn2",
+    ]
 
 
 def test_select_requests_rejects_unknown():

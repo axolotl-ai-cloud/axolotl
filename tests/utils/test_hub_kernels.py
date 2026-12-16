@@ -293,17 +293,20 @@ def test_effective_attention_skips_kernels_without_a_cuda_build():
 
 def test_gpt_oss_flash_attention_2_plans_the_model_kernel():
     cfg = {"attn_implementation": "flash_attention_2"}
-    (request,) = config_kernels(cfg, model=model_facts("gpt_oss"))
-    assert request.kernel == hub_kernels.attention_kernel(VLLM_FA3)
-    assert request.kernel.repo_id != "kernels-community/flash-attn2"
-    assert request.op == "attention"
-    assert request.required
+    model, validation = config_kernels(cfg, model=model_facts("gpt_oss"))
+    assert model.kernel == hub_kernels.attention_kernel(VLLM_FA3)
+    assert model.op == "attention"
+    assert model.required
+    # the config validator still loads the requested kernel on the target
+    assert validation.kernel == hub_kernels.attention_kernel("flash_attention_2")
+    assert validation.op == "attention_validation"
+    assert validation.required
 
 
 def test_model_kernel_outside_kernels_community():
     cfg = {"attn_implementation": "flash_attention_2"}
-    (request,) = config_kernels(cfg, model=model_facts("minimax_m3_vl"))
-    assert request.kernel == HubKernel("MiniMaxAI/msa", version=1)
+    model, _validation = config_kernels(cfg, model=model_facts("minimax_m3_vl"))
+    assert model.kernel == HubKernel("MiniMaxAI/msa", version=1)
 
 
 def test_op_artifacts_apply_the_rewrite_to_a_requested_impl():
