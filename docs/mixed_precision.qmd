@@ -49,8 +49,8 @@ BF16 (Brain Float 16) offers better numerical stability than FP16 and is the rec
 
 ```{.yaml}
 # Automatic BF16 detection (recommended)
-# BF16 only on GPUs with native support (Ampere or newer); Turing/Volta (e.g. T4)
-# fall back to FP16, and full fine-tunes also get `float32: true`
+# On Turing/Volta (e.g. T4), auto defaults to FP16 autocast.
+# Full fine-tunes also get FP32 master weights when compatible.
 bf16: auto
 
 # Or explicitly enable
@@ -59,6 +59,8 @@ bf16: true
 # For evaluation with BF16
 bf16: full  # Equivalent to bf16_full_eval in the HF trainer
 ```
+
+On GPUs with emulated BF16, `bf16: auto` keeps BF16 when you request `bfloat16: true`. For full fine-tunes it also keeps BF16 when `float32: false` prevents FP32 master weights or when Cut Cross Entropy would receive an FP32 classifier. With FSDP2, the root parameter policy determines the classifier dtype. Ray resolves automatic precision on the worker.
 
 ### FP32 master weights {#sec-fp32-masters}
 

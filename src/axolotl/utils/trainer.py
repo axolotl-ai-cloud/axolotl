@@ -17,6 +17,7 @@ from datasets import Dataset, IterableDataset, disable_caching, enable_caching
 from torch.utils.data import DataLoader, RandomSampler, SequentialSampler
 
 from axolotl.utils.activation_checkpointing import fsdp_checkpointing_enabled
+from axolotl.utils.config import resolve_auto_precision
 from axolotl.utils.data.packing import (  # noqa: F401  (re-exported)
     add_position_ids,
     filter_sequences_by_length,
@@ -30,11 +31,7 @@ from axolotl.utils.distributed import (
     reduce_and_broadcast,
     resolve_cfg_mesh,
 )
-from axolotl.utils.environment import (
-    check_cuda_p2p_ib_support,
-    fp16_fallback_conflict,
-    is_bf16_natively_supported,
-)
+from axolotl.utils.environment import check_cuda_p2p_ib_support
 from axolotl.utils.logging import get_logger
 from axolotl.utils.samplers import MultipackBatchSampler, get_dataset_lengths
 
@@ -647,6 +644,18 @@ def apply_plugin_distributed_env(cfg) -> dict[str, str]:
 
 
 def prepare_optim_env(cfg):
+    # Only the Ray worker has validated device capabilities.
+    if not cfg.use_ray or cfg.capabilities is not None:
+        resolve_auto_precision(cfg)
+    if cfg.fp8:
+        os.environ["ACCELERATE_MIXED_PRECISION"] = "fp8"
+    elif cfg.bf16 is True or cfg.bfloat16:
+        os.environ["ACCELERATE_MIXED_PRECISION"] = "bf16"
+    elif cfg.fp16:
+        os.environ["ACCELERATE_MIXED_PRECISION"] = "fp16"
+    else:
+        os.environ["ACCELERATE_MIXED_PRECISION"] = "no"
+
     apply_plugin_distributed_env(cfg)
 
     if cfg.ddp_timeout:
@@ -676,19 +685,6 @@ def prepare_optim_env(cfg):
 
     setup_parallelism_envs(cfg)
     setup_torch_compile_env(cfg)
-
-    if cfg.fp8:
-        os.environ["ACCELERATE_MIXED_PRECISION"] = "fp8"
-    elif cfg.bf16 is True or (
-        # Ray never resolves `auto`, so its workers train in bf16
-        cfg.bf16 == "auto"
-        and (cfg.use_ray or is_bf16_natively_supported() or fp16_fallback_conflict(cfg))
-    ):
-        os.environ["ACCELERATE_MIXED_PRECISION"] = "bf16"
-    elif cfg.fp16:
-        os.environ["ACCELERATE_MIXED_PRECISION"] = "fp16"
-    else:
-        os.environ["ACCELERATE_MIXED_PRECISION"] = "no"
 
 
 def setup_trainer(

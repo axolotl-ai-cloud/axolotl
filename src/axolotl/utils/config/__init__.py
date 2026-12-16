@@ -171,39 +171,42 @@ def choose_device(cfg):
         cfg.device_map = None
 
 
-def resolve_dtype(cfg):
-    if cfg.float32 and cfg.bf16 == "auto" and not cfg.fp16:
-        # AMP stays explicit with FP32 weights: `bf16: auto` does not turn autocast on
+def resolve_auto_precision(cfg):
+    """Set AMP and master weights before Accelerate reads the environment."""
+    if cfg.bf16 != "auto":
+        return
+    if cfg.fp16 or cfg.float32:
         cfg.bf16 = False
-    if (
-        not cfg.fp16 and cfg.bf16 == "auto" and not cfg.use_ray
-    ):  # if we use ray we want to defer this check to the worker node
-        if is_bf16_natively_supported():
-            LOG.debug("bf16 support detected, enabling for this configuration.")
-            cfg.bf16 = True
-        elif conflict := fp16_fallback_conflict(cfg):
+        return
+
+    native = (cfg.capabilities or {}).get("bf16")
+    if native is None:
+        native = is_bf16_natively_supported()
+    if native:
+        cfg.bf16 = True
+        return
+    if conflict := fp16_fallback_conflict(cfg):
+        LOG.warning(
+            f"bf16: auto found no native bf16 support, but {conflict} rules out "
+            "the fp16 fallback, so training keeps emulated bf16."
+        )
+        cfg.bf16 = True
+        return
+
+    cfg.bf16 = False
+    if cfg.fp16 is None and not cfg.float16:
+        cfg.fp16 = True
+        if not cfg.adapter:
+            cfg.float32 = True
             LOG.warning(
-                f"bf16: auto found no native bf16 support, but {conflict} rules out "
-                "the fp16 fallback, so training keeps slow emulated bf16."
+                "bf16: auto found no native bf16 support, so this full "
+                "fine-tune uses fp16 autocast with FP32 master weights "
+                "(`float32: true`). Set `bf16: true` to force emulated bf16."
             )
-            cfg.bf16 = True
-        else:
-            LOG.debug("bf16 support not detected, disabling for this configuration.")
-            cfg.bf16 = False
-            if cfg.fp16 is None and not cfg.float16:
-                cfg.fp16 = True
-                if not cfg.adapter and not cfg.float32:
-                    # fp16 AMP cannot unscale fp16 gradients, so keep FP32 master weights
-                    cfg.float32 = True
-                    LOG.warning(
-                        "bf16: auto found no native bf16 support, so this full "
-                        "fine-tune uses fp16 autocast with FP32 master weights "
-                        "(`float32: true`). Set `bf16: true` to force emulated bf16."
-                    )
 
-    if cfg.fp16 and cfg.bf16 == "auto":
-        cfg.bf16 = False
 
+def resolve_dtype(cfg):
+    resolve_auto_precision(cfg)
     if cfg.device == "mps":
         cfg.load_in_8bit = False
         cfg.tf32 = False

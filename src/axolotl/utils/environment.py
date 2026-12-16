@@ -13,6 +13,7 @@ from packaging.version import Version, parse
 from transformers.utils import is_torch_bf16_gpu_available
 
 from axolotl.utils.logging import get_logger
+from axolotl.utils.precision.fsdp2 import fsdp2_uses_half_params
 
 LOG = get_logger(__name__)
 
@@ -71,8 +72,10 @@ def fp16_fallback_conflict(cfg) -> str | None:
         return None  # no `float32` is set for these
     if cfg.float32 is False:
         return "`float32: false`"
-    if cfg.cut_cross_entropy and not cfg.fsdp_config:
-        return "`cut_cross_entropy: true` without FSDP2"
+    if cfg.cut_cross_entropy and not fsdp2_uses_half_params(
+        cfg.fsdp_config, autocast=True
+    ):
+        return "`cut_cross_entropy: true` without half-precision FSDP2 parameters"
     return None
 
 
