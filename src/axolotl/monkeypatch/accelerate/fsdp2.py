@@ -945,7 +945,13 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
             # (size-1) dp_shard mesh: the all-gather is a no-op and each rank keeps its own slice.
             # Under dp_replicate x ep that mesh keeps dp_replicate as the outer dim, so the
             # replicas' expert grads all-reduce like any other HSDP param.
-            device_type = mesh.device_type if mesh is not None else "cuda"
+            device_type = (
+                mesh.device_type
+                if mesh is not None
+                else (
+                    torch.accelerator.current_accelerator() or torch.device("cuda")
+                ).type
+            )
             expert_mesh = per_rank_expert_mesh(mesh, device_type)
             root = expert_mesh._get_root_mesh()
             model._ep_lora_group = (

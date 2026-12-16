@@ -21,13 +21,18 @@ from .lora_ops import _block_r_for_rank, _bucket_m
 
 
 def _device_shared_mem_optin() -> int:
-    """Opt-in max dynamic shared memory per block for the current CUDA device (bytes). Returns a
-    large sentinel when CUDA is unavailable so the big-SMEM config is chosen by default."""
+    """Opt-in max dynamic shared memory per block for the current CUDA device, or the local memory
+    of the current XPU (bytes). Returns a large sentinel with no GPU so the big-SMEM config is chosen
+    by default."""
     try:
         if torch.cuda.is_available():
             return torch.cuda.get_device_properties(
                 torch.cuda.current_device()
             ).shared_memory_per_block_optin
+        if torch.xpu.is_available():
+            return torch.xpu.get_device_properties(
+                torch.xpu.current_device()
+            ).local_mem_size
     except Exception:  # pylint: disable=broad-except
         pass
     return 1 << 30

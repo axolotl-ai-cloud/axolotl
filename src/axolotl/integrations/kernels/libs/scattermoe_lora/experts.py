@@ -687,7 +687,7 @@ def set_fp4_dx_prefer_fp8(flag):
 
 
 def _on_input_device(fn):
-    """Run the experts forward under the input's CUDA device context.
+    """Run the experts forward under the input's device context.
 
     Under single-process multi-GPU (device_map naive model-parallel) a MoE layer may live on a
     non-default device; the autotuned Triton kernels' ``do_bench`` benchmarking (and any implicit
@@ -699,6 +699,9 @@ def _on_input_device(fn):
     def wrapper(self, hidden_states, *args, **kwargs):
         if hidden_states.is_cuda:
             with torch.cuda.device(hidden_states.device):
+                return fn(self, hidden_states, *args, **kwargs)
+        if hidden_states.is_xpu:
+            with torch.xpu.device(hidden_states.device):
                 return fn(self, hidden_states, *args, **kwargs)
         return fn(self, hidden_states, *args, **kwargs)
 

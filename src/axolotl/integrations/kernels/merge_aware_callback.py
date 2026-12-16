@@ -116,8 +116,11 @@ class MergeAwareScheduleCallback(TrainerCallback):
         )
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             device = (
-                torch.device("cuda", torch.cuda.current_device())
-                if torch.distributed.get_backend() == "nccl"
+                torch.device(
+                    torch.accelerator.current_accelerator().type,
+                    torch.accelerator.current_device_index(),
+                )
+                if torch.distributed.get_backend() in ("nccl", "xccl")
                 else torch.device("cpu")
             )
             flag = torch.tensor(int(unsupported), device=device)
