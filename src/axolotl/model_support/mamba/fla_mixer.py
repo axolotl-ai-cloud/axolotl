@@ -10,16 +10,17 @@ from fla.layers.mamba import Mamba
 from fla.layers.mamba2 import Mamba2
 
 from axolotl.monkeypatch.models.mamba.modeling import _from_docs, _to_docs
-from axolotl.utils.hub_kernels import kernel_pin
+from axolotl.utils.hub_kernels import kernel_pin, pin_load_kwargs
 
 
 @lru_cache(maxsize=2)
 def _kernel_bindings(family):
     from kernels import get_kernel
 
-    ssm_pin, conv_pin = kernel_pin("mamba-ssm"), kernel_pin("causal-conv1d")
-    ssm = get_kernel(ssm_pin.repo_id, **ssm_pin.load_kwargs)
-    conv = get_kernel(conv_pin.repo_id, **conv_pin.load_kwargs)
+    ssm = get_kernel(kernel_pin("mamba-ssm").repo_id, **pin_load_kwargs("mamba-ssm"))
+    conv = get_kernel(
+        kernel_pin("causal-conv1d").repo_id, **pin_load_kwargs("causal-conv1d")
+    )
     names = {
         "selective_state_update": "ops.triton.selective_state_update",
     }

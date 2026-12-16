@@ -96,11 +96,14 @@ TREE_ATTENTION_FALLBACK = HubKernel("kernels-community/flash-attn2", version=3)
 TRL_TREE_ATTENTION = HubKernel("kernels-community/flash-attn3", version=1)
 TRL_TREE_ATTENTION_SM100 = HubKernel("kernels-community/flash-attn4", version=1)
 
-# the distribution that satisfies the config's flash check without a Hub kernel
+# the distribution transformers uses in place of the Hub kernel when it is installed
 FLASH_ATTENTION_PACKAGES = {
     "flash_attention_2": "flash-attn",
     "flash_attention_3": "flash-attn-3",
+    "flash_attention_4": "flash-attn-4",
 }
+# the flash requests config validation loads on the target
+VALIDATED_FLASH_ATTENTION = ("flash_attention_2", "flash_attention_3")
 
 PIN_ENTRY_POINT_GROUP = "axolotl.hub_kernel_pins"
 
@@ -181,6 +184,23 @@ def kernel_pin(name: str) -> HubKernel:
     if name in _config_pins:
         return _config_pins[name]
     return _entry_point_pins().get(name, DEFAULT_PINS[name])
+
+
+def pin_is_replaced(name: str) -> bool:
+    return kernel_pin(name) != DEFAULT_PINS[name]
+
+
+def pin_load_kwargs(name: str) -> dict[str, Any]:
+    """``kernels.get_kernel`` arguments for the pin ``name``.
+
+    A replaced pin is a repo the user or an installed package chose, so it is put on
+    the trust allowlist: kernels refuses a publisher the Hub does not mark as trusted.
+    """
+    pin = kernel_pin(name)
+    kwargs = dict(pin.load_kwargs)
+    if pin_is_replaced(name):
+        kwargs["trust_remote_code"] = [pin.repo_id]
+    return kwargs
 
 
 def _tree_attention_kernel(impl: str) -> HubKernel | None:
@@ -330,8 +350,13 @@ def lazy_kernels() -> dict[str, HubKernel]:
     return kernels
 
 
-def kernelize_kernels(device: str = "cuda") -> list[HubKernel]:
-    """Every repo ``use_kernels`` can swap a layer to on ``device``."""
+def kernelize_kernels(
+    device: str = "cuda", capability: str | None = None
+) -> list[HubKernel]:
+    """Every repo ``use_kernels`` can swap a layer to on ``device``.
+
+    With a ``capability``, entries for other compute capabilities are left out.
+    """
     from kernels import LayerRepository
     from transformers.integrations.hub_kernels import get_kernel_mapping_transformers
 
@@ -352,9 +377,25 @@ def kernelize_kernels(device: str = "cuda") -> list[HubKernel]:
                 )
             ] = None
 
+    known = capability_tuple(capability)
+    encoded = None if known is None else known[0] * 10 + known[1]
+
+    def matches(key) -> bool:
+        # a key is a device name, or a kernels Device narrowed to a capability range
+        if getattr(key, "type", key) != device:
+            return False
+        properties = getattr(key, "properties", None)
+        low = getattr(properties, "min_capability", None)
+        high = getattr(properties, "max_capability", None)
+        return encoded is None or (
+            (low is None or low <= encoded) and (high is None or encoded <= high)
+        )
+
     mapping = _with_compatible_kernel_versions(get_kernel_mapping_transformers())
     for devices in mapping.values():
-        visit(devices.get(device))
+        for key, node in devices.items():
+            if matches(key):
+                visit(node)
     return list(found)
 
 
@@ -372,10 +413,24 @@ def _tree_attention_op(capability: str | None) -> KernelOp:
 
 
 def _uses_kernels_plugin(cfg: Mapping[str, Any]) -> bool:
+    # plugins may also be named in the entry-point `module:Class` form
     return any(
-        str(plugin).rsplit(".", 1)[-1] == KERNELS_PLUGIN.rsplit(".", 1)[-1]
+        str(plugin).replace(":", ".").rsplit(".", 1)[-1]
+        == KERNELS_PLUGIN.rsplit(".", 1)[-1]
         for plugin in cfg.get("plugins") or []
     )
+
+
+def _uses_async_grpo(cfg: Mapping[str, Any]) -> bool:
+    """Only TRL's AsyncGRPOTrainer loads tree attention. GRPO, GDPO and
+    structured EBFT run on it with ``trl.async_prefetch``."""
+    rl = cfg.get("rl")
+    if rl == "ebft":
+        mode = (cfg.get("ebft") or {}).get("mode") or "structured"
+        on_async_trainer = mode == "structured"
+    else:
+        on_async_trainer = rl in ("grpo", "gdpo")
+    return on_async_trainer and bool((cfg.get("trl") or {}).get("async_prefetch"))
 
 
 def select_ops(
@@ -395,26 +450,45 @@ def select_ops(
     known = capability_tuple(capability)
     ops: list[KernelOp] = []
 
+    # validation stores the `model_kwargs` alias as `overrides_of_model_kwargs`;
+    # the loader lets top-level settings override it
+    model_kwargs = cfg.get("overrides_of_model_kwargs") or cfg.get("model_kwargs") or {}
     requested = cfg.get("attn_implementation")
-    attn = effective_attention(requested, model)
-    if attn:
-        # config validation loads the requested flash kernel before transformers rewrites it
-        package = FLASH_ATTENTION_PACKAGES.get(requested or "")
-        validated = package is not None and package not in packages
-        ops.append(
-            KernelOp(
-                "attention",
-                attn,
-                requested=requested if validated and attn != requested else None,
+    nested = model_kwargs.get("attn_implementation")
+    # transformers also takes a mapping of sub-config name to implementation
+    candidates = (
+        [requested]
+        if requested
+        else list(nested.values())
+        if isinstance(nested, Mapping)
+        else [nested]
+    )
+    # config validation loads the requested flash kernel before transformers rewrites it
+    validated = (
+        requested in VALIDATED_FLASH_ATTENTION
+        and FLASH_ATTENTION_PACKAGES[requested] not in packages
+    )
+    for candidate in dict.fromkeys(c for c in candidates if isinstance(c, str)):
+        attn = effective_attention(candidate, model)
+        if attn:
+            ops.append(
+                KernelOp(
+                    "attention",
+                    attn,
+                    requested=requested if validated and attn != requested else None,
+                )
             )
-        )
 
-    if cfg.get("rl") == "grpo":
+    if _uses_async_grpo(cfg):
         ops.append(_tree_attention_op(capability))
 
     plugin = _uses_kernels_plugin(cfg)
+    experts = cfg.get("experts_implementation")
     if plugin and cfg.get("use_sonicmoe"):
         ops.append(KernelOp("experts", "sonicmoe"))
+    elif experts in ("sonicmoe", "deepgemm"):
+        # transformers loads these without the plugin
+        ops.append(KernelOp("experts", experts))
     elif plugin and cfg.get("use_scattermoe"):
         ops.append(KernelOp("experts", "scattermoe"))
     if plugin:
@@ -423,13 +497,19 @@ def select_ops(
             ops.append(KernelOp("expert_gemm_nvfp4", "deepgemm", ("marlin",)))
         else:
             ops.append(KernelOp("expert_gemm_nvfp4", "marlin"))
+        # the blockwise fp8xfp8 grouped GEMM runs on Hopper and Blackwell
+        if known is None or known[0] in (9, 10):
+            ops.append(KernelOp("expert_gemm_fp8", "deepgemm", ("triton",)))
+        else:
+            ops.append(KernelOp("expert_gemm_fp8", "triton"))
 
     # validation stores the `model_config` alias as `overrides_of_model_config`
     model_config = cfg.get("overrides_of_model_config") or cfg.get("model_config")
     fla_mamba = (model_config or {}).get("mamba_backend") == "fla"
-    if cfg.get("use_kernels"):
+    if cfg.get("use_kernels") or model_kwargs.get("use_kernels"):
         ops.append(KernelOp("layer_kernelize", "transformers"))
-    elif model.has_causal_conv or fla_mamba:
+    # the causal-conv patch steps aside only for the top-level `use_kernels`
+    if not cfg.get("use_kernels") and (model.has_causal_conv or fla_mamba):
         ops.append(KernelOp("causal_conv", "hub"))
     if fla_mamba:
         ops.append(KernelOp("ssm_scan", "fla"))
@@ -442,8 +522,12 @@ def op_artifacts(
     *,
     model: ModelFacts | None = None,
     capability: str | None = None,
+    packages: Collection[str] = (),
 ) -> list[KernelRequest]:
-    """The Hub repos and refs ``op`` loads on a GPU of ``capability``."""
+    """The Hub repos and refs ``op`` loads on a GPU of ``capability``.
+
+    ``packages`` holds the normalized names of the target's distributions.
+    """
     model = model or ModelFacts()
     known = capability_tuple(capability)
 
@@ -452,10 +536,15 @@ def op_artifacts(
 
     if op.op == "attention":
         impl = effective_attention(op.impl, model)
+        # transformers takes the installed package over the Hub kernel
+        packaged = FLASH_ATTENTION_PACKAGES.get(impl or "") in packages
         return [
             request(kernel, reason, True)
             for kernel, reason in (
-                (attention_kernel(impl), f"attn_implementation: {impl}"),
+                (
+                    None if packaged else attention_kernel(impl),
+                    f"attn_implementation: {impl}",
+                ),
                 (
                     attention_kernel(op.requested),
                     f"attn_implementation: {op.requested} config validation",
@@ -466,31 +555,35 @@ def op_artifacts(
 
     if op.op == "tree_attention":
         return [
-            request(kernel, "rl: grpo tree attention", False)
+            request(kernel, "async GRPO tree attention", False)
             for impl in (op.impl, *op.allowed)
             if (kernel := _tree_attention_kernel(impl)) is not None
         ]
 
     if op.op == "experts":
-        if op.impl != "sonicmoe":
-            return []
-        return [
-            request(kernel_pin("sonic-moe"), "kernels plugin: sonicmoe experts", True)
-        ]
+        if op.impl == "sonicmoe":
+            return [request(kernel_pin("sonic-moe"), "sonicmoe experts", True)]
+        if op.impl == "deepgemm":
+            return [request(lazy_kernels()["deep-gemm"], "deepgemm experts", True)]
+        return []
 
-    if op.op == "expert_gemm_nvfp4":
-        if op.impl != "deepgemm" or (known is not None and known[0] != 10):
+    if op.op in ("expert_gemm_nvfp4", "expert_gemm_fp8"):
+        majors = (10,) if op.op == "expert_gemm_nvfp4" else (9, 10)
+        if op.impl != "deepgemm" or (known is not None and known[0] not in majors):
             return []
+        precision = "NVFP4" if op.op == "expert_gemm_nvfp4" else "FP8"
         return [
             request(
-                kernel_pin("deep-gemm"), "kernels plugin: grouped NVFP4 experts", False
+                kernel_pin("deep-gemm"),
+                f"kernels plugin: grouped {precision} experts",
+                False,
             )
         ]
 
     if op.op == "layer_kernelize":
         return [
             request(kernel, "use_kernels layer mapping", False)
-            for kernel in kernelize_kernels()
+            for kernel in kernelize_kernels(capability=capability)
         ]
 
     if op.op == "causal_conv":
@@ -520,7 +613,9 @@ def config_kernels(
     return merge_requests(
         artifact
         for op in select_ops(cfg, model=model, capability=capability, packages=packages)
-        for artifact in op_artifacts(op, model=model, capability=capability)
+        for artifact in op_artifacts(
+            op, model=model, capability=capability, packages=packages
+        )
     )
 
 
@@ -554,7 +649,7 @@ def all_kernels(capability: str | None = None) -> list[KernelRequest]:
         KernelRequest(
             kernel, "use_kernels layer mapping", op="layer_kernelize", required=False
         )
-        for kernel in kernelize_kernels()
+        for kernel in kernelize_kernels(capability=capability)
     )
     return merge_requests(requests)
 

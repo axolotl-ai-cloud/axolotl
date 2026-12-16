@@ -172,6 +172,7 @@ def validated_config(path: Path, target: Target, torch_version: str) -> dict:
 
     from axolotl.utils.config import prepare_plugins, validate_config
     from axolotl.utils.dict import DictDefault
+    from axolotl.utils.schemas.validation import skip_host_flash_attn_probe
 
     cfg = DictDefault(yaml.safe_load(path.read_text()) or {})
     cfg.axolotl_config_path = str(path)
@@ -179,7 +180,7 @@ def validated_config(path: Path, target: Target, torch_version: str) -> dict:
         target, torch_version, cfg.get("world_size")
     )
     try:
-        with scratch_kernels_cache():
+        with scratch_kernels_cache(), skip_host_flash_attn_probe():
             prepare_plugins(cfg)
             return validate_config(cfg, capabilities, env_capabilities)
     except Exception as err:  # noqa: BLE001
@@ -261,10 +262,17 @@ class Hub:
         if re.fullmatch(r"[0-9a-f]{40}", kernel.ref):
             return kernel.ref
         refs = self.api.list_repo_refs(kernel.repo_id, repo_type="kernel")
-        for ref in (*refs.branches, *refs.tags):
+        # kernels resolves `version=N` from the branch vN alone
+        candidates = (
+            refs.branches
+            if kernel.version is not None
+            else (*refs.branches, *refs.tags)
+        )
+        for ref in candidates:
             if ref.name == kernel.ref:
                 return ref.target_commit
-        raise PlanError(f"{kernel.repo_id} has no branch or tag {kernel.ref!r}")
+        kind = "branch" if kernel.version is not None else "branch or tag"
+        raise PlanError(f"{kernel.repo_id} has no {kind} {kernel.ref!r}")
 
     def variants(self, repo_id: str, commit: str) -> list[str]:
         from huggingface_hub.hf_api import RepoFolder
@@ -406,7 +414,11 @@ def build_plan(requests, target: Target, hub) -> dict:
         if variant is None:
             reject("no build variant for the target:\n" + trace)
             continue
-        info = hub.info(kernel.repo_id, commit, variant)
+        try:
+            info = hub.info(kernel.repo_id, commit, variant)
+        except Exception as err:  # noqa: BLE001
+            reject(f"metadata of the {variant} build: {type(err).__name__}: {err}")
+            continue
         if not supports_capability(info.archs, target.compute_capability):
             reject(
                 f"the {variant} build supports compute capabilities "
@@ -446,7 +458,11 @@ def build_plan(requests, target: Target, hub) -> dict:
 
 
 def base_model_type(cfg) -> tuple[str | None, str | None]:
-    """The base model's ``model_type`` and, when it is unknown, why."""
+    """The base model's ``model_type`` and, when it is unknown, why.
+
+    A ``config.json`` that cannot be read fails the plan: model-declared kernels
+    would be silently replaced by generic ones.
+    """
     name = cfg.get("base_model_config") or cfg.get("base_model")
     if not name:
         return None, "the config names no base model"
@@ -462,7 +478,10 @@ def base_model_type(cfg) -> tuple[str | None, str | None]:
             )
         model_type = json.loads(Path(path).read_text()).get("model_type")
     except Exception as err:  # noqa: BLE001
-        return None, f"no config.json for {name}: {type(err).__name__}: {err}"
+        raise PlanError(
+            f"cannot read the config.json of {name} to choose its model's kernels: "
+            f"{type(err).__name__}: {err}. Check Hub access and retry"
+        ) from err
     if not model_type:
         return None, f"{name}'s config.json has no model_type"
     return model_type, None
@@ -476,7 +495,7 @@ def discover_model(cfg) -> tuple[Any, dict]:
     """
     import importlib
 
-    from axolotl.utils.hub_kernels import model_facts
+    from axolotl.utils.hub_kernels import ModelFacts, model_facts
 
     model_type, why = base_model_type(cfg)
     if model_type is not None:
@@ -487,7 +506,8 @@ def discover_model(cfg) -> tuple[Any, dict]:
         except Exception as err:  # noqa: BLE001
             why = f"cannot import {module}: {type(err).__name__}: {err}"
     record = {"model_type": model_type, "complete": why is None, "why": why}
-    return model_facts(model_type), record
+    facts = model_facts(model_type) if why is None else ModelFacts(model_type)
+    return facts, record
 
 
 def config_sha256(path: Path) -> str:
@@ -621,6 +641,12 @@ def cmd_check(args) -> int:
 
     plan = json.loads(Path(args.plan).read_text())
     failures = 0
+    for entry in plan.get("errors") or []:
+        failures += 1
+        print(
+            f"FAIL {entry['repo_id']}@{entry['ref']} ({entry['reason']}) "
+            f"was not planned: {entry['why']}"
+        )
 
     def differs(message: str) -> None:
         nonlocal failures
@@ -706,7 +732,7 @@ def main(argv: list[str] | None = None) -> int:
     plan.add_argument(
         "--strict",
         action="store_true",
-        help="fail when the base model's kernel facts cannot be read",
+        help="fail when the base model's kernel facts are incomplete",
     )
     plan.add_argument("--out", required=True)
     plan.add_argument("--deps-out")

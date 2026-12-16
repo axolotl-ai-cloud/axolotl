@@ -237,6 +237,7 @@ def test_validated_config_normalizes_like_training(tmp_path):
     assert ops["sonic"] == [
         ["experts", "sonicmoe"],
         ["expert_gemm_nvfp4", "marlin"],
+        ["expert_gemm_fp8", "deepgemm"],
         ["layer_kernelize", "transformers"],
     ]
 
@@ -314,7 +315,8 @@ def test_select_requests_expands_aliases_and_paths():
 
 
 def test_select_requests_auto_reads_the_config():
-    requests = mod.select_requests(["auto"], {"rl": "grpo"}, None, "sm_100")
+    cfg = {"rl": "grpo", "trl": {"async_prefetch": True}}
+    requests = mod.select_requests(["auto"], cfg, None, "sm_100")
     assert {request.kernel.repo_id for request in requests} == {
         "kernels-community/flash-attn4",
         "kernels-community/flash-attn2",
@@ -410,6 +412,41 @@ def test_build_plan():
     assert "9.0a" in skipped["org/hopper-only"]
     assert "no build variant" in skipped["org/other-arch"]
     assert "FileNotFoundError" in skipped["org/missing"]
+
+
+def test_build_plan_rejects_unreadable_metadata():
+    variant = "torch-stable-abi210-cu130-x86_64-linux"
+
+    class MetadataFails(FakeHub):
+        def info(self, repo_id, commit, variant):
+            if repo_id.endswith("broken"):
+                raise ValueError("metadata.json: invalid JSON")
+            return super().info(repo_id, commit, variant)
+
+    hub = MetadataFails(
+        {
+            "org/ok": {variant: mod.VariantInfo()},
+            "org/optional-broken": {variant: mod.VariantInfo()},
+            "org/required-broken": {variant: mod.VariantInfo()},
+        }
+    )
+    requests = [
+        KernelRequest(HubKernel("org/optional-broken", version=1), "all", None, False),
+        KernelRequest(HubKernel("org/ok", version=1), "config"),
+    ]
+    plan = mod.build_plan(requests, _target(), hub)
+    assert [kernel["repo_id"] for kernel in plan["kernels"]] == ["org/ok"]
+    assert plan["errors"] == []
+    (skipped,) = plan["skipped"]
+    assert skipped["repo_id"] == "org/optional-broken"
+    assert "ValueError: metadata.json: invalid JSON" in skipped["why"]
+
+    requests = [KernelRequest(HubKernel("org/required-broken", version=1), "config")]
+    plan = mod.build_plan(requests, _target(), hub)
+    assert plan["kernels"] == [] and plan["skipped"] == []
+    (error,) = plan["errors"]
+    assert error["repo_id"] == "org/required-broken"
+    assert "invalid JSON" in error["why"]
 
 
 def test_build_plan_fails_a_required_kernel():
@@ -569,7 +606,7 @@ def test_plan_command_writes_plan_and_deps(tmp_path, monkeypatch, capsys):
     assert plan["python_depends_resolved"] == {"einops": "0.8.1"}
     assert "org/name@main" in capsys.readouterr().err
 
-    discovery.update(complete=False, why="no config.json for org/model")
+    discovery.update(complete=False, why="cannot import transformers.models.x")
     assert mod.main(argv) == 0
     assert "warning: model facts are incomplete" in capsys.readouterr().err
     assert mod.main([*argv, "--strict"]) == 1
@@ -600,16 +637,58 @@ def test_discover_model_records_what_it_could_not_read(tmp_path, monkeypatch):
         raise OSError("offline")
 
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", unreachable)
-    facts, record = mod.discover_model({"base_model": "org/unreachable-model"})
+    with pytest.raises(mod.PlanError, match="org/unreachable-model.*retry"):
+        mod.discover_model({"base_model": "org/unreachable-model"})
+
+    (tmp_path / "config.json").write_text("{}")
+    facts, record = mod.discover_model({"base_model": str(tmp_path)})
     assert facts == ModelFacts()
-    assert not record["complete"] and "org/unreachable-model" in record["why"]
+    assert not record["complete"] and "has no model_type" in record["why"]
 
     _, record = mod.discover_model({})
     assert record["why"] == "the config names no base model"
 
 
+def test_plan_command_fails_when_the_model_config_cannot_be_read(
+    tmp_path, monkeypatch, capsys
+):
+    import huggingface_hub
+
+    def unreachable(*args, **kwargs):
+        raise OSError("offline")
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", unreachable)
+    monkeypatch.setattr(mod, "Hub", lambda: FakeHub({}))
+    monkeypatch.setattr(
+        mod,
+        "validated_config",
+        lambda *_: {
+            "base_model": "org/unreachable-model",
+            "attn_implementation": "flash_attention_2",
+        },
+    )
+    (tmp_path / "cfg.yml").write_text("base_model: org/unreachable-model\n")
+    (tmp_path / "pins.txt").write_text("torch==2.14.0+cu130\n")
+    argv = [
+        "plan",
+        *("--config", str(tmp_path / "cfg.yml")),
+        *("--arch", "x86_64"),
+        *("--torch-backend", "cu130"),
+        *("--python-version", "3.14.4"),
+        *("--requirements", str(tmp_path / "pins.txt")),
+        *("--out", str(tmp_path / "plan.json")),
+    ]
+
+    assert mod.main(argv) == 2
+    err = capsys.readouterr().err
+    assert "error: cannot read the config.json of org/unreachable-model" in err
+    assert "retry" in err
+    assert not (tmp_path / "plan.json").exists()
+
+
+@pytest.mark.parametrize("error", [ImportError, RuntimeError])
 def test_discover_model_reports_a_modeling_module_that_fails_to_import(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, error
 ):
     import importlib
 
@@ -618,7 +697,7 @@ def test_discover_model_reports_a_modeling_module_that_fails_to_import(
 
     def broken(name, *args, **kwargs):
         if name.endswith("modeling_gpt_oss"):
-            raise ImportError("libsomething.so: cannot open shared object file")
+            raise error("libsomething.so: cannot open shared object file")
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(importlib, "import_module", broken)
@@ -627,6 +706,24 @@ def test_discover_model_reports_a_modeling_module_that_fails_to_import(
     assert facts == ModelFacts(model_type="gpt_oss")
     assert not record["complete"]
     assert "libsomething.so" in record["why"]
+
+
+def test_hub_commit_resolves_a_version_from_branches_only():
+    from types import SimpleNamespace
+
+    def ref(name, commit):
+        return SimpleNamespace(name=name, target_commit=commit)
+
+    hub = mod.Hub.__new__(mod.Hub)
+    hub.api = SimpleNamespace(
+        list_repo_refs=lambda repo_id, repo_type: SimpleNamespace(
+            branches=[ref("v1", "a" * 40)], tags=[ref("v2", "b" * 40)]
+        )
+    )
+    assert hub.commit(HubKernel("org/k", version=1)) == "a" * 40
+    assert hub.commit(HubKernel("org/k", revision="v2")) == "b" * 40
+    with pytest.raises(mod.PlanError, match="no branch 'v2'"):
+        hub.commit(HubKernel("org/k", version=2))
 
 
 def test_resolved_dependencies_read_the_target_pins():
@@ -757,3 +854,73 @@ def test_check_enforces_the_lock(tmp_path, monkeypatch, capsys, drift, message):
     assert mod.main([*argv, "--permissive"]) == 0
     out = capsys.readouterr().out
     assert "warn" in out and message in out and "FAIL" not in out
+
+
+def test_check_fails_a_plan_with_errors(tmp_path, monkeypatch, capsys):
+    plan, path, _, _ = _check_fixture(tmp_path, monkeypatch)
+    plan["errors"] = [
+        {
+            "repo_id": "org/required",
+            "ref": "v1",
+            "op": "attention",
+            "reason": "config",
+            "why": "FileNotFoundError: org/required",
+        }
+    ]
+    path.write_text(json.dumps(plan))
+    for flags in ([], ["--permissive"]):
+        assert mod.main(["check", str(path), *flags]) == 1
+        out = capsys.readouterr().out
+        assert "FAIL org/required@v1 (config) was not planned" in out
+        assert "FileNotFoundError: org/required" in out
+
+
+def test_check_passes_an_empty_plan(tmp_path, monkeypatch):
+    plan, path, _, calls = _check_fixture(tmp_path, monkeypatch)
+    plan.update(kernels=[], errors=[], python_depends=[])
+    path.write_text(json.dumps(plan))
+    assert mod.main(["check", str(path)]) == 0
+    assert calls == []
+
+
+def test_validated_config_skips_the_host_flash_attn_probe(tmp_path, monkeypatch):
+    import axolotl.utils.config as config
+    from axolotl.utils.schemas import validation
+
+    seen = []
+    monkeypatch.setattr(config, "prepare_plugins", lambda cfg: None)
+    monkeypatch.setattr(
+        config,
+        "validate_config",
+        lambda cfg, *_: (
+            seen.append(validation._SKIP_HOST_FLASH_ATTN_PROBE.get()) or cfg
+        ),
+    )
+    path = tmp_path / "cfg.yml"
+    path.write_text("base_model: org/model\n")
+    mod.validated_config(path, _target(), "2.14.0")
+    assert seen == [True]
+    assert validation._SKIP_HOST_FLASH_ATTN_PROBE.get() is False
+
+
+def test_host_flash_attn_probe_switch(min_base_cfg, monkeypatch):
+    from unittest.mock import Mock
+
+    import transformers.utils
+
+    from axolotl.utils.config import validate_config
+    from axolotl.utils.dict import DictDefault
+    from axolotl.utils.schemas.validation import skip_host_flash_attn_probe
+
+    monkeypatch.setattr("torch.cuda.is_available", lambda: True)
+    checker = Mock(return_value=True)
+    monkeypatch.setattr(transformers.utils, "is_flash_attn_2_available", checker)
+    cfg = min_base_cfg | DictDefault(attn_implementation="flash_attention_2")
+
+    with skip_host_flash_attn_probe():
+        validated = validate_config(cfg)
+    assert validated.attn_implementation == "flash_attention_2"
+    checker.assert_not_called()
+
+    validate_config(cfg)
+    checker.assert_called_once_with(kernels_fallback_ok=True)

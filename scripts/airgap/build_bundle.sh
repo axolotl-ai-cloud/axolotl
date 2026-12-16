@@ -20,10 +20,10 @@
 #   KERNELS         space separated Hub kernels   (auto)
 #                   auto: what CONFIG loads; all: every kernel Axolotl can load;
 #                   none; fa2 fa3 fa4; or org/name[@ref]. Combine freely.
-#   TARGET_GPU      smNN, a compute capability, or ampere|ada|hopper|blackwell (unset: any)
+#   TARGET_GPU      smNN, a compute capability, or ampere|ada|hopper|blackwell|blackwell-rtx (unset: any)
 #                   picks GPU-specific kernels and drops builds the GPU cannot run
 #   TARGET_WORLD_SIZE  training ranks on the target (the config's world_size, else 1)
-#   KERNEL_PLAN_STRICT 1 fails the plan when the base model's kernel facts are unknown (0)
+#   KERNEL_PLAN_STRICT 1 fails the plan when the base model's kernel facts are incomplete (0)
 #   CONSTRAINTS     pip constraints file for the resolve, e.g. to hold a kernel's
 #                   Python dependencies at known versions (none)
 #   EXTRAS          comma separated pyproject extras   (fla,ringmaster,ray,deepspeed; aarch64: ringmaster,ray)
@@ -73,6 +73,11 @@ step_prepare() {
   [ "$(uv --version | awk '{print $2}')" = "$UV_VERSION" ] || die "uv on PATH is not $UV_VERSION; install it with: curl -LsSf https://astral.sh/uv/$UV_VERSION/install.sh | sh"
 }
 
+require_planner() {
+  [ -f "$BUNDLE/axolotl/scripts/airgap/kernel_plan.py" ] \
+    || die "AXOLOTL_REF=$AXOLOTL_REF has no scripts/airgap/kernel_plan.py; use a ref that contains it"
+}
+
 step_clone() {
   log "clone axolotl @ $AXOLOTL_REF"
   if [ ! -d "$BUNDLE/axolotl/.git" ]; then
@@ -81,6 +86,7 @@ step_clone() {
   git -C "$BUNDLE/axolotl" fetch --tags origin
   git -C "$BUNDLE/axolotl" checkout --quiet "$AXOLOTL_REF"
   git -C "$BUNDLE/axolotl" rev-parse HEAD
+  require_planner
   CONFIG=${CONFIG:-$BUNDLE/axolotl/examples/llama-3/lora-1b.yml}
   [ -f "$CONFIG" ] || die "CONFIG not found: $CONFIG"
 }
@@ -177,7 +183,10 @@ step_staging_env() {
     uv pip install --python "$STAGING_VENV/bin/python" --offline --no-index --no-build --no-deps "$whl"
   else
     uv venv --clear --python 3.12 "$STAGING_VENV"
-    uv pip install --python "$STAGING_VENV/bin/python" --torch-backend "$TORCH_BACKEND" "$whl"
+    # the plan records these versions and the target checks them, so hold them at the pins
+    planner_pins "$BUNDLE/requirements.target.txt" | grep -v -i '^torch==' > "$STAGING_VENV/.planner-constraints"
+    uv pip install --python "$STAGING_VENV/bin/python" --torch-backend "$TORCH_BACKEND" \
+      --constraint "$STAGING_VENV/.planner-constraints" "$whl"
   fi
   # written last: the pins this environment was completely built from
   planner_pins "$BUNDLE/requirements.target.txt" > "$STAGING_VENV/.planner-pins"
@@ -209,11 +218,13 @@ planner_pins() {
 kernel_plan_state() {
   cat "$BUNDLE/kernel-deps.in"
   sha256sum < "$BUNDLE/requirements.target.txt"
+  [ -z "$CONSTRAINTS" ] || sha256sum < "$CONSTRAINTS"
 }
 
 step_kernel_plan() {
   log "plan Hub kernels ($KERNELS) for ${TARGET_GPU:-any GPU}"
-  [ -x "$STAGING_VENV/bin/python" ] || die "run the staging_env step first"
+  [ -f "$STAGING_VENV/.planner-pins" ] || die "run the staging_env step first"
+  require_planner
   # plan from the config that ships, so its hash in the plan matches on the target
   write_config
   local before="$BUNDLE/requirements.before-kernels.txt" round settled
@@ -229,13 +240,14 @@ step_kernel_plan() {
       return 0
     fi
     settled=1
-    if [ -s "$BUNDLE/kernel-deps.in" ]; then
-      log "apply kernel dependencies (round $round)"
-      cat "$BUNDLE/kernel-deps.in"
-      cp "$BUNDLE/requirements.target.txt" "$before"
-      step_resolve
-      cmp -s "$before" "$BUNDLE/requirements.target.txt" || settled=0
-      rm -f "$before"
+    log "resolve with the plan's kernel dependencies (round $round)"
+    cat "$BUNDLE/kernel-deps.in"
+    cp "$BUNDLE/requirements.target.txt" "$before"
+    # also with no dependencies, so ones an earlier plan added leave the pins
+    step_resolve
+    cmp -s "$before" "$BUNDLE/requirements.target.txt" || settled=0
+    rm -f "$before"
+    if [ -s "$BUNDLE/kernel-deps.in" ] || [ "$settled" = 0 ]; then
       # every pin, not the difference: an earlier attempt may have stopped mid-download
       download_wheels "$BUNDLE/requirements.binary.txt"
     fi
@@ -261,8 +273,18 @@ step_hf_cache() {
   local d; for d in $datasets; do "$hf" download "$d" --repo-type dataset; done
 
   [ -f "$BUNDLE/kernels.plan.json" ] || die "run the kernel_plan step first"
-  local repo ref commit include refs
-  while IFS=$'\t' read -r repo ref commit include; do
+  write_config
+  local repo ref commit include refs rows
+  # a substitution, not a process substitution, so a truncated plan stops the step
+  rows=$("$STAGING_VENV/bin/python" -c 'import hashlib, json, sys
+plan = json.load(open(sys.argv[1]))
+if plan["errors"]:
+    sys.exit("kernels.plan.json holds required kernels that could not be planned; rerun the kernel_plan step")
+if plan["config_sha256"] != hashlib.sha256(open(sys.argv[2], "rb").read()).hexdigest():
+    sys.exit("kernels.plan.json was made for a different config; rerun the kernel_plan step")
+for k in plan["kernels"]:
+    print(k["repo_id"], k["ref"], k["commit"], k["include"], sep="\t")' "$BUNDLE/kernels.plan.json" "$BUNDLE/config.yaml")
+  [ -z "$rows" ] || while IFS=$'\t' read -r repo ref commit include; do
     # the planned commit, not wherever the branch points by now
     "$hf" download "$repo" --repo-type kernel --revision "$commit" --include "$include"
     # offline, kernels maps a version or branch to a commit through refs/<ref>
@@ -271,9 +293,7 @@ step_hf_cache() {
       mkdir -p "$(dirname "$refs/$ref")"
       printf '%s' "$commit" > "$refs/$ref"
     fi
-  done < <("$STAGING_VENV/bin/python" -c 'import json, sys
-for k in json.load(open(sys.argv[1]))["kernels"]:
-    print(k["repo_id"], k["ref"], k["commit"], k["include"], sep="\t")' "$BUNDLE/kernels.plan.json")
+  done <<< "$rows"
   ls "$HF_HOME/hub"
 }
 

@@ -145,3 +145,37 @@ def test_model_load_patches_call_the_fix(monkeypatch):
     monkeypatch.setattr(kernels_plugin, "_fix_sonicmoe_hub_version", fix)
     PatchManager.apply_pre_model_load_patches(Mock(spec=PatchManager))
     fix.assert_called_once_with()
+
+
+def test_only_a_replaced_sonicmoe_pin_is_loaded_as_trusted(mapping, monkeypatch):
+    from transformers.integrations import hub_kernels
+
+    from axolotl.integrations.kernels.plugin import _fix_sonicmoe_hub_version
+    from axolotl.utils.hub_kernels import set_config_pins
+
+    calls = []
+
+    def fake_get_kernel(
+        kernel_name, revision=None, version=None, allow_all_kernels=False
+    ):
+        calls.append((kernel_name, allow_all_kernels))
+
+    monkeypatch.setattr(hub_kernels, "get_kernel", fake_get_kernel)
+    try:
+        _fix_sonicmoe_hub_version()
+        hub_kernels.get_kernel("kernels-community/sonic-moe", revision="ep-support")
+        set_config_pins({"sonic-moe": "my-org/sonic-moe@mine"})
+        _fix_sonicmoe_hub_version()
+        assert mapping["sonic-moe"] == {
+            "repo_id": "my-org/sonic-moe",
+            "revision": "mine",
+        }
+        hub_kernels.get_kernel("my-org/sonic-moe", revision="mine")
+        hub_kernels.get_kernel("other-org/kernel", version=1)
+    finally:
+        set_config_pins(None)
+    assert calls == [
+        ("kernels-community/sonic-moe", False),
+        ("my-org/sonic-moe", True),
+        ("other-org/kernel", False),
+    ]

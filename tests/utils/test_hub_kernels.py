@@ -28,6 +28,7 @@ from axolotl.utils.hub_kernels import (  # noqa: E402
 )
 
 PLUGIN = "axolotl.integrations.kernels.KernelsPlugin"
+ASYNC_GRPO = {"rl": "grpo", "trl": {"async_prefetch": True}}
 
 
 @pytest.fixture(autouse=True)
@@ -115,6 +116,17 @@ def test_entry_points_that_disagree_fail(monkeypatch):
         hub_kernels.kernel_pin("deep-gemm")
 
 
+def test_only_a_replaced_pin_is_put_on_the_trust_allowlist():
+    assert hub_kernels.pin_load_kwargs("causal-conv1d") == {"version": 2}
+    assert hub_kernels.pin_load_kwargs("deep-gemm") == {"revision": "v2"}
+    hub_kernels.set_config_pins({"deep-gemm": "my-org/deep-gemm@mine"})
+    assert hub_kernels.pin_load_kwargs("deep-gemm") == {
+        "revision": "mine",
+        "trust_remote_code": ["my-org/deep-gemm"],
+    }
+    assert hub_kernels.pin_load_kwargs("causal-conv1d") == {"version": 2}
+
+
 def test_config_pins_reach_the_plan():
     hub_kernels.set_config_pins(
         {
@@ -122,7 +134,7 @@ def test_config_pins_reach_the_plan():
             "tree-attention-fallback": {"repo_id": "me/fa2", "version": 9},
         }
     )
-    cfg = {"plugins": [PLUGIN], "use_sonicmoe": True, "rl": "grpo"}
+    cfg = {"plugins": [PLUGIN], "use_sonicmoe": True, **ASYNC_GRPO}
     kernels = [r.kernel for r in config_kernels(cfg, capability="sm_90")]
     assert HubKernel("me/sonic-moe", revision="fix") in kernels
     assert HubKernel("me/fa2", version=9) in kernels
@@ -413,8 +425,8 @@ def test_flash_attention_2():
     ],
 )
 def test_grpo_tree_attention_by_gpu(capability, op, expected):
-    assert select_ops({"rl": "grpo"}, capability=capability) == [op]
-    requests = config_kernels({"rl": "grpo"}, capability=capability)
+    assert select_ops(ASYNC_GRPO, capability=capability) == [op]
+    requests = config_kernels(ASYNC_GRPO, capability=capability)
     assert _kernels(requests) == expected
     assert not any(request.required for request in requests)
 
@@ -444,42 +456,212 @@ def test_trl_loads_the_planned_tree_attention_kernel(monkeypatch, capability):
     )
     loader()
 
-    (op,) = select_ops({"rl": "grpo"}, capability=capability)
+    (op,) = select_ops(ASYNC_GRPO, capability=capability)
     planned = op_artifacts(op, capability=capability)[0].kernel
     assert calls == [(planned.repo_id, planned.load_kwargs)]
 
 
+@pytest.mark.parametrize("rl", ["grpo", "gdpo"])
+def test_async_grpo_and_gdpo_plan_tree_attention(rl):
+    cfg = {"rl": rl, "trl": {"async_prefetch": True}}
+    assert _ops(cfg, capability="sm_90") == [("tree_attention", "flash_attention_3")]
+
+
+@pytest.mark.parametrize("rl", ["grpo", "gdpo"])
+@pytest.mark.parametrize("trl", [None, {}, {"async_prefetch": False}])
+def test_sync_grpo_and_gdpo_plan_no_tree_attention(rl, trl):
+    assert select_ops({"rl": rl, "trl": trl}, capability="sm_90") == []
+
+
+@pytest.mark.parametrize("ebft", [None, {}, {"mode": "structured"}])
+def test_async_structured_ebft_plans_tree_attention(ebft):
+    cfg = {"rl": "ebft", "ebft": ebft, "trl": {"async_prefetch": True}}
+    assert _ops(cfg, capability="sm_90") == [("tree_attention", "flash_attention_3")]
+
+
 @pytest.mark.parametrize(
-    "capability, gemm",
-    [("sm_90", "marlin"), ("sm_100", "deepgemm"), (None, "deepgemm")],
+    "cfg",
+    [
+        {"rl": "ebft", "ebft": {"mode": "strided"}, "trl": {"async_prefetch": True}},
+        {"rl": "ebft", "ebft": {"mode": "structured"}},
+    ],
 )
-def test_kernels_plugin(monkeypatch, capability, gemm):
+def test_other_ebft_plans_no_tree_attention(cfg):
+    assert _ops(cfg, capability="sm_90") == []
+
+
+def test_async_prefetch_without_grpo_plans_no_tree_attention():
+    assert select_ops({"rl": "dpo", "trl": {"async_prefetch": True}}) == []
+
+
+@pytest.mark.parametrize(
+    "capability, nvfp4, fp8",
+    [
+        ("sm_80", "marlin", "triton"),
+        ("sm_90", "marlin", "deepgemm"),
+        ("sm_100", "deepgemm", "deepgemm"),
+        (None, "deepgemm", "deepgemm"),
+    ],
+)
+def test_kernels_plugin(monkeypatch, capability, nvfp4, fp8):
     layer = HubKernel("kernels-community/fla", version=3)
-    monkeypatch.setattr(hub_kernels, "kernelize_kernels", lambda: [layer])
+    monkeypatch.setattr(hub_kernels, "kernelize_kernels", lambda **_: [layer])
     cfg = {"plugins": [PLUGIN], "use_sonicmoe": True, "use_kernels": True}
     assert _ops(cfg, capability=capability) == [
         ("experts", "sonicmoe"),
-        ("expert_gemm_nvfp4", gemm),
+        ("expert_gemm_nvfp4", nvfp4),
+        ("expert_gemm_fp8", fp8),
         ("layer_kernelize", "transformers"),
     ]
     requests = {r.kernel: r for r in config_kernels(cfg, capability=capability)}
     assert requests[SONIC_MOE].required
     assert not requests[layer].required
-    assert (DEEP_GEMM in requests) is (gemm == "deepgemm")
+    assert (DEEP_GEMM in requests) is (fp8 == "deepgemm")
+    if DEEP_GEMM in requests:
+        assert not requests[DEEP_GEMM].required
+
+
+@pytest.mark.parametrize(
+    "impl, kernel", [("sonicmoe", SONIC_MOE), ("deepgemm", DEEP_GEMM)]
+)
+def test_experts_implementation_without_the_plugin(impl, kernel):
+    cfg = {"experts_implementation": impl}
+    assert _ops(cfg, capability="sm_100") == [("experts", impl)]
+    (request,) = config_kernels(cfg, capability="sm_100")
+    assert (request.kernel.repo_id, request.kernel.ref) == (kernel.repo_id, kernel.ref)
+    assert request.required
+
+
+def test_other_experts_implementations_load_no_hub_kernel():
+    assert config_kernels({"experts_implementation": "grouped_mm"}) == []
+
+
+def test_kernelize_kernels_follow_the_declared_capability(monkeypatch):
+    from collections import namedtuple
+
+    from kernels import LayerRepository
+
+    import axolotl.monkeypatch.kernelize_fixes as fixes
+
+    def repo(name):
+        return LayerRepository(f"org/{name}", layer_name="L", version=1)
+
+    Device = namedtuple("Device", "type properties")
+    Properties = namedtuple("Properties", "min_capability max_capability")
+    narrowed = Device("cuda", Properties(121, 121))
+    other_device = Device("rocm", None)
+    mapping = {
+        "A": {"cuda": repo("any")},
+        "B": {narrowed: repo("sm121"), other_device: repo("rocm")},
+    }
+    monkeypatch.setattr(fixes, "_with_compatible_kernel_versions", lambda m: m)
+    monkeypatch.setattr(
+        "transformers.integrations.hub_kernels.get_kernel_mapping_transformers",
+        lambda: mapping,
+    )
+
+    def repos(capability):
+        return [k.repo_id for k in hub_kernels.kernelize_kernels(capability=capability)]
+
+    assert repos(None) == ["org/any", "org/sm121"]
+    assert repos("sm_121") == ["org/any", "org/sm121"]
+    assert repos("sm_90") == ["org/any"]
+
+
+def test_colon_and_dotted_plugin_names_select_the_same_ops():
+    colon = "axolotl.integrations.kernels:KernelsPlugin"
+    cfgs = [{"plugins": [name], "use_sonicmoe": True} for name in (PLUGIN, colon)]
+    dotted_ops, colon_ops = (_ops(cfg, capability="sm_100") for cfg in cfgs)
+    assert colon_ops == dotted_ops
+    assert ("experts", "sonicmoe") in colon_ops
+    assert ("expert_gemm_nvfp4", "deepgemm") in colon_ops
+
+
+@pytest.mark.parametrize("key", ["model_kwargs", "overrides_of_model_kwargs"])
+def test_attention_under_model_kwargs(key):
+    cfg = {key: {"attn_implementation": "flash_attention_3"}}
+    (op,) = select_ops(cfg, model=model_facts("gpt_oss"))
+    assert op == KernelOp("attention", VLLM_FA3)
+    # config validation reads only the top-level key, so it loads nothing here
+    assert _kernels(config_kernels(cfg, model=model_facts("gpt_oss"))) == [
+        hub_kernels.attention_kernel(VLLM_FA3)
+    ]
+
+
+def test_top_level_attention_overrides_model_kwargs():
+    top = {"attn_implementation": "flash_attention_2"}
+    both = {**top, "model_kwargs": {"attn_implementation": "sdpa"}}
+    assert select_ops(both) == select_ops(top)
+    assert _kernels(config_kernels(both)) == [
+        hub_kernels.attention_kernel("flash_attention_2")
+    ]
+    assert select_ops({"model_kwargs": {"attn_implementation": "sdpa"}}) == [
+        KernelOp("attention", "sdpa")
+    ]
+
+
+@pytest.mark.parametrize(
+    "cfg, kernelized",
+    [
+        ({"model_kwargs": {"use_kernels": True}}, True),
+        ({"overrides_of_model_kwargs": {"use_kernels": True}}, True),
+        ({"use_kernels": True}, True),
+        ({"use_kernels": True, "model_kwargs": {"use_kernels": False}}, True),
+        ({"use_kernels": False, "model_kwargs": {"use_kernels": True}}, True),
+        ({"use_kernels": False, "model_kwargs": {"use_kernels": False}}, False),
+    ],
+)
+def test_use_kernels_under_model_kwargs(cfg, kernelized):
+    assert (("layer_kernelize", "transformers") in _ops(cfg)) is kernelized
+
+
+def test_nested_use_kernels_keeps_the_causal_conv_kernel():
+    facts = ModelFacts("qwen3_5", has_causal_conv=True)
+    nested = {"use_kernels": False, "model_kwargs": {"use_kernels": True}}
+    assert _ops(nested, model=facts) == [
+        ("layer_kernelize", "transformers"),
+        ("causal_conv", "hub"),
+    ]
+    assert _ops({"use_kernels": True}, model=facts) == [
+        ("layer_kernelize", "transformers")
+    ]
+
+
+def test_attention_mapping_under_model_kwargs():
+    nested = {"": "sdpa", "text_config": "flash_attention_2", "vision_config": 3}
+    cfg = {"model_kwargs": {"attn_implementation": nested}}
+    assert _ops(cfg) == [("attention", "sdpa"), ("attention", "flash_attention_2")]
+    (request,) = config_kernels(cfg)
+    assert request.kernel == hub_kernels.attention_kernel("flash_attention_2")
+
+
+@pytest.mark.parametrize(
+    "impl, package",
+    [
+        ("flash_attention_2", "flash-attn"),
+        ("flash_attention_3", "flash-attn-3"),
+        ("flash_attention_4", "flash-attn-4"),
+    ],
+)
+def test_installed_flash_package_replaces_the_hub_kernel(impl, package):
+    cfg = {"attn_implementation": impl}
+    assert len(config_kernels(cfg, packages={"torch"})) == 1
+    assert config_kernels(cfg, packages={package}) == []
+    assert _ops(cfg, packages={package}) == [("attention", impl)]
 
 
 def test_scattermoe_experts_load_no_hub_kernel():
     cfg = {"plugins": [PLUGIN], "use_scattermoe": True}
-    assert ("experts", "scattermoe") in _ops(cfg, capability="sm_90")
-    assert config_kernels(cfg, capability="sm_90") == []
+    assert ("experts", "scattermoe") in _ops(cfg, capability="sm_80")
+    assert config_kernels(cfg, capability="sm_80") == []
 
 
 def test_use_kernels_off_skips_the_layer_mapping(monkeypatch):
     monkeypatch.setattr(
-        hub_kernels, "kernelize_kernels", lambda: pytest.fail("not kernelized")
+        hub_kernels, "kernelize_kernels", lambda **_: pytest.fail("not kernelized")
     )
     cfg = {"plugins": [PLUGIN], "use_kernels": False, "use_sonicmoe": True}
-    assert _kernels(config_kernels(cfg, capability="sm_90")) == [SONIC_MOE]
+    assert _kernels(config_kernels(cfg, capability="sm_80")) == [SONIC_MOE]
 
 
 def test_causal_conv_model_without_use_kernels():

@@ -16,7 +16,7 @@ import importlib
 import importlib.util
 import inspect
 
-from axolotl.utils.hub_kernels import kernel_pin
+from axolotl.utils.hub_kernels import kernel_pin, pin_load_kwargs
 from axolotl.utils.logging import get_logger
 
 LOG = get_logger(__name__)
@@ -32,7 +32,7 @@ def hub_causal_conv1d():
     try:
         from kernels import get_kernel
 
-        kernel = get_kernel(pin.repo_id, **pin.load_kwargs)
+        kernel = get_kernel(pin.repo_id, **pin_load_kwargs("causal-conv1d"))
     except Exception as err:  # noqa: BLE001
         LOG.warning(
             f"causal conv: {pin.repo_id}@{pin.ref} is unavailable ({err}); "
