@@ -320,8 +320,11 @@ step_manifest() {
     echo "torch_backend:  $TORCH_BACKEND"
     echo "extras:         $EXTRAS"
     echo "kernels:        $KERNELS"
-    echo "target_gpu:     ${TARGET_GPU:-any}"
-    echo "target_world:   ${TARGET_WORLD_SIZE:-from config}"
+    # from the plan the kernels were downloaded for, not this run's environment
+    "$STAGING_VENV/bin/python" -c 'import json, sys
+t = json.load(open(sys.argv[1]))["target"]
+print("target_gpu:     " + (t["compute_capability"] or "any"))
+print("target_world:   " + str(t["world_size"] or "from config"))' kernels.plan.json
     echo "wheel_count:    $(find wheelhouse -name '*.whl' | wc -l)"
     echo "hf_refs:"
     find hf/hub -path '*/refs/*' -type f | sort | while read -r r; do
