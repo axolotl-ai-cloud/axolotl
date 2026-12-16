@@ -333,6 +333,10 @@ def test_select_requests_auto_uses_the_model_facts():
         "kernels-community/vllm-flash-attn3",
         "kernels-community/flash-attn2",
     ]
+    pinned = mod.select_requests(["auto"], cfg, facts, None, {"flash-attn": "2.8.3"})
+    assert [request.kernel.repo_id for request in pinned] == [
+        "kernels-community/vllm-flash-attn3"
+    ]
 
 
 def test_select_requests_rejects_unknown():

@@ -299,8 +299,30 @@ def test_gpt_oss_flash_attention_2_plans_the_model_kernel():
     assert model.required
     # the config validator still loads the requested kernel on the target
     assert validation.kernel == hub_kernels.attention_kernel("flash_attention_2")
-    assert validation.op == "attention_validation"
+    assert validation.op == "attention"
     assert validation.required
+    assert _ops(cfg, model=model_facts("gpt_oss")) == [("attention", VLLM_FA3)]
+
+
+@pytest.mark.parametrize(
+    ("requested", "package"),
+    [("flash_attention_2", "flash-attn"), ("flash_attention_3", "flash-attn-3")],
+)
+def test_flash_package_on_the_target_replaces_the_validation_kernel(requested, package):
+    cfg = {"attn_implementation": requested}
+    facts = model_facts("minimax_m3_vl")
+    assert len(config_kernels(cfg, model=facts)) == 2
+    assert len(config_kernels(cfg, model=facts, packages={"torch"})) == 2
+    (request,) = config_kernels(cfg, model=facts, packages={package})
+    assert request.kernel == HubKernel("MiniMaxAI/msa", version=1)
+
+
+def test_unrewritten_flash_request_plans_one_kernel():
+    cfg = {"attn_implementation": "flash_attention_2"}
+    (op,) = hub_kernels.select_ops(cfg, model=model_facts("llama"))
+    assert op.requested is None
+    (request,) = config_kernels(cfg, model=model_facts("llama"))
+    assert request.kernel == hub_kernels.attention_kernel("flash_attention_2")
 
 
 def test_model_kernel_outside_kernels_community():
