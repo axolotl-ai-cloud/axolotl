@@ -312,7 +312,9 @@ def _dependency_request(dependency, parent):
     )
 
 
-def select_requests(selectors: list[str], cfg, model, compute_capability):
+def select_requests(
+    selectors: list[str], cfg, model, compute_capability, packages: Iterable[str] = ()
+):
     """Expand ``KERNELS`` tokens: auto, all, none, aliases, or ``org/name[@ref]``."""
     from axolotl.utils.hub_kernels import (
         KernelRequest,
@@ -327,7 +329,12 @@ def select_requests(selectors: list[str], cfg, model, compute_capability):
         if selector == "none":
             continue
         if selector == "auto":
-            requests += config_kernels(cfg, model=model, capability=compute_capability)
+            requests += config_kernels(
+                cfg,
+                model=model,
+                capability=compute_capability,
+                packages=frozenset(packages),
+            )
         elif selector == "all":
             requests += all_kernels(compute_capability)
         else:
@@ -559,7 +566,7 @@ def cmd_plan(args) -> int:
         cfg = validated_config(config, target, pins["torch"])
         set_config_pins(cfg.get("hub_kernel_pins"))
         model, discovery = discover_model(cfg)
-    requests = select_requests(selectors, cfg, model, target.compute_capability)
+    requests = select_requests(selectors, cfg, model, target.compute_capability, pins)
     plan = {
         "schema_version": SCHEMA_VERSION,
         "config_sha256": config_sha256(config),

@@ -203,7 +203,7 @@ The kernels that transformers and TRL load themselves are not pins: the attentio
 
 | Op | Config | Kernels |
 |---|---|---|
-| `attention` | `attn_implementation` | The repo and version transformers resolves it to. For a model that declares its own flash kernels (`gpt_oss`, `granite_swa`, `granitemoe_swa`, `flint`, `minimax_m3_vl`, `mimo_v2_flash`, `openai_privacy_filter`), transformers replaces a flash request the model does not list, and the plan follows: `gpt_oss` with `flash_attention_2` needs `vllm-flash-attn3`, not `flash-attn2` |
+| `attention` | `attn_implementation` | The repo and version transformers resolves it to. For a model that declares its own flash kernels (`gpt_oss`, `granite_swa`, `granitemoe_swa`, `flint`, `minimax_m3_vl`, `mimo_v2_flash`, `openai_privacy_filter`), transformers replaces a flash request the model does not list, and the plan follows: `gpt_oss` with `flash_attention_2` needs `vllm-flash-attn3`. Config validation on the target still loads the requested `flash_attention_2` or `flash_attention_3` kernel, so the plan holds that one too, unless the pins install the package that passes the check instead (`flash-attn` or `flash-attn-3`) |
 | `tree_attention` | `rl: grpo` | `flash-attn3`, or `flash-attn4` on Blackwell, plus the `flash-attn2` fallback |
 | `experts` | `KernelsPlugin` with `use_sonicmoe` or `expert_backend: sonicmoe` | `sonic-moe` at `ep-support` and its kernel dependencies |
 | `expert_gemm_nvfp4` | `KernelsPlugin` on SM100 | `deep-gemm`, for grouped NVFP4 experts |

@@ -293,17 +293,42 @@ def test_effective_attention_skips_kernels_without_a_cuda_build():
 
 def test_gpt_oss_flash_attention_2_plans_the_model_kernel():
     cfg = {"attn_implementation": "flash_attention_2"}
-    (request,) = config_kernels(cfg, model=model_facts("gpt_oss"))
-    assert request.kernel == hub_kernels.attention_kernel(VLLM_FA3)
-    assert request.kernel.repo_id != "kernels-community/flash-attn2"
-    assert request.op == "attention"
-    assert request.required
+    model, validation = config_kernels(cfg, model=model_facts("gpt_oss"))
+    assert model.kernel == hub_kernels.attention_kernel(VLLM_FA3)
+    assert model.op == "attention"
+    assert model.required
+    # the config validator still loads the requested kernel on the target
+    assert validation.kernel == hub_kernels.attention_kernel("flash_attention_2")
+    assert validation.op == "attention"
+    assert validation.required
+    assert _ops(cfg, model=model_facts("gpt_oss")) == [("attention", VLLM_FA3)]
+
+
+@pytest.mark.parametrize(
+    ("requested", "package"),
+    [("flash_attention_2", "flash-attn"), ("flash_attention_3", "flash-attn-3")],
+)
+def test_flash_package_on_the_target_replaces_the_validation_kernel(requested, package):
+    cfg = {"attn_implementation": requested}
+    facts = model_facts("minimax_m3_vl")
+    assert len(config_kernels(cfg, model=facts)) == 2
+    assert len(config_kernels(cfg, model=facts, packages={"torch"})) == 2
+    (request,) = config_kernels(cfg, model=facts, packages={package})
+    assert request.kernel == HubKernel("MiniMaxAI/msa", version=1)
+
+
+def test_unrewritten_flash_request_plans_one_kernel():
+    cfg = {"attn_implementation": "flash_attention_2"}
+    (op,) = hub_kernels.select_ops(cfg, model=model_facts("llama"))
+    assert op.requested is None
+    (request,) = config_kernels(cfg, model=model_facts("llama"))
+    assert request.kernel == hub_kernels.attention_kernel("flash_attention_2")
 
 
 def test_model_kernel_outside_kernels_community():
     cfg = {"attn_implementation": "flash_attention_2"}
-    (request,) = config_kernels(cfg, model=model_facts("minimax_m3_vl"))
-    assert request.kernel == HubKernel("MiniMaxAI/msa", version=1)
+    model, _validation = config_kernels(cfg, model=model_facts("minimax_m3_vl"))
+    assert model.kernel == HubKernel("MiniMaxAI/msa", version=1)
 
 
 def test_op_artifacts_apply_the_rewrite_to_a_requested_impl():
@@ -466,8 +491,9 @@ def test_causal_conv_model_without_use_kernels():
     assert config_kernels({}, model=ModelFacts("llama")) == []
 
 
-def test_fla_mamba_backend():
-    cfg = {"model_config": {"mamba_backend": "fla"}}
+@pytest.mark.parametrize("key", ["model_config", "overrides_of_model_config"])
+def test_fla_mamba_backend(key):
+    cfg = {key: {"mamba_backend": "fla"}}
     facts = ModelFacts("mamba2", has_causal_conv=True)
     assert _ops(cfg, model=facts) == [("causal_conv", "hub"), ("ssm_scan", "fla")]
     requests = config_kernels(cfg, model=facts)

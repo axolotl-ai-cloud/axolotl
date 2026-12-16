@@ -19,7 +19,7 @@ from __future__ import annotations
 import functools
 import re
 from dataclasses import dataclass
-from typing import Any, Iterable, Mapping
+from typing import Any, Collection, Iterable, Mapping
 
 KERNELS_PLUGIN = "axolotl.integrations.kernels.KernelsPlugin"
 
@@ -64,6 +64,8 @@ class KernelOp:
     op: str
     impl: str
     allowed: tuple[str, ...] = ()
+    # what the config asked for, when its validation loads that kernel too
+    requested: str | None = None
 
 
 @dataclass(frozen=True)
@@ -93,6 +95,12 @@ TREE_ATTENTION_FALLBACK = HubKernel("kernels-community/flash-attn2", version=3)
 # TRL's `_flash_attn`: FA3 has no Blackwell kernels, so compute capability 10+ gets FA4
 TRL_TREE_ATTENTION = HubKernel("kernels-community/flash-attn3", version=1)
 TRL_TREE_ATTENTION_SM100 = HubKernel("kernels-community/flash-attn4", version=1)
+
+# the distribution that satisfies the config's flash check without a Hub kernel
+FLASH_ATTENTION_PACKAGES = {
+    "flash_attention_2": "flash-attn",
+    "flash_attention_3": "flash-attn-3",
+}
 
 PIN_ENTRY_POINT_GROUP = "axolotl.hub_kernel_pins"
 
@@ -375,19 +383,31 @@ def select_ops(
     *,
     model: ModelFacts | None = None,
     capability: str | None = None,
+    packages: Collection[str] = (),
 ) -> list[KernelOp]:
     """The kernel ops a validated config uses on a GPU of ``capability``.
 
     ``capability`` is in the ``sm_90`` form. With ``None`` the hardware is not
     declared, and a GPU-specific op lists every generation's implementation.
+    ``packages`` holds the normalized names of the target's distributions.
     """
     model = model or ModelFacts()
     known = capability_tuple(capability)
     ops: list[KernelOp] = []
 
-    attn = effective_attention(cfg.get("attn_implementation"), model)
+    requested = cfg.get("attn_implementation")
+    attn = effective_attention(requested, model)
     if attn:
-        ops.append(KernelOp("attention", attn))
+        # config validation loads the requested flash kernel before transformers rewrites it
+        package = FLASH_ATTENTION_PACKAGES.get(requested or "")
+        validated = package is not None and package not in packages
+        ops.append(
+            KernelOp(
+                "attention",
+                attn,
+                requested=requested if validated and attn != requested else None,
+            )
+        )
 
     if cfg.get("rl") == "grpo":
         ops.append(_tree_attention_op(capability))
@@ -404,7 +424,9 @@ def select_ops(
         else:
             ops.append(KernelOp("expert_gemm_nvfp4", "marlin"))
 
-    fla_mamba = (cfg.get("model_config") or {}).get("mamba_backend") == "fla"
+    # validation stores the `model_config` alias as `overrides_of_model_config`
+    model_config = cfg.get("overrides_of_model_config") or cfg.get("model_config")
+    fla_mamba = (model_config or {}).get("mamba_backend") == "fla"
     if cfg.get("use_kernels"):
         ops.append(KernelOp("layer_kernelize", "transformers"))
     elif model.has_causal_conv or fla_mamba:
@@ -430,10 +452,17 @@ def op_artifacts(
 
     if op.op == "attention":
         impl = effective_attention(op.impl, model)
-        kernel = attention_kernel(impl)
-        if kernel is None:
-            return []
-        return [request(kernel, f"attn_implementation: {impl}", True)]
+        return [
+            request(kernel, reason, True)
+            for kernel, reason in (
+                (attention_kernel(impl), f"attn_implementation: {impl}"),
+                (
+                    attention_kernel(op.requested),
+                    f"attn_implementation: {op.requested} config validation",
+                ),
+            )
+            if kernel is not None
+        ]
 
     if op.op == "tree_attention":
         return [
@@ -485,11 +514,12 @@ def config_kernels(
     *,
     model: ModelFacts | None = None,
     capability: str | None = None,
+    packages: Collection[str] = (),
 ) -> list[KernelRequest]:
     """The hub kernels a validated config can load on a GPU of ``capability``."""
     return merge_requests(
         artifact
-        for op in select_ops(cfg, model=model, capability=capability)
+        for op in select_ops(cfg, model=model, capability=capability, packages=packages)
         for artifact in op_artifacts(op, model=model, capability=capability)
     )
 
