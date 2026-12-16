@@ -70,7 +70,10 @@ def _scatter_expert_from_rank0(module, attr_name, e_local, ep_rank_of):
         return
     old = getattr(module, attr_name)
     nv = old.data
-    dev = torch.device("cuda", torch.cuda.current_device())
+    dev = torch.device(
+        torch.accelerator.current_accelerator().type,
+        torch.accelerator.current_device_index(),
+    )
     world = dist.get_world_size()
     is_src = dist.get_rank() == 0
     dst_device = (
@@ -539,7 +542,7 @@ def _gather_adapter_tensor(parameter: torch.Tensor) -> torch.Tensor:
 
     local = parameter.to_local().detach()
     mesh = parameter.device_mesh
-    if local.device.type != "cpu" or mesh.device_type != "cuda":
+    if local.device.type != "cpu" or mesh.device_type == "cpu":
         return parameter.full_tensor().detach()
 
     from torch.distributed.tensor import DTensor

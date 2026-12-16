@@ -16,6 +16,7 @@ from axolotl.monkeypatch.accelerate.fsdp2_grouping import (
     output_head_modules,
 )
 from axolotl.utils.bench import log_gpu_memory_usage
+from axolotl.utils.distributed import get_device_type
 from axolotl.utils.fp32_norms import get_fp32_norm_patterns, shard_norms_fp32
 from axolotl.utils.logging import get_logger
 from axolotl.utils.precision.fsdp2 import (
@@ -945,7 +946,9 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
             # (size-1) dp_shard mesh: the all-gather is a no-op and each rank keeps its own slice.
             # Under dp_replicate x ep that mesh keeps dp_replicate as the outer dim, so the
             # replicas' expert grads all-reduce like any other HSDP param.
-            device_type = mesh.device_type if mesh is not None else "cuda"
+            device_type = (
+                mesh.device_type if mesh is not None else get_device_type().type
+            )
             expert_mesh = per_rank_expert_mesh(mesh, device_type)
             root = expert_mesh._get_root_mesh()
             model._ep_lora_group = (
