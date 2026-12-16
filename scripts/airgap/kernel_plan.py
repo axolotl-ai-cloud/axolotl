@@ -637,7 +637,7 @@ def cmd_check(args) -> int:
     A difference from the lock (commit, variant, package version) fails unless
     ``--permissive`` asks only whether each kernel is available.
     """
-    from kernels import install_kernel
+    from kernels import get_kernel, install_kernel
 
     plan = json.loads(Path(args.plan).read_text())
     failures = 0
@@ -692,6 +692,23 @@ def cmd_check(args) -> int:
             problems.append(f"variant {path.name}, planned {kernel['variant']}")
         if kernel.get("commit") and commit != kernel["commit"]:
             problems.append(f"commit {commit}, planned {kernel['commit']}")
+        # install_kernel skips the checks get_kernel runs at load time (minimum
+        # kernels version, dependencies, GPU arch). The repo is trusted as the
+        # load sites trust a replaced pin; its dependencies are not.
+        try:
+            get_kernel(
+                kernel["repo_id"],
+                trust_remote_code=[kernel["repo_id"]],
+                **kernel["load"],
+            )
+        except Exception as err:  # noqa: BLE001
+            message = f"{label}: does not load: {type(err).__name__}: {err}"
+            if kernel.get("required", True):
+                failures += 1
+                print(f"FAIL {message}")
+            else:
+                print(f"warn {message} (optional, the runtime falls back)")
+            continue
         if problems:
             differs(f"{label}: {'; '.join(problems)}")
         else:

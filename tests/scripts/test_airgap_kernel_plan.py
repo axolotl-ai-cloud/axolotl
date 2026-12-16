@@ -781,7 +781,12 @@ def _check_fixture(tmp_path, monkeypatch, *, commit="c0ffee", variant="v"):
             raise FileNotFoundError("Cannot find a local snapshot")
         return tmp_path / "snapshots" / commit / "build" / variant
 
+    def get_kernel(repo_id, **kwargs):
+        if repo_id.startswith("org/broken"):
+            raise ImportError("requires kernels>=9.9.9")
+
     monkeypatch.setattr(kernels, "install_kernel", install_kernel)
+    monkeypatch.setattr(kernels, "get_kernel", get_kernel)
     path = tmp_path / "plan.json"
     return plan, path, config, calls
 
@@ -817,6 +822,21 @@ def test_check_fails_missing_kernels_and_dependencies(tmp_path, monkeypatch, cap
         assert "FAIL org/gone@main" in out
         assert "surely-not-installed[cu13] is not installed" in out
     assert calls[1] == ("org/gone", {"local_files_only": True, "revision": "main"})
+
+
+def test_check_loads_each_kernel(tmp_path, monkeypatch, capsys):
+    plan, path, _, _ = _check_fixture(tmp_path, monkeypatch)
+    broken = {**plan["kernels"][0], "variant": "v", "commit": "c0ffee"}
+    plan["kernels"] = [
+        {**broken, "repo_id": "org/broken-required"},
+        {**broken, "repo_id": "org/broken-optional", "required": False},
+    ]
+    path.write_text(json.dumps(plan))
+
+    assert mod.main(["check", str(path), "--permissive"]) == 1
+    out = capsys.readouterr().out
+    assert "FAIL org/broken-required@v2: does not load" in out
+    assert "warn org/broken-optional@v2: does not load" in out
 
 
 @pytest.mark.parametrize(
