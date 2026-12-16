@@ -10,6 +10,7 @@ from transformers import (
     PreTrainedTokenizer,
 )
 
+from axolotl.integrations.base import PluginManager
 from axolotl.loaders.utils import get_linear_embedding_layers, load_model_config
 from axolotl.prompt_tokenizers import LLAMA_DEFAULT_EOS_TOKEN
 from axolotl.telemetry.errors import send_errors
@@ -146,7 +147,8 @@ def load_tokenizer(cfg: DictDefault) -> PreTrainedTokenizer:
         return tokenizer
 
     if cfg.tokenizer_use_mistral_common:
-        return _load_mistral_common_tokenizer(cfg)
+        tokenizer = _load_mistral_common_tokenizer(cfg)
+        return PluginManager.get_instance().post_tokenizer_load(cfg, tokenizer)
 
     model_config = load_model_config(cfg)
     tokenizer_kwargs = {}
@@ -330,5 +332,7 @@ def load_tokenizer(cfg: DictDefault) -> PreTrainedTokenizer:
     # make the tokenizer.pad call quieter 🤐
     if hasattr(tokenizer, "deprecation_warnings"):
         tokenizer.deprecation_warnings["Asking-to-pad-a-fast-tokenizer"] = True
+
+    tokenizer = PluginManager.get_instance().post_tokenizer_load(cfg, tokenizer)
 
     return tokenizer
