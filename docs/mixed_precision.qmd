@@ -30,7 +30,7 @@ fp16: true
 float32: true
 ```
 
-A full fine-tune needs `float32: true` with `fp16: true`: with FP16 weights the gradient scaler fails with `Attempting to unscale FP16 gradients`. LoRA and QLoRA adapters work with `fp16: true` alone.
+A full fine-tune needs `float32: true` with `fp16: true` because the gradient scaler cannot unscale FP16 gradients. For LoRA and QLoRA, PEFT upcasts trainable adapter weights to FP32 by default. If you disable this with `peft_autocast_adapter_dtype: false`, enable `lora_fp32_gradients: true` to use FP16 autocast safely.
 
 ### FP16 Considerations {#sec-fp16-considerations}
 
@@ -60,7 +60,9 @@ bf16: true
 bf16: full  # Equivalent to bf16_full_eval in the HF trainer
 ```
 
-On GPUs with emulated BF16, `bf16: auto` keeps BF16 when you request `bfloat16: true`. For full fine-tunes it also keeps BF16 when `float32: false` prevents FP32 master weights or when Cut Cross Entropy would receive an FP32 classifier. With FSDP2, the root parameter policy determines the classifier dtype. Ray resolves automatic precision on the worker.
+On GPUs with emulated BF16, `bf16: auto` keeps BF16 when you request `bfloat16: true` or when an FP16 fallback would leave LoRA or QLoRA gradients in FP16. For full fine-tunes it also keeps BF16 when `float32: false` prevents FP32 master weights.
+
+Cut Cross Entropy needs half-precision inputs. With `fp16: false`, automatic selection keeps BF16 unless you explicitly load FP16 weights with `float16: true`. It also keeps BF16 when the fallback would give Cut Cross Entropy an FP32 classifier. With FSDP2, the root parameter policy determines the classifier dtype. Ray resolves automatic precision on the worker.
 
 ### FP32 master weights {#sec-fp32-masters}
 

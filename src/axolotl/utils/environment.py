@@ -68,8 +68,20 @@ def fp16_fallback_conflict(cfg) -> str | None:
     """
     if cfg.bfloat16:
         return "`bfloat16: true`"
-    if cfg.adapter or cfg.fp16 is False or cfg.float16:
-        return None  # no `float32` is set for these
+    if cfg.float16:
+        return None
+    if cfg.fp16 is False:
+        if cfg.cut_cross_entropy:
+            return "`cut_cross_entropy: true` with `fp16: false`"
+        return None
+    if cfg.adapter:
+        if (
+            cfg.adapter in ("lora", "qlora")
+            and cfg.peft_autocast_adapter_dtype is False
+            and not cfg.lora_fp32_gradients
+        ):
+            return "`peft_autocast_adapter_dtype: false` without FP32 LoRA gradients"
+        return None
     if cfg.float32 is False:
         return "`float32: false`"
     if cfg.cut_cross_entropy and not fsdp2_uses_half_params(

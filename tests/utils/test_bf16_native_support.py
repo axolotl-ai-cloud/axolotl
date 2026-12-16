@@ -4,10 +4,12 @@ import os
 
 import pytest
 import torch
+from peft import LoraConfig, get_peft_model
 
 from axolotl.utils import config, environment, trainer
 from axolotl.utils.dict import DictDefault
 from axolotl.utils.environment import is_bf16_natively_supported
+from axolotl.utils.lora_precision import upcast_lora_parameters
 
 
 def _fake_cuda(monkeypatch, native: bool):
@@ -51,12 +53,33 @@ def restore_environ():
         ({}, "fp16", torch.float32),
         ({"adapter": "lora"}, "fp16", torch.float16),
         ({"adapter": "qlora"}, "fp16", torch.float16),
+        (
+            {"adapter": "qlora", "peft_autocast_adapter_dtype": False},
+            "bf16",
+            torch.bfloat16,
+        ),
+        (
+            {"adapter": "lora", "peft_autocast_adapter_dtype": False, "fp16": False},
+            "no",
+            torch.float32,
+        ),
         ({"fp16": False}, "no", torch.float32),
         ({"float16": True}, "no", torch.float16),
         ({"float32": True}, "no", torch.float32),
         ({"float32": False}, "bf16", torch.bfloat16),
         ({"bfloat16": True}, "bf16", torch.bfloat16),
         ({"cut_cross_entropy": True}, "bf16", torch.bfloat16),
+        ({"cut_cross_entropy": True, "fp16": False}, "bf16", torch.bfloat16),
+        (
+            {"cut_cross_entropy": True, "adapter": "lora", "fp16": False},
+            "bf16",
+            torch.bfloat16,
+        ),
+        (
+            {"cut_cross_entropy": True, "fp16": False, "float16": True},
+            "no",
+            torch.float16,
+        ),
         ({"capabilities": {"bf16": True}}, "bf16", torch.bfloat16),
         ({"capabilities": {"bf16": True}, "fp16": True}, "fp16", torch.float16),
         ({"use_ray": True, "capabilities": {"bf16": False}}, "fp16", torch.float32),
@@ -73,6 +96,40 @@ def test_auto_precision_before_accelerator(monkeypatch, options, amp, dtype):
     assert bool(cfg.bf16) == (amp == "bf16")
     assert bool(cfg.fp16) == (amp == "fp16")
     assert cfg.torch_dtype == dtype
+
+
+@pytest.mark.parametrize(
+    "peft_upcast, fp32_gradients, dtype",
+    [
+        (True, False, torch.float16),
+        (False, False, torch.bfloat16),
+        (False, True, torch.float16),
+    ],
+)
+def test_auto_lora_optimizer_step(peft_upcast, fp32_gradients, dtype):
+    cfg = DictDefault(
+        bf16="auto",
+        capabilities={"bf16": False},
+        adapter="lora",
+        peft_autocast_adapter_dtype=peft_upcast,
+        lora_fp32_gradients=fp32_gradients,
+    )
+    config.resolve_dtype(cfg)
+    model = get_peft_model(
+        torch.nn.Sequential(torch.nn.Linear(4, 4, dtype=cfg.torch_dtype)),
+        LoraConfig(r=2, target_modules=["0"]),
+        autocast_adapter_dtype=cfg.peft_autocast_adapter_dtype,
+    )
+    if cfg.lora_fp32_gradients:
+        upcast_lora_parameters(model)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    scaler = torch.amp.GradScaler("cpu", enabled=bool(cfg.fp16), init_scale=1.0)
+    loss = model(torch.ones(1, 4, dtype=cfg.torch_dtype)).float().sum()
+    scaler.scale(loss).backward()
+    scaler.step(optimizer)
+    scaler.update()
+    assert cfg.torch_dtype == dtype
+    assert scaler.is_enabled() == (dtype == torch.float16)
 
 
 @pytest.mark.usefixtures("restore_environ")
