@@ -7,9 +7,12 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
+from importlib.metadata import entry_points
 from typing import Any, Literal
 
 import torch
+
+OPTIMIZER_ENTRY_POINT_GROUP = "axolotl.optimizers"
 
 Kind = Literal["class", "param_groups_factory", "opaque"]
 MeshProvider = Callable[[], tuple[Any, Any]]
@@ -56,8 +59,10 @@ class OptimizerEntry:
 
 
 class OptimizerRegistry:
-    def __init__(self) -> None:
+    def __init__(self, entry_point_group: str | None = None) -> None:
         self._entries: dict[str, OptimizerEntry] = {}
+        self._entry_point_group = entry_point_group
+        self._entry_points_checked: set[str] = set()
 
     def register(self, entry: OptimizerEntry, *, replace: bool = False) -> None:
         if entry.name in self._entries and not replace:
@@ -67,7 +72,7 @@ class OptimizerRegistry:
     def get(self, name: str) -> OptimizerEntry:
         """The registered entry for ``name``, else one that resolves ``name`` through transformers."""
         key = _key(name)
-        if key in self._entries:
+        if self.is_custom(key):
             return self._entries[key]
         return _hf_entry(key)
 
@@ -75,7 +80,37 @@ class OptimizerRegistry:
         return tuple(self._entries)
 
     def is_custom(self, name: object) -> bool:
-        return _key(name) in self._entries
+        key = _key(name)
+        if key not in self._entries:
+            self._load_entry_point(key)
+        return key in self._entries
+
+    def _load_entry_point(self, name: Any) -> None:
+        # only the requested name's package is imported, so a broken unrelated one can't fail a run
+        if (
+            self._entry_point_group is None
+            or not isinstance(name, str)
+            or name in self._entry_points_checked
+        ):
+            return
+        matches = [
+            point
+            for point in entry_points(group=self._entry_point_group)
+            if point.name == name
+        ]
+        if len(matches) > 1:
+            targets = ", ".join(point.value for point in matches)
+            raise ValueError(
+                f"several {self._entry_point_group} entry points are named {name!r}: {targets}"
+            )
+        if matches:
+            matches[0].load()
+            if name not in self._entries:
+                raise ValueError(
+                    f"entry point {matches[0].value!r} did not register optimizer {name!r}; "
+                    f"decorate it with @register_optimizer({name!r})"
+                )
+        self._entry_points_checked.add(name)
 
 
 def _key(name: object) -> Any:
@@ -157,19 +192,43 @@ def _build_unsupported(name: str, kind: Kind) -> Build:
     return build
 
 
-OPTIMIZERS = OptimizerRegistry()
+OPTIMIZERS = OptimizerRegistry(OPTIMIZER_ENTRY_POINT_GROUP)
 
 
-def _register(name: str, kind: Kind = "class") -> Callable[[Branch], Branch]:
+def _register(
+    name: str, kind: Kind = "class", *, replace: bool = False
+) -> Callable[[Branch], Branch]:
     def decorator(branch: Branch) -> Branch:
         resolve = _custom_resolve(branch)
         build = (
             _build_class(resolve) if kind == "class" else _build_unsupported(name, kind)
         )
-        OPTIMIZERS.register(OptimizerEntry(name, kind, resolve, build))
+        OPTIMIZERS.register(OptimizerEntry(name, kind, resolve, build), replace=replace)
         return branch
 
     return decorator
+
+
+def register_optimizer(
+    name: str, *, kind: Kind = "class", replace: bool = False
+) -> Callable[[Branch], Branch]:
+    """Make ``name`` available to the ``optimizer:`` config key.
+
+    The decorated function is called as ``fn(hparams, ctx, kwargs, adam_kwargs)`` when the
+    trainer is built. It returns the optimizer class, or with ``kind="opaque"`` a
+    ``BaseOptimizerFactory`` subclass. ``kwargs`` starts with ``lr`` and ``weight_decay``;
+    add constructor kwargs to it in place. ``adam_kwargs`` holds ``betas`` and ``eps`` when
+    the config sets them. The config's ``optim_args`` are merged into ``kwargs`` afterwards.
+    ``replace=True`` overrides a name that is already registered or a transformers optimizer.
+    """
+    if not replace:
+        from transformers.training_args import OptimizerNames
+
+        if name in {member.value for member in OptimizerNames}:
+            raise ValueError(
+                f"{name!r} is a transformers optimizer; pass replace=True to override it"
+            )
+    return _register(name, kind, replace=replace)
 
 
 @_register("muon", "param_groups_factory")

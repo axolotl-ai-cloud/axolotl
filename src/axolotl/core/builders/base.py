@@ -26,7 +26,7 @@ import torch
 from transformers import TrainerCallback
 from transformers.trainer_pt_utils import AcceleratorConfig
 
-from axolotl.core.optim import resolve_optimizer_cls_and_kwargs
+from axolotl.core.optim import OPTIMIZERS, resolve_optimizer_cls_and_kwargs
 from axolotl.integrations.base import PluginManager
 from axolotl.monkeypatch.trainer.lr import patch_trainer_get_lr
 from axolotl.telemetry.callbacks import TelemetryCallback
@@ -55,7 +55,6 @@ from axolotl.utils.callbacks import (
 from axolotl.utils.callbacks.profiler import PytorchProfilerCallback
 from axolotl.utils.distributed import build_parallelism_config
 from axolotl.utils.logging import get_logger
-from axolotl.utils.schemas.enums import CustomSupportedOptimizers
 
 LOG = get_logger(__name__)
 
@@ -377,8 +376,7 @@ class TrainerBuilderBase(abc.ABC):
         )
 
     def _configure_optimizer(self, training_args_kwargs: dict, trainer_kwargs: dict):
-        custom_supported_optimizers = [opt.value for opt in CustomSupportedOptimizers]
-        if self.cfg.optimizer in custom_supported_optimizers:
+        if OPTIMIZERS.is_custom(self.cfg.optimizer):
             # Note: This is not used in training_args_kwargs, but in trainer_kwargs
             trainer_kwargs["optimizer_cls_and_kwargs"] = (
                 resolve_optimizer_cls_and_kwargs(
