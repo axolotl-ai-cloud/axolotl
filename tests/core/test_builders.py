@@ -207,6 +207,40 @@ class TestGradientCheckpointingConfig:
         assert "activation_checkpointing" not in cfg.fsdp_config
 
 
+@pytest.mark.parametrize(
+    "optimizer,cls_name",
+    [
+        ("ao_adamw_4bit", "AdamW4bit"),
+        ("ao_adamw_8bit", "AdamW8bit"),
+        ("ao_adamw_fp8", "AdamWFp8"),
+    ],
+)
+def test_torchao_adamw_optimizers(optimizer, cls_name):
+    torchao_adam = pytest.importorskip("torchao.optim.adam")
+    cfg = DictDefault({"optimizer": optimizer})
+    builder = HFCausalTrainerBuilder(cfg, torch.nn.Linear(1, 1), MagicMock())
+    trainer_kwargs: dict = {}
+    builder._configure_optimizer(
+        {
+            "learning_rate": 0.00005,
+            "weight_decay": 0.01,
+            "adam_beta1": 0.9,
+            "adam_beta2": 0.95,
+            "adam_epsilon": 0.00001,
+        },
+        trainer_kwargs,
+    )
+
+    optimizer_cls, optimizer_kwargs = trainer_kwargs["optimizer_cls_and_kwargs"]
+    assert optimizer_cls is getattr(torchao_adam, cls_name)
+    assert optimizer_kwargs == {
+        "lr": 0.00005,
+        "weight_decay": 0.01,
+        "betas": (0.9, 0.95),
+        "eps": 0.00001,
+    }
+
+
 def _reward_dataset():
     return Dataset.from_list(
         [

@@ -468,6 +468,16 @@ class TrainerBuilderBase(abc.ABC):
 
                 optimizer_cls = AdamWFp8
                 optimizer_kwargs.update(adam_kwargs)
+            elif self.cfg.optimizer == "ao_adamw_4bit":
+                from torchao.optim.adam import AdamW4bit
+
+                optimizer_cls = AdamW4bit
+                optimizer_kwargs.update(adam_kwargs)
+            elif self.cfg.optimizer == "ao_adamw_8bit":
+                from torchao.optim.adam import AdamW8bit
+
+                optimizer_cls = AdamW8bit
+                optimizer_kwargs.update(adam_kwargs)
             elif self.cfg.optimizer == "adopt_adamw":
                 from axolotl.utils.optimizers.adopt import ADOPT
 
