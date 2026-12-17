@@ -44,18 +44,18 @@ This directory contains an example SLURM script for running Axolotl training job
     sinfo
     ```
 
-### RunPod Instant Clusters
+### Runpod Instant Clusters
 
-Axolotl works with RunPod Instant Clusters. This feature provides managed SLURM clusters with zero configuration.
+Axolotl works with Runpod Instant Clusters. This feature provides managed SLURM clusters with zero configuration.
 
 1. **Deploy a SLURM Cluster**:
-   - Go to [RunPod Instant Clusters](https://console.runpod.io/cluster)
+   - Go to [Runpod Instant Clusters](https://console.runpod.io/cluster)
    - Click "Create a Cluster"
    - Choose your GPU type, node count, and region
    - Choose an [Axolotl cloud docker image](https://docs.axolotl.ai/docs/docker.html#cloud)
    - Deploy the cluster
 
-2. **Connect to the Controller Node**: Find the controller node in the RunPod console and connect via SSH
+2. **Connect to the Controller Node**: Find the controller node in the Runpod console and connect via SSH
 
 3. **Follow the instructions in [Standard SLURM Clusters](#standard-slurm-clusters)**
 
@@ -63,4 +63,4 @@ Axolotl works with RunPod Instant Clusters. This feature provides managed SLURM 
 
 - [Axolotl Multi-Node Training](https://docs.axolotl.ai/docs/multi-node.html)
 - [SLURM Documentation](https://slurm.schedmd.com/documentation.html)
-- [RunPod SLURM Clusters Guide](https://docs.runpod.io/instant-clusters/slurm-clusters)
+- [Runpod SLURM Clusters Guide](https://docs.runpod.io/instant-clusters/slurm-clusters)
