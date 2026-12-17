@@ -93,12 +93,20 @@ def parse_legacy_optim_args(value: Any) -> dict[str, Any]:
     return parsed
 
 
+# TrainingArguments' defaults, for the beta a config leaves unset
+_ADAM_BETAS = (0.9, 0.999)
+
+
 def _adam_kwargs(hparams: Mapping[str, Any]) -> dict[str, Any]:
     adam_kwargs: dict[str, Any] = {}
-    if hparams.get("adam_beta1") and hparams.get("adam_beta2"):
-        adam_kwargs["betas"] = (hparams.get("adam_beta1"), hparams.get("adam_beta2"))
-    if hparams.get("adam_epsilon"):
-        adam_kwargs["eps"] = hparams.get("adam_epsilon")
+    beta1, beta2 = hparams.get("adam_beta1"), hparams.get("adam_beta2")
+    if beta1 is not None or beta2 is not None:
+        adam_kwargs["betas"] = (
+            _ADAM_BETAS[0] if beta1 is None else beta1,
+            _ADAM_BETAS[1] if beta2 is None else beta2,
+        )
+    if hparams.get("adam_epsilon") is not None:
+        adam_kwargs["eps"] = hparams["adam_epsilon"]
     return adam_kwargs
 
 

@@ -500,6 +500,27 @@ def test_anyprecision_parity(monkeypatch, tmp_path):
     sys.modules.pop("torchdistx", None)
 
 
+@pytest.mark.parametrize(
+    "adam,expected",
+    [
+        ({}, {}),
+        ({"adam_beta1": 0.0, "adam_beta2": 0.95}, {"betas": (0.0, 0.95)}),
+        ({"adam_beta2": 0.95}, {"betas": (0.9, 0.95)}),
+        ({"adam_beta1": 0.85}, {"betas": (0.85, 0.999)}),
+        ({"adam_epsilon": 0.0}, {"eps": 0.0}),
+    ],
+    ids=["unset", "zero_beta1", "beta2_only", "beta1_only", "zero_eps"],
+)
+def test_adam_hparams_keep_zero_and_single_values(adam, expected):
+    # the pre-registry chain dropped these (truthiness check, both betas required)
+    _, kwargs = resolve_optimizer_cls_and_kwargs(
+        "adopt_adamw",
+        cfg={},
+        training_args_kwargs={"learning_rate": 2e-5, "weight_decay": 0.0, **adam},
+    )
+    assert {key: kwargs[key] for key in ("betas", "eps") if key in kwargs} == expected
+
+
 def test_dion_without_lr_and_momentum_raises(monkeypatch):
     _require("dion")
     training_args_kwargs = {"learning_rate": 1e-3, "weight_decay": 0.0}
