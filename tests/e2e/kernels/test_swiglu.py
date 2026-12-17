@@ -4,11 +4,16 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from tests.accelerator import DEVICE_TYPE
+from tests.accelerator import DEVICE_TYPE, gpu_available
 
 pytest.importorskip("triton")
 
 from axolotl.kernels.swiglu import swiglu_backward, swiglu_forward
+
+pytestmark = [
+    pytest.mark.gpu,
+    pytest.mark.skipif(not gpu_available(), reason="GPU required"),
+]
 
 
 def test_swiglu_forward_values():

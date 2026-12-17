@@ -17,6 +17,7 @@ import triton
 import triton.language as tl
 
 from axolotl.kernels.lora import LoRA_MLP, _apply_dropout, get_lora_parameters
+from axolotl.kernels.utils import validate_elementwise_inputs
 
 
 @triton.jit
@@ -59,15 +60,24 @@ def _clamped_swiglu_bwd_kernel(
 
 
 def _clamped_swiglu_forward(gate, up, limit):
+    validate_elementwise_inputs(gate, up)
+    gate = gate.contiguous()
+    up = up.contiguous()
     n = gate.numel()
     out = torch.empty_like(gate)
+    if n == 0:
+        return out
     grid = lambda m: (triton.cdiv(n, m["block_size"]),)
     _clamped_swiglu_fwd_kernel[grid](gate, up, out, n, float(limit), block_size=1024)
     return out
 
 
 def _clamped_swiglu_backward(grad_output, gate, up, limit):
+    """Overwrite contiguous, non-overlapping inputs with equal element counts."""
+    validate_elementwise_inputs(grad_output, gate, up, inplace=True)
     n = grad_output.numel()
+    if n == 0:
+        return grad_output, gate, up
     grid = lambda m: (triton.cdiv(n, m["block_size"]),)
     _clamped_swiglu_bwd_kernel[grid](
         grad_output, gate, up, n, float(limit), block_size=1024

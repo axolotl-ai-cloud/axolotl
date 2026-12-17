@@ -11,6 +11,7 @@ import triton
 import triton.language as tl
 
 from axolotl.kernels.op_registry import register_kernel_op
+from axolotl.kernels.utils import validate_elementwise_inputs
 
 
 @triton.jit
@@ -109,13 +110,18 @@ def swiglu_forward(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
 
     Args:
         gate: Input gate tensor of shape `[..., hidden_dim]`.
-        up: Up-projection tensor of shape `[..., hidden_dim]`.
+        up: Up-projection tensor with the same element count as gate.
 
     Returns:
         Output tensor of shape `[..., hidden_dim]`.
     """
+    validate_elementwise_inputs(gate, up)
+    gate = gate.contiguous()
+    up = up.contiguous()
     n_elements = gate.numel()
     out = torch.empty(gate.shape, dtype=gate.dtype, device=gate.device)
+    if n_elements == 0:
+        return out
 
     grid = lambda meta: (triton.cdiv(n_elements, meta["block_size"]),)  # noqa: E731
     _swiglu_fwd_kernel[grid](
@@ -131,14 +137,18 @@ def swiglu_forward(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
 
 @swiglu_forward.register_fake
 def _(gate, up):
-    return torch.empty_like(gate)
+    validate_elementwise_inputs(gate, up)
+    return torch.empty(gate.shape, dtype=gate.dtype, device=gate.device)
 
 
 @register_kernel_op("swiglu_bwd", mutates_args=("grad_output", "gate", "up"))
 def _swiglu_bwd_op(
     grad_output: torch.Tensor, gate: torch.Tensor, up: torch.Tensor
 ) -> None:
+    validate_elementwise_inputs(grad_output, gate, up, inplace=True)
     n_elements = grad_output.numel()
+    if n_elements == 0:
+        return
 
     grid = lambda meta: (triton.cdiv(n_elements, meta["block_size"]),)  # noqa: E731
     _swiglu_bwd_kernel[grid](
@@ -152,6 +162,7 @@ def _swiglu_bwd_op(
 
 @_swiglu_bwd_op.register_fake
 def _(grad_output, gate, up):
+    validate_elementwise_inputs(grad_output, gate, up, inplace=True)
     return None
 
 
@@ -171,6 +182,10 @@ def swiglu_backward(
             - Forward pass output (`h`)
             - Gradient with respect to gate (`df`)
             - Gradient with respect to up-projection (`de`)
+
+    Note:
+        Inputs must be contiguous, non-overlapping buffers with equal element
+        counts. All three inputs are overwritten; strided inputs are rejected.
     """
     # op mutates in place; return the aliases here — op outputs must not alias inputs
     _swiglu_bwd_op(grad_output, gate, up)
