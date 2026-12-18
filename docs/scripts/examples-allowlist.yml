@@ -1,4 +1,8 @@
 examples:
+  # December 2026
+  - name: mistral5
+    title: Mistral 5
+
   # October 2026
   - name: mistral-large-4
     title: Mistral Large 4
