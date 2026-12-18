@@ -5,6 +5,12 @@ on:
     # labeled only: each run on the self-hosted runner needs a maintainer to (re)apply the label
     types: [labeled]
   workflow_dispatch:
+    inputs:
+      lane:
+        description: Which XPU lane to run
+        type: choice
+        options: [all, single, multigpu]
+        default: all
 
 permissions:
   contents: read
@@ -16,7 +22,7 @@ jobs:
   xpu-e2e:
     if: >-
       (github.repository == 'axolotl-ai-cloud/axolotl' || vars.XPU_CI == 'true') &&
-      (github.event_name == 'workflow_dispatch' ||
+      ((github.event_name == 'workflow_dispatch' && inputs.lane != 'multigpu') ||
        (!github.event.pull_request.draft && github.event.label.name == 'run-xpu-tests'))
     concurrency:
       group: xpu-e2e-${{ github.event.pull_request.number || github.ref }}
@@ -39,3 +45,30 @@ jobs:
         run: |
           source "$RUNNER_TEMP/venv-xpu/bin/activate"
           ./cicd/cicd_xpu.sh
+
+  xpu-multigpu-e2e:
+    if: >-
+      (github.repository == 'axolotl-ai-cloud/axolotl' || vars.XPU_CI == 'true') &&
+      ((github.event_name == 'workflow_dispatch' && inputs.lane != 'single') ||
+       (!github.event.pull_request.draft && github.event.label.name == 'run-xpu-multigpu'))
+    concurrency:
+      group: xpu-multigpu-e2e-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    runs-on: [self-hosted, linux, xpu-multigpu]
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Set up the XPU environment
+        run: bash cicd/setup_xpu_env.sh "$RUNNER_TEMP/venv-xpu"
+
+      - name: Run the multi-GPU XPU lane
+        env:
+          PYTORCH_VERSION: "2.14.0"
+        run: |
+          source "$RUNNER_TEMP/venv-xpu/bin/activate"
+          ./cicd/multigpu_xpu.sh

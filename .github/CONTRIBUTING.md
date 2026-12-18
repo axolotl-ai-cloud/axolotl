@@ -113,6 +113,7 @@ can run on CPU or older CUDA GPUs; only tests invoking kernels that need SM90+
 | One Intel GPU (XPU) | Same paths and markers as the two lanes above; add `skip_xpu(reason=...)` to a test that cannot run on XPU yet | `cicd/cicd_xpu.sh` on a self-hosted `xpu` runner |
 | One SM90+ GPU (Hopper or Blackwell) | `gpu_blackwell` (implies `gpu`), plus the precise capability guard | `cicd/cicd_blackwell.sh` on B200 |
 | Multiple CUDA GPUs | `gpu`, a device-count guard, and normally `tests/e2e/multigpu/` | `cicd/multigpu.sh` |
+| Two Intel GPUs (XPU) | Same paths and markers as the multi-CUDA-GPU lane; add `skip_xpu(reason=...)` to a test that cannot run on XPU yet | `cicd/multigpu_xpu.sh` on a self-hosted `xpu-multigpu` runner |
 | Multiple GPUs for NVFP4 | `nvfp4` and `gpu`, with capability and device-count guards | `cicd/nvfp4.sh` |
 
 Add markers explicitly to new tests. Collection-time inference from skip reasons
@@ -185,6 +186,13 @@ source .venv-xpu/bin/activate
 workflow runs the lane on a self-hosted runner labelled `xpu`, on manual dispatch or when a maintainer adds the
 `run-xpu-tests` label to a PR. A fork with its own `xpu` runner can enable the workflow by setting the repository
 variable `XPU_CI` to `true`.
+
+On a host with at least two Intel GPUs, `./cicd/multigpu_xpu.sh` runs `tests/e2e/multigpu` as `cicd/multigpu.sh`
+does, on the first two visible GPUs, minus tests marked `skip_xpu`, `nvfp4` or `slow`. It sets two things a multi-GPU XPU run needs:
+the virtualenv's `lib/` on `LD_LIBRARY_PATH`, where oneCCL loads its plugins from, and both `PYTORCH_ALLOC_CONF`
+and `PYTORCH_CUDA_ALLOC_CONF` to `expandable_segments:False`, because oneCCL collectives crash with expandable
+segments. The workflow runs it on manual dispatch (`lane: multigpu` runs only this job) or when a maintainer adds
+the `run-xpu-multigpu` label.
 
 ## How to Contribute
 

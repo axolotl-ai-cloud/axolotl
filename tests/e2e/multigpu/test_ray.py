@@ -15,7 +15,11 @@ from tests.e2e.utils import (
     requires_flash_attn,
 )
 
-pytestmark = [pytest.mark.gpu, requires_flash_attn]
+pytestmark = [
+    pytest.mark.gpu,
+    requires_flash_attn,
+    pytest.mark.skip_xpu(reason="Ray doesn't detect Intel GPUs as GPU resources"),
+]
 
 AXOLOTL_ROOT = Path(__file__).parent.parent.parent.parent
 
