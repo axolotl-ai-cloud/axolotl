@@ -21,8 +21,7 @@ val_set_size: 0
 output_dir: ./outputs/mistral5-nano-lora
 
 sequence_len: 2048
-# the Gated DeltaProduct layers do not take packed sequence boundaries yet
-sample_packing: false
+sample_packing: true
 
 adapter: lora
 lora_r: 16

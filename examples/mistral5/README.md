@@ -15,6 +15,9 @@ The architecture is a hybrid: Gated DeltaProduct linear attention layers, interl
 
     ```bash
     uv pip install git+https://github.com/vasqu/transformers.git@add-mistral5-nemochonk
+
+    # the branch loads hub kernels by default and needs a newer `kernels` than Axolotl pins
+    export USE_HUB_KERNELS=0
     ```
 
 3. (Optional) For vision only:
@@ -61,7 +64,9 @@ An assistant message's `reasoning_content` is rendered as a `[THINK]...[/THINK]`
 - The Mistral repos only ship the native checkpoint format. The configs load [AntonV/NemoChonk-Nano-95B-A7B-Preview-HF-testing](https://huggingface.co/AntonV/NemoChonk-Nano-95B-A7B-Preview-HF-testing), a transformers-format conversion made with the branch's `convert_mistral5_nemochonk_to_hf.py`. Switch `base_model` to the official repo once it ships a `config.json`.
 - Flash is not supported yet: the conversion script only handles Nano so far.
 - The MXFP4 experts and FP8 projections are dequantized to bf16 at load (`model_quantization_config_kwargs.dequantize`), because transformers cannot backpropagate through FP4 expert weights yet. That makes the Nano model about 190 GB in memory, so the configs shard it with FSDP2.
-- Only `sdpa` and `eager` attention are supported, and sample packing is not supported yet.
+- Only `sdpa` and `eager` attention are supported.
+- Sample packing needs [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) (installed with Axolotl on x86) for the Gated DeltaProduct layers; packed rows raise an error without it. Packed rows are flattened into one sequence, so the sparse attention indexer's memory grows with `micro_batch_size` squared: prefer `micro_batch_size: 1` with gradient accumulation.
+- The ScatterMoE and SonicMoE expert kernels (`axolotl.integrations.kernels.KernelsPlugin`) support the softcapped relu² experts on bf16 weights.
 - The sparse attention indexer (`self_attn.indexer.*`) only selects the top-k keys and gets no gradient, so leave it out of `lora_target_modules`.
 - Read more on how to load your own dataset at [docs](https://docs.axolotl.ai/docs/dataset_loading.html).
 - The text dataset format follows the OpenAI Messages format as seen [here](https://docs.axolotl.ai/docs/dataset-formats/conversation.html#chat_template).
