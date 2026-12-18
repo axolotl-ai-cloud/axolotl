@@ -1,0 +1,77 @@
+# 4 x 80GB GPUs (estimate), FSDP2. The MXFP4 experts and FP8 projections dequantize to bf16 at load (~190 GB):
+# transformers cannot backprop through FP4 expert weights yet.
+base_model: AntonV/NemoChonk-Nano-95B-A7B-Preview-HF-testing
+processor_type: AutoProcessor
+
+model_quantization_config: FineGrainedFP8Config
+model_quantization_config_kwargs:
+  dequantize: true
+
+# eager / sdpa only: the DSA indexer turns its top-k into an attention mask
+attn_implementation: sdpa
+
+# images go through mistral-common, which needs `mistral-common[opencv]`
+tokenizer_use_mistral_common: true
+
+skip_prepare_dataset: true
+remove_unused_columns: false
+sample_packing: false
+
+# sample dataset below requires downloading image in advance
+# wget https://huggingface.co/datasets/Nanobit/text-vision-2k-test/resolve/main/African_elephant.jpg
+datasets:
+  - path: Nanobit/text-vision-2k-test
+    type: chat_template
+
+dataset_prepared_path: last_run_prepared
+val_set_size: 0
+output_dir: ./outputs/mistral5-nano-lora-vision
+
+sequence_len: 2048
+
+adapter: lora
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0
+# attention, Gated DeltaProduct, dense/shared MLPs and latent projections; the DSA indexer gets no gradient
+lora_target_modules: 'model.language_model.layers.[\d]+.(self_attn.(q_proj|k_proj|v_proj|o_proj|in_proj_qkv|in_proj_z|out_proj)|mlp.(shared_experts.)?(up_proj|down_proj)|mlp.(fc1_latent_proj|fc2_latent_proj))'
+
+# uncomment to train on expert layers
+# lora_target_parameters:
+#   - mlp.experts.up_proj
+#   - mlp.experts.down_proj
+
+wandb_project:
+wandb_entity:
+wandb_watch:
+wandb_name:
+wandb_log_model:
+
+gradient_accumulation_steps: 1
+# mistral-common cannot batch differently sized images
+micro_batch_size: 1
+num_epochs: 1
+optimizer: adamw_torch_fused
+lr_scheduler: cosine
+learning_rate: 0.0002
+
+bf16: true
+tf32: true
+
+activation_checkpointing:
+  enabled: true
+  reentrant: false
+logging_steps: 1
+
+warmup_ratio: 0.1
+saves_per_epoch: 1
+weight_decay: 0.0
+
+fsdp_version: 2
+fsdp_config:
+  offload_params: false
+  cpu_ram_efficient_loading: true
+  state_dict_type: FULL_STATE_DICT
+  auto_wrap_policy: TRANSFORMER_BASED_WRAP
+  transformer_layer_cls_to_wrap: Mistral5NemochonkTextDecoderLayer
+  reshard_after_forward: true
