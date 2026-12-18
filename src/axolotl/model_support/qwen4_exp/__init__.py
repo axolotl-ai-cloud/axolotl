@@ -23,11 +23,12 @@ def _before_model_build(context: ModelHookContext) -> None:
         patch_qwen4_exp_modeling_packing,
         patch_qwen4_exp_qsa_indexer,
     )
+    from axolotl.monkeypatch.models.recurrent_support import trains_on_packed_rows
 
     # the upstream QSA indexer loops in Python over every (batch, query) pair
     patch_qwen4_exp_qsa_indexer()
 
-    if context.cfg.sample_packing:
+    if trains_on_packed_rows(context.cfg):
         patch_qwen4_exp_modeling_packing()
 
 
