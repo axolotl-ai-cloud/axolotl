@@ -21,6 +21,8 @@ PACKING_PATCHED = frozenset(
         "lfm2_moe",
         "mamba",
         "mamba2",
+        "mistral5_nemochonk",
+        "mistral5_nemochonk_text",
         "nemotron_h",
         "qwen3_5",
         "qwen3_5_moe",

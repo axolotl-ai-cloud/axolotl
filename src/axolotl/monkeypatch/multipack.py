@@ -65,6 +65,8 @@ SUPPORTED_MULTIPACK_MODEL_TYPES = [
     "ministral",
     "ministral3",
     "mistral4",
+    "mistral5_nemochonk",
+    "mistral5_nemochonk_text",
     "afmoe",
     "nemotron",
     "nemotron_h",
