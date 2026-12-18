@@ -50,17 +50,17 @@ Some dependencies are x86_64 only in this dependency set: DeepSpeed, xformers, t
 
 ### Quick reference {#sec-airgap-quickref}
 
-The fastest path: export the [shared variables](#sec-airgap-variables), pick a kernel from the [table by GPU](#sec-airgap-kernels), and run the staging script. It executes every staging command in this guide in order, into the [bundle layout](#sec-airgap-layout) described below:
+The fastest path: export the [shared variables](#sec-airgap-variables), point `AXOLOTL_REF` at a ref that contains `scripts/airgap/kernel_plan.py` (the shared example commit predates it), name the target's GPU, and run the staging script. It works out which [Hub kernels](#sec-airgap-kernel-plan) the config loads on that GPU. It executes every staging command in this guide in order, into the [bundle layout](#sec-airgap-layout) described below:
 
 ```{.bash}
-BUNDLE=$HOME/axolotl-airgap AXOLOTL_REF=$AXOLOTL_REF TARGET_ARCH=x86_64 KERNELS="fa2 fa3" \
-  scripts/airgap/build_bundle.sh                 # every staging step
-scripts/airgap/build_bundle.sh hf_cache manifest archive   # rerun a subset
+export BUNDLE=$HOME/axolotl-airgap AXOLOTL_REF=main TARGET_ARCH=x86_64 TARGET_GPU=hopper
+scripts/airgap/build_bundle.sh                 # every staging step
+scripts/airgap/build_bundle.sh kernel_plan hf_cache manifest archive   # rerun a subset
 ```
 
-`EXTRAS` defaults to `fla,ringmaster,ray,deepspeed` (`ringmaster,ray` for an aarch64 target); set `PREPROCESS=0` to skip tokenizing on staging and `SPLIT_SIZE=4000M` to split the archive. When the staging and target architectures differ, the script downloads the wheels but leaves the DeepSpeed build to you, as described in [Build DeepSpeed](#sec-wheelhouse-deepspeed).
+`KERNELS` defaults to `auto`, and `TARGET_GPU` takes `ampere`, `ada`, `hopper`, `blackwell`, `blackwell-rtx`, `smNN` or a compute capability such as `9.0`. Set `TARGET_WORLD_SIZE` to the number of training ranks when the config does not set `world_size`. `EXTRAS` defaults to `fla,ringmaster,ray,deepspeed` (`ringmaster,ray` for an aarch64 target); set `PREPROCESS=0` to skip tokenizing on staging and `SPLIT_SIZE=4000M` to split the archive. When the staging and target architectures differ, the script downloads the wheels but leaves the DeepSpeed build to you, as described in [Build DeepSpeed](#sec-wheelhouse-deepspeed).
 
-The same work, condensed to one command per step. Each one is explained in full in the sections that follow, which is where to go when a step fails or your target differs from the worked example:
+The same work by hand, condensed to one command per step, with the worked example's kernel in place of the script's kernel plan. Each one is explained in full in the sections that follow, which is where to go when a step fails or your target differs from the worked example:
 
 ```{.bash}
 # ---------- staging host (online) ----------
@@ -103,6 +103,7 @@ $BUNDLE/                              (target: /opt/axolotl/bundle)
 ├── python-mirror/<release>/          python-build-standalone tarball, laid out as a uv mirror
 ├── wheelhouse/                       every wheel for the target, including axolotl-*.whl
 ├── requirements.target.txt           pins resolved for the target platform
+├── kernels.plan.json                 lock for the Hub kernels: repo, ref, commit and variant for the target
 ├── hf/                               HF_HOME: model, tokenizer, dataset and Hub kernels in hf/hub/
 ├── prepared/<hash>/                  optional: tokenized dataset
 ├── config.yaml                       the training config, identical on both hosts
@@ -126,7 +127,7 @@ On the target:
 Every later section uses these. Set them in each shell on the staging host.
 
 ```{.bash}
-export AXOLOTL_REF=19b890c537490f38efb1b121b7b37f7234e715f2   # pinned commit
+export AXOLOTL_REF=19b890c537490f38efb1b121b7b37f7234e715f2   # the manual worked example's commit
 export UV_VERSION=0.11.7          # same uv on staging and in the bundle
 export PY_VERSION=3.14.4          # confirmed in "Fetch the managed Python"
 export PBS_RELEASE=20260414       # python-build-standalone release carrying $PY_VERSION
@@ -135,7 +136,7 @@ export BUNDLE=$HOME/axolotl-airgap
 ```
 
 ::: {.callout-important}
-Pin `AXOLOTL_REF` to a commit whose `pyproject.toml` matches the pins this guide uses (`transformers==5.18.0`, `kernels>=0.17,<0.18`). The example commit is on `main` (`VERSION` 0.20.1.dev0). The `v0.20.0` tag pins `transformers==5.17.0` and `kernels>=0.16,<0.17`, so check `pyproject.toml` at your ref before relying on the versions below.
+Pin `AXOLOTL_REF` to a commit whose `pyproject.toml` matches the pins this guide uses (`transformers==5.18.0`, `kernels>=0.17,<0.18`). The example commit is on `main` (`VERSION` 0.20.1.dev0); it and the versions below belong to the manual worked example. The staging script needs a ref that contains `scripts/airgap/kernel_plan.py`, which the example commit predates; with an older ref the script stops after the clone and names `AXOLOTL_REF`. The `v0.20.0` tag pins `transformers==5.17.0` and `kernels>=0.16,<0.17`, so check `pyproject.toml` at your ref before relying on the versions below.
 
 The bundle carries the cut-cross-entropy plugin only if `pyproject.toml` at your ref lists `axolotl-cut-cross-entropy`. The example commit predates that, so for it or any other older ref, build the plugin wheel yourself, using the git tag from `scripts/cutcrossentropy_install.py` at that ref, and install `wheelhouse/cut_cross_entropy-*.whl` with `--no-deps` next to the Axolotl wheel on the target:
 
@@ -145,7 +146,100 @@ uvx --python 3.14 pip wheel --no-deps -w "$BUNDLE/wheelhouse" \
 ```
 :::
 
-### Choose the attention kernel by GPU {#sec-airgap-kernels}
+### Hub kernels the script selects {#sec-airgap-kernel-plan}
+
+Axolotl and transformers load compiled kernels from the Hugging Face Hub at runtime: flash attention, the MoE expert kernels, causal convolutions and others. Each one must be in the bundled HF cache, at the ref the code asks for and in the build variant that matches the target's architecture, torch version, CUDA version and Python version.
+
+The staging script's `kernel_plan` step works this out with `scripts/airgap/kernel_plan.py` and writes `kernels.plan.json`. The pins come from the code at `AXOLOTL_REF` (`axolotl.utils.hub_kernels`) and from the transformers and TRL versions it pins, so they are never copied into the script. The variant is resolved for the target described by `TARGET_ARCH`, `TORCH_BACKEND`, `PY_VERSION` and the torch and `apache-tvm-ffi` pins, not for the staging host. Kernels that depend on other kernels pull those in, and the Python packages a kernel needs are added to the wheelhouse.
+
+`KERNELS` is a space-separated list of:
+
+| Value | Bundles |
+|---|---|
+| `auto` (default) | What `CONFIG` loads, as listed below |
+| `all` | Every kernel Axolotl or its pinned transformers can load on CUDA |
+| `none` | Nothing |
+| `fa2`, `fa3`, `fa4` | `flash_attention_2`, `kernels-community/flash-attn3`, `flash_attention_4` |
+| `<org>/<name>[@<ref>]` | That repo, at a branch, tag or commit; without a ref, the version transformers uses for an attention kernel, and `v1` for any other repo |
+
+A named kernel is an extra download. It does not change what the code loads: `kernels-community/sonic-moe@other-branch` puts that branch in the bundle, and training still loads `ep-support`. Keep `auto` in the list so the refs the runtime asks for are bundled too. To change the ref training loads, [replace the pin](#sec-airgap-kernel-pins). To load a different attention kernel, set `attn_implementation` in the config, which `auto` then follows.
+
+#### Replace a kernel pin {#sec-airgap-kernel-pins}
+
+Axolotl loads five kernels at refs it pins itself. Each has a name:
+
+| Pin | Default |
+| --- | --- |
+| `sonic-moe` | `kernels-community/sonic-moe@ep-support` |
+| `deep-gemm` | `kernels-community/deep-gemm@v2` |
+| `causal-conv1d` | `kernels-community/causal-conv1d`, version 2 |
+| `mamba-ssm` | `kernels-community/mamba-ssm`, version 4 |
+| `tree-attention-fallback` | `kernels-community/flash-attn2`, version 3 |
+
+A replacement changes both what training loads and what `auto` bundles. Set it in the config:
+
+```yaml
+hub_kernel_pins:
+  sonic-moe: my-org/sonic-moe@my-branch
+  causal-conv1d:
+    repo_id: my-org/causal-conv1d
+    version: 3
+```
+
+`org/name@ref` takes a branch, tag or commit. The mapping form takes `repo_id` with either `version` (the `vN` branch) or `revision`.
+
+A Python package can ship pins instead, through the `axolotl.hub_kernel_pins` entry-point group. The entry-point name is the pin name, and it points at a string or mapping in the same forms:
+
+```toml
+[project.entry-points."axolotl.hub_kernel_pins"]
+sonic-moe = "my_package.kernels:SONIC_MOE"
+```
+
+The config wins over an entry point, and an entry point wins over the default. Two packages that pin the same name to different refs are an error. An entry-point pin applies wherever its package is installed, so the package has to be among the resolved pins (a dependency or extra in `pyproject.toml` at `AXOLOTL_REF`): the script builds the staging environment from the pins alone and removes anything installed by hand. Otherwise the plan misses the pin, or the target loads a ref that is not in the bundle. The config's pins are applied only with `auto` in `KERNELS`. A replaced pin is loaded as trusted: the kernels library otherwise refuses a repo whose publisher the Hub does not mark as trusted, so pin only repos you trust to run code.
+
+The kernels that transformers and TRL load themselves are not pins: the attention kernel follows `attn_implementation`, and the others follow the transformers and TRL versions.
+
+`auto` validates the config the way `axolotl train` does, against the declared target instead of the staging host's GPU, so legacy flags, `expert_backend` and the defaults a plugin sets are already applied. A config that does not validate for the target stops the script. Checks that depend on the number of ranks use `TARGET_WORLD_SIZE`, then the config's `world_size`, then one. It then reads the base model's `model_type` and maps each kernel op the config uses to its repos:
+
+| Op | Config | Kernels |
+|---|---|---|
+| `attention` | `attn_implementation` (top level, else under `model_kwargs`) | The repo and version transformers resolves it to, or nothing when the pins install the package transformers uses first (`flash-attn`, `flash-attn-3`, `flash-attn-4`). For a model that declares its own flash kernels (`gpt_oss`, `granite_swa`, `granitemoe_swa`, `flint`, `minimax_m3_vl`, `mimo_v2_flash`, `openai_privacy_filter`), transformers replaces a flash request the model does not list, and the plan follows: `gpt_oss` with `flash_attention_2` needs `vllm-flash-attn3`. Config validation on the target still loads the requested `flash_attention_2` or `flash_attention_3` kernel, so the plan holds that one too, unless the pins install the package that passes the check instead (`flash-attn` or `flash-attn-3`) |
+| `tree_attention` | `rl: grpo`, `rl: gdpo` or structured `rl: ebft`, with `trl.async_prefetch: true` | `flash-attn3`, or `flash-attn4` on Blackwell, plus the `flash-attn2` fallback |
+| `experts` | `KernelsPlugin` with `use_sonicmoe` or `expert_backend: sonicmoe`, or `experts_implementation: sonicmoe` or `deepgemm` without the plugin | `sonic-moe` at `ep-support` and its kernel dependencies, or `deep-gemm` |
+| `expert_gemm_nvfp4` | `KernelsPlugin` on SM100 | `deep-gemm`, for grouped NVFP4 experts |
+| `expert_gemm_fp8` | `KernelsPlugin` on SM90 or SM100 | `deep-gemm`, for grouped block-FP8 experts |
+| `layer_kernelize` | `use_kernels: true` (top level or under `model_kwargs`), which `KernelsPlugin` turns on | Every repo in transformers' layer mapping for the declared GPU; it is not narrowed to the layers of the model |
+| `causal_conv` | A base model with short causal convs (Mamba, Qwen3.5, ...), when the top-level `use_kernels` is off | `causal-conv1d` |
+| `ssm_scan` | `model_config.mamba_backend: fla` | `mamba-ssm` and `causal-conv1d` |
+
+`TARGET_GPU` selects between GPU-specific kernels and drops a build whose metadata does not list the GPU's compute capability. Without it, the kernels of every generation are bundled and validation assumes a GPU with bf16 and fp8. A kernel the runtime can fall back from is skipped with a message when the target has no build of it. A kernel the config requires stops the script instead.
+
+`kernels.plan.json` is the lock for the bundle. The config and the code decide which repo and ref to load; the plan records what that meant when the bundle was built:
+
+- `target`: the declared `compute_capability` (`sm_90` form, or `null` with `source: deferred`) and the `platform` (arch, CUDA, torch, Python, tvm-ffi) the variants were resolved for.
+- `kernels`: one entry per repo and ref with its `op`, whether it is `required`, the `commit` the ref pointed to and the `variant` to download.
+- `config_sha256` and `versions` (axolotl, transformers, trl, kernels, huggingface_hub) of the staging environment.
+- `model`: the base model's `model_type` and whether its kernel facts could be read. When the model's `config.json` cannot be read, `auto` stops the plan; check Hub access and retry. When the `config.json` has no `model_type`, or transformers' modeling module for the type is missing or fails to import, a model-declared flash kernel or a causal-conv kernel can be missing from the plan. The script warns, and `KERNEL_PLAN_STRICT=1` makes that an error.
+
+Each kernel is downloaded at the commit in the plan, and the script writes the `refs/<ref>` entry that maps the version or branch to that commit, so a branch that moves after planning does not change the bundle. An empty or truncated `kernels.plan.json` stops the `hf_cache` step.
+
+A kernel's Python dependencies are added to the resolve, which can move other pins. The script resolves and plans again until a plan asks for the dependencies the pins were resolved with, and rebuilds the staging environment when torch, tvm-ffi or a library holding the kernel tables changed. The step counts as finished only once the wheels are downloaded and the staging environment is in sync, so rerunning it after a failed download fetches the missing wheels. The plan records the version each kernel dependency resolved to in `python_depends_resolved`. To hold a dependency such as `nvidia-cutlass-dsl` at a version, list it in a pip constraints file and pass `CONSTRAINTS=/path/to/constraints.txt`. A constraint that cannot be met fails the resolve.
+
+Validation can itself fetch a kernel for the staging host's own GPU. The planner points `KERNELS_CACHE` at a scratch directory for that step, so only planned variants reach the bundle.
+
+`auto` does not see kernels that only a quantization backend loads (`finegrained-fp8`, `nvfp4-gemm`, `megablocks`). Use `all`, or name them with the ref transformers loads, such as `kernels-community/finegrained-fp8@v4`.
+
+To see the plan without building a bundle, run the script from any environment that has Axolotl installed:
+
+```{.bash}
+python scripts/airgap/kernel_plan.py plan --config config.yaml --kernels auto \
+  --arch x86_64 --torch-backend cu130 --python-version 3.14 --gpu hopper \
+  --requirements requirements.target.txt --out kernels.plan.json
+```
+
+### Choose the attention kernel by hand {#sec-airgap-kernels}
+
+This table and the manual commands later in the guide are for staging without the script, at the pins of the worked example. The versions move with transformers: `main` at transformers 5.27 loads `flash-attn2` `v4`, `flash-attn3` `v2` and `flash-attn4` `v2`.
 
 Axolotl resolves `flash_attention_N` to a Hugging Face Hub kernel at runtime, so the kernel must be in the bundled HF cache. Pick the row that matches the target's GPU:
 
@@ -295,7 +389,7 @@ The output pins `torch==2.14.0+cu130`, the matching `nvidia-*-cu13` packages, `t
 
 For an aarch64 target drop `--extra fla` and `--extra deepspeed`: `deepspeed-kernels` ships only x86_64 wheels, and the markers in `pyproject.toml` already exclude `flash-linear-attention`, `fla-core`, `xformers` and `torchao` there.
 
-A Blackwell target using FA4 also needs the kernel's Python dependencies, passed as a second input file:
+The staging script reads each planned kernel's Python dependencies from its metadata and resolves again with them. By hand, a Blackwell target using FA4 needs the kernel's Python dependencies passed as a second input file:
 
 ```{.bash}
 printf '%s\n' 'nvidia-cutlass-dsl[cu13]' apache-tvm-ffi einops > "$BUNDLE/kernel-deps.in"
@@ -467,7 +561,7 @@ Leave out `--revision` here too. To pin a dataset revision, set `revision:` on t
 
 ### Hub kernels {#sec-hf-kernels}
 
-Offline, `get_kernel(repo, version=N)` resolves the version by reading `<cache>/kernels--<org>--<name>/refs/vN`. Only a download by branch name (`--revision vN`) writes that file. Download just the variant the target needs (see the [kernel table](#sec-airgap-kernels)):
+Offline, `get_kernel(repo, version=N)` resolves the version by reading `<cache>/kernels--<org>--<name>/refs/vN`. Only a download by branch name (`--revision vN`) writes that file. The staging script downloads each planned kernel at its commit and writes the file itself. By hand, download just the variant the target needs (see the [kernel table](#sec-airgap-kernels)):
 
 ```{.bash}
 # FA2 (demo config). x86_64 target; for aarch64 use ...-cu130-aarch64-linux
@@ -715,11 +809,15 @@ python -c 'import torch, transformers, kernels, axolotl; print(torch.__version__
 python -c 'import fla, ringmaster, ray, deepspeed, cut_cross_entropy'   # the shipped extras
 uv pip check
 axolotl --help
+# with a hand-built bundle: load the attention kernel you downloaded
 HF_HUB_OFFLINE=1 HF_HOME=$BUNDLE/hf HF_HUB_CACHE=$BUNDLE/hf/hub \
   python -c "from kernels import get_kernel; get_kernel('kernels-community/flash-attn2', version=3)"
+# with a script-built bundle: resolve every planned kernel from the cache
+HF_HUB_OFFLINE=1 HF_HOME=$BUNDLE/hf HF_HUB_CACHE=$BUNDLE/hf/hub \
+  python $BUNDLE/axolotl/scripts/airgap/kernel_plan.py check $BUNDLE/kernels.plan.json --config $BUNDLE/config.yaml
 ```
 
-Expect torch `2.14.0+cu130`, CUDA `13.0`, `True` and your GPU's compute capability, such as `(8, 0)` for A100 or `(9, 0)` for H100. `get_kernel` should return without error. If `torch.cuda.is_available()` is `False`, check the driver (R580 or newer).
+Expect torch `2.14.0+cu130`, CUDA `13.0`, `True` and your GPU's compute capability, such as `(8, 0)` for A100 or `(9, 0)` for H100. With a hand-built bundle, `get_kernel` should return without error for the repo and version you downloaded. With a script-built bundle, skip it, since the plan may hold another version or no attention kernel; `kernel_plan.py check` should print `ok` for each kernel with the variant and commit it resolved on this machine. It fails when a kernel resolves to a different commit or variant than the plan, when an installed package or kernel dependency version differs from the one the plan recorded, or, with `--config`, when the config was edited after the bundle was built. `--permissive` reports those differences as warnings and only requires each kernel to resolve and each kernel dependency to be installed. `check` fails even with `--permissive` when the plan recorded errors, required kernels it could not plan. If `torch.cuda.is_available()` is `False`, check the driver (R580 or newer).
 
 This whole target sequence (uv from the tarball, Python 3.14.4 from the file mirror, the venv, `uv pip sync --offline` of all 257 base pins and the Axolotl wheel, `uv pip check`) was run end to end on x86_64 with `UV_OFFLINE=1` set for every command. aarch64 was not tested.
 
@@ -834,7 +932,7 @@ ls "$HF_HOME/hub/kernels--kernels-community--flash-attn2/refs/"    # expect: v3
 
 **`Version N not found, available versions: ...`**
 
-A different branch was shipped. Fetch the one named in the error: `v3` for `flash-attn2`, `v1` for `flash-attn3`, `v0` for `flash-attn4`. If a config uses the canonical `flash_attention_3`, transformers looks for `kernels-community/vllm-flash-attn3` `v1` instead.
+A different branch was shipped. Fetch the one named in the error. With the worked example's pins that is `v3` for `flash-attn2`, `v1` for `flash-attn3` and `v0` for `flash-attn4`; a script-built bundle takes the versions from `kernels.plan.json`. If a config uses the canonical `flash_attention_3`, transformers looks for `kernels-community/vllm-flash-attn3` `v1` instead.
 
 **`Cannot find a local snapshot for <repo>`**
 
