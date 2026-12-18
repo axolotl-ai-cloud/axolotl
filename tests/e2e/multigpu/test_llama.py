@@ -539,6 +539,7 @@ class TestMultiGPULlama:
             temp_dir + "/runs", "train/train_loss", 2.1, "Train Loss (%s) is too high"
         )
 
+    @pytest.mark.skip_xpu(reason="bitsandbytes dequantize_4bit.out has no XPU kernel")
     def test_fsdp2_qlora_prequant_packed(self, temp_dir):
         cfg = DictDefault(
             {
@@ -698,6 +699,9 @@ class TestMultiGPULlama:
             temp_dir + "/runs", "train/train_loss", 2.45, "Train Loss (%s) is too high"
         )
 
+    @pytest.mark.skip_xpu(
+        reason="DeepSpeed's XPU cpu_adam op needs the oneAPI icpx compiler"
+    )
     @pytest.mark.parametrize(
         "qlora, gradient_accumulation_steps",
         [pytest.param(False, 2, id="fft-ga2"), pytest.param(True, 1, id="qlora-ga1")],

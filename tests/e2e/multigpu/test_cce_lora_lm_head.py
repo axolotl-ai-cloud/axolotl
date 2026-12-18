@@ -64,6 +64,9 @@ def _run(temp_dir, cfg):
     assert all(t.float().abs().sum() > 0 for t in lm_head_b)
 
 
+@pytest.mark.skip_xpu(
+    reason="CUDA-only: Cut Cross Entropy requires an Ampere-or-newer CUDA GPU"
+)
 class TestCCELoraLmHeadMultiGPU:
     def test_fsdp2(self, temp_dir):
         _run(
