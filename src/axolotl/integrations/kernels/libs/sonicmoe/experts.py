@@ -575,11 +575,15 @@ def _sonicmoe_nongated_forward(
     w2: torch.Tensor,
     b2,
 ) -> torch.Tensor:
-    """Non-gated relu² experts (nemotron_h); ``w1``/``w2`` already carry any LoRA delta."""
+    """Non-gated relu² experts (nemotron_h, softcapped for mistral5_nemochonk); ``w1``/``w2``
+    already carry any LoRA delta."""
+    from .nongated import relu2_softcap_params
     from .nvfp4 import resolve_gated_activation
 
+    # mistral5_nemochonk's config.hidden_act is the DeltaProduct conv's silu, so read the act_fn
+    softcap = relu2_softcap_params(self)
     act_name = resolve_gated_activation(self.config)
-    if act_name not in ("relu2", "relu_squared"):
+    if softcap is None and act_name not in ("relu2", "relu_squared"):
         raise NotImplementedError(
             f"sonicmoe non-gated experts support only the relu² activation "
             f"(nemotron_h); got {act_name!r}"
@@ -598,6 +602,10 @@ def _sonicmoe_nongated_forward(
 
     transposed = getattr(self, "is_transposed", False)
     if os.environ.get("AXOLOTL_SONICMOE_NONGATED_FUSED") == "1":
+        if softcap is not None:
+            raise NotImplementedError(
+                "AXOLOTL_SONICMOE_NONGATED_FUSED cannot express softcapped relu² experts"
+            )
         # relu²(h) == h · relu(h), so the duplicated up projection through the REGLU epilogue
         # is exact and autograd sums both halves' grads back into it. Needs a build allowing reglu.
         from transformers.integrations.sonicmoe import sonicmoe_experts_forward
@@ -615,7 +623,13 @@ def _sonicmoe_nongated_forward(
     if transposed:
         w1, w2 = w1.transpose(-2, -1), w2.transpose(-2, -1)
     return sonicmoe_nongated_forward(
-        hidden_states, top_k_index, top_k_weights, w1, w2, self.num_experts
+        hidden_states,
+        top_k_index,
+        top_k_weights,
+        w1,
+        w2,
+        self.num_experts,
+        softcap=softcap,
     )
 
 
@@ -682,6 +696,12 @@ def _sonicmoe_nvfp4_forward(
     limit = getattr(self, "limit", None)
     concat = getattr(self, "is_concatenated", True)
     if not getattr(self, "has_gate", True):
+        from .nongated import relu2_softcap_params
+
+        if relu2_softcap_params(self) is not None:
+            raise NotImplementedError(
+                "sonicmoe non-gated NVFP4 experts do not support softcapped relu²"
+            )
         # `_apply_gate` is not the contract for non-gated experts, so check `act` directly.
         if act not in ("relu2", "relu_squared"):
             raise NotImplementedError(
