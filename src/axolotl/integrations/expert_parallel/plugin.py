@@ -1315,7 +1315,9 @@ class ExpertParallelPlugin(BasePlugin):
 
             # Fallback mesh in accelerate's axis order (ep innermost, node-local groups).
             mesh = init_device_mesh(
-                get_device_type().type,
+                torch.accelerator.current_accelerator().type
+                if torch.accelerator.is_available()
+                else "cpu",
                 tuple(s for _, s in axes),
                 mesh_dim_names=tuple(n for n, _ in axes),
             )

@@ -98,7 +98,7 @@ def barrier_ep() -> None:
         return
     import torch
 
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     dist.barrier(_EP_GROUP if _EP_GROUP is not None else dist.group.WORLD)
 
 

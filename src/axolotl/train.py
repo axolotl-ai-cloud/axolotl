@@ -355,12 +355,15 @@ def save_trained_model(
             return
 
     if trainer.is_fsdp_enabled or cfg.fsdp_config:
-        if cfg.fsdp_config or cfg.fsdp:
-            if cfg.fsdp_config.final_state_dict_type:
-                state_dict_type = cfg.fsdp_config.final_state_dict_type
-            else:
-                state_dict_type = cfg.fsdp_config.state_dict_type
-            trainer.accelerator.state.fsdp_plugin.set_state_dict_type(state_dict_type)
+        fsdp_plugin = trainer.accelerator.state.fsdp_plugin
+        if cfg.fsdp_config:
+            fsdp_plugin.set_state_dict_type(
+                cfg.fsdp_config.final_state_dict_type or cfg.fsdp_config.state_dict_type
+            )
+        # read back the effective type: with none configured, accelerate defaults FSDP2 to sharded
+        state_dict_type = getattr(
+            fsdp_plugin.state_dict_type, "name", fsdp_plugin.state_dict_type
+        )
         trainer.save_model(cfg.output_dir)  # only handles FULL_STATE_DICT
         if state_dict_type == "SHARDED_STATE_DICT":
             LOG.info(

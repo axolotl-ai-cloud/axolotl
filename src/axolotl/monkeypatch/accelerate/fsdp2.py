@@ -947,7 +947,11 @@ def fsdp2_prepare_model(accelerator, model: torch.nn.Module) -> torch.nn.Module:
             # Under dp_replicate x ep that mesh keeps dp_replicate as the outer dim, so the
             # replicas' expert grads all-reduce like any other HSDP param.
             device_type = (
-                mesh.device_type if mesh is not None else get_device_type().type
+                mesh.device_type
+                if mesh is not None
+                else (
+                    torch.accelerator.current_accelerator() or torch.device("cuda")
+                ).type
             )
             expert_mesh = per_rank_expert_mesh(mesh, device_type)
             root = expert_mesh._get_root_mesh()

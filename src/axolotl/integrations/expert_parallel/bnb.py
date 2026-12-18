@@ -117,7 +117,7 @@ def scatter_quantized_expert(module, name, e_local, ep_rank_of):
     if header is None:
         return False
     device = original.device
-    accelerator = torch.accelerator.current_accelerator()
+    accelerator = torch.accelerator.current_accelerator(check_available=True)
     if device.type == "meta" or device.type != header["device_type"]:
         device = (
             torch.device(
@@ -133,11 +133,16 @@ def scatter_quantized_expert(module, name, e_local, ep_rank_of):
         )
     shape = (e_local, *header["shape"][1:])
 
-    # the collective runs on the accelerator even when the storage lives on the host
-    # (NCCL/XCCL); a CPU-only process group (gloo) scatters on the host
+    # stage on the accelerator whenever the group has a backend for it, even for host
+    # storage; get_backend() reads "undefined" for a group init_device_mesh created
+    group_devices = {
+        pair.split(":", 1)[0] for pair in str(dist.get_backend_config()).split(",")
+    }
     transfer_device = (
         torch.device(accelerator.type, torch.accelerator.current_device_index())
-        if accelerator is not None and device.type != accelerator.type
+        if accelerator is not None
+        and device.type != accelerator.type
+        and accelerator.type in group_devices
         else device
     )
 
