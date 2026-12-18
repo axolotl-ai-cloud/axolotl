@@ -515,6 +515,10 @@ def grouped_fp4_moe_train(
     module) so the DeepGEMM backend requantizes the frozen weight once across FSDP re-gathers.
     prefer_fp8_dx: base dX backward — True = fp8-read (fast, ~2% grad error, sm120 default);
     False = bf16-dequant (slower, ~0.5%, max gradient fidelity)."""
+    if act_type not in ("silu", "gelu_tanh", "relu2"):
+        raise NotImplementedError(
+            f"the grouped fp4 MoE path supports silu, gelu_tanh and relu2 experts; got {act_type!r}"
+        )
     if weight_recipe is None:
         weight_recipe = lambda: (gate_up_nv, down_nv)  # noqa: E731
     N, H = hidden.shape

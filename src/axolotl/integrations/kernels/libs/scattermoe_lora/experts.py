@@ -531,7 +531,7 @@ def _prepare_weights_and_lora(
 def _detect_act_type(module, *, default="silu") -> str | None:
     """Detect gated-activation type from an experts module's act_fn.
 
-    Returns 'gelu_tanh' for Gemma4-style GeGLU (gelu_pytorch_tanh * up),
+    Returns 'relu2' / 'relu2_softcap' for non-gated relu² experts, 'gelu_tanh' for Gemma4-style GeGLU (gelu_pytorch_tanh * up),
     'silu' for DSV4-style clamped SwiGLU (silu(clamp(gate)) * clamp(up)).
     ``default`` is returned for an unrecognized activation.
     """
@@ -541,6 +541,9 @@ def _detect_act_type(module, *, default="silu") -> str | None:
     fn_name = (
         getattr(act_fn, "__name__", "") or getattr(type(act_fn), "__name__", "") or ""
     )
+    # softcapped relu² (Mistral 5) also matches "relusquared"; the act_type kernels only run plain relu²
+    if "softcap" in fn_name.lower():
+        return "relu2_softcap"
     if "relusquared" in fn_name.lower() or "relu2" in fn_name.lower():
         return "relu2"
     if "gelu" in fn_name.lower():
