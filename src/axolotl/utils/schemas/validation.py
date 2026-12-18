@@ -4,7 +4,7 @@ import fnmatch
 import json
 import os
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +16,7 @@ from transformers.utils.import_utils import is_torch_npu_available
 
 from axolotl.utils.dict import DictDefault
 from axolotl.utils.logging import get_logger
-from axolotl.utils.precision.fsdp2 import root_param_dtype
+from axolotl.utils.precision.fsdp2 import fsdp2_uses_half_params
 from axolotl.utils.schemas.activation_checkpointing import (
     migrate_legacy_checkpointing_keys,
 )
@@ -592,21 +592,10 @@ class TrainingValidationMixin:
     def check_float32_cut_cross_entropy(cls, data):
         if not (data.get("float32") and data.get("cut_cross_entropy")):
             return data
-        fsdp_config = data.get("fsdp_config") or {}
-        # the `fsdp_` prefix is stripped by another validator, which may not have run yet
-        policy = (
-            fsdp_config.get("mixed_precision_policy")
-            or fsdp_config.get("fsdp_mixed_precision_policy")
-            or ""
-        )
-        if isinstance(policy, Mapping):
-            dtype = root_param_dtype(policy)
-            policy = {"bfloat16": "bf16", "float16": "fp16", None: ""}.get(dtype, dtype)
-        policy = str(policy).lower()
-        half_param_dtype = policy in ("bf16", "fp16") or (
-            policy == "" and (data.get("bf16") is True or data.get("fp16") is True)
-        )
-        if fsdp_config and half_param_dtype:
+        if fsdp2_uses_half_params(
+            data.get("fsdp_config"),
+            autocast=data.get("bf16") is True or data.get("fp16") is True,
+        ):
             return data
         raise ValueError(
             "`float32: true` with `cut_cross_entropy: true` needs FSDP2 with a "
