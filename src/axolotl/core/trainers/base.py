@@ -1465,11 +1465,25 @@ class AxolotlTrainer(
                 save_kwargs["save_embedding_layers"] = peft_save_embedding_layers(
                     unwrapped
                 )
+        def _strip_wrapper_keys(sd):
+            tokens = ("_checkpoint_wrapped_module.", "_checkpoint_wrapped_model.")
+            if not any(tok in k for k in sd for tok in tokens):
+                return sd
+            out = {}
+            for k, v in sd.items():
+                for tok in tokens:
+                    k = k.replace(tok, "")
+                out[k] = v
+            return out
+
+        if state_dict is not None:
+            state_dict = _strip_wrapper_keys(state_dict)
+
         # Save a trained model and configuration using `save_pretrained()`.
         # They can then be reloaded using `from_pretrained()`
         if not isinstance(self.model, supported_classes):
             if state_dict is None:
-                state_dict = self.model.state_dict()
+                state_dict = _strip_wrapper_keys(self.model.state_dict())
 
             if isinstance(
                 self.accelerator.unwrap_model(self.model, keep_torch_compile=False),
