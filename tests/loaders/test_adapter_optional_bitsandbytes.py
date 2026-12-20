@@ -7,23 +7,71 @@ import pytest
 import torch
 from torch import nn
 
+_MISSING = object()
+_REIMPORT_MODULES = (
+    "axolotl.loaders.adapter",
+    "axolotl.loaders.model",
+    "axolotl.loaders.patch_manager",
+    "axolotl.utils.model_shard_quant",
+    "axolotl.kernels.lora",
+    "axolotl.monkeypatch.lora_kernels",
+)
+
+
+def _parent_attr(name):
+    parent_name, _, attr = name.rpartition(".")
+    return sys.modules.get(parent_name), attr
+
+
+def _bind_parent(name, module):
+    parent, attr = _parent_attr(name)
+    if parent is None:
+        return
+    if module is _MISSING:
+        if hasattr(parent, attr):
+            delattr(parent, attr)
+        return
+    setattr(parent, attr, module)
+
 
 @pytest.fixture(name="without_bitsandbytes")
-def _without_bitsandbytes(monkeypatch):
+def _without_bitsandbytes():
+    saved_modules = {
+        name: module
+        for name, module in sys.modules.items()
+        if name == "bitsandbytes"
+        or name.startswith("bitsandbytes.")
+        or name in _REIMPORT_MODULES
+    }
+    saved_parents = {}
+    for name in _REIMPORT_MODULES:
+        parent, attr = _parent_attr(name)
+        saved_parents[name] = (
+            getattr(parent, attr, _MISSING) if parent is not None else _MISSING
+        )
+
     for name in list(sys.modules):
         if name == "bitsandbytes" or name.startswith("bitsandbytes."):
-            monkeypatch.delitem(sys.modules, name)
-    monkeypatch.setitem(sys.modules, "bitsandbytes", None)
-    monkeypatch.setitem(sys.modules, "bitsandbytes.nn", None)
-    for name in (
-        "axolotl.loaders.adapter",
-        "axolotl.loaders.model",
-        "axolotl.loaders.patch_manager",
-        "axolotl.utils.model_shard_quant",
-        "axolotl.kernels.lora",
-        "axolotl.monkeypatch.lora_kernels",
-    ):
-        monkeypatch.delitem(sys.modules, name, raising=False)
+            del sys.modules[name]
+    sys.modules["bitsandbytes"] = None
+    sys.modules["bitsandbytes.nn"] = None
+    for name in _REIMPORT_MODULES:
+        sys.modules.pop(name, None)
+        _bind_parent(name, _MISSING)
+
+    try:
+        yield
+    finally:
+        for name in list(sys.modules):
+            if (
+                name == "bitsandbytes"
+                or name.startswith("bitsandbytes.")
+                or name in _REIMPORT_MODULES
+            ):
+                sys.modules.pop(name, None)
+        sys.modules.update(saved_modules)
+        for name in _REIMPORT_MODULES:
+            _bind_parent(name, saved_parents[name])
 
 
 class _Config:
@@ -120,3 +168,36 @@ def test_explicit_lora_kernels_raise_without_accelerator(monkeypatch):
     )
     with pytest.raises(ValueError, match="CUDA or XPU"):
         manager._apply_self_attention_lora_patch()
+
+
+def test_explicit_embedding_kernel_raises_without_accelerator(monkeypatch):
+    from axolotl.loaders.patch_manager import PatchManager
+    from axolotl.utils.dict import DictDefault
+
+    monkeypatch.setattr(
+        "axolotl.utils.schemas.validation.lora_kernel_accelerator_available",
+        lambda: False,
+    )
+    manager = PatchManager(
+        DictDefault(
+            {
+                "lora_mlp_kernel": False,
+                "lora_qkv_kernel": False,
+                "lora_o_kernel": False,
+                "lora_embedding_kernel": True,
+                "model_config_type": "llama",
+            }
+        ),
+        model_config=None,
+        tokenizer=None,
+    )
+    with pytest.raises(ValueError, match="CUDA or XPU"):
+        manager._apply_lora_kernel_patch(object())
+
+
+def test_optional_import_restores_loader_module_identity():
+    import axolotl.loaders as loaders_pkg
+    from axolotl.loaders.model import ModelLoader
+
+    assert sys.modules["axolotl.loaders.model"] is loaders_pkg.model
+    assert loaders_pkg.model.ModelLoader is ModelLoader

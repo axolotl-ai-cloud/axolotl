@@ -1286,6 +1286,7 @@ class PatchManager:
             self.cfg.lora_mlp_kernel
             or self.cfg.lora_qkv_kernel
             or self.cfg.lora_o_kernel
+            or self.cfg.lora_embedding_kernel
         ):
             self._require_lora_kernels_supported()
             from peft import PeftModel
