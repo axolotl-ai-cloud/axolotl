@@ -256,6 +256,13 @@ LORA_KERNELS = (
 
 
 class TestFloat32LoraKernels:
+    @pytest.fixture(autouse=True)
+    def _assume_lora_kernel_accelerator(self, monkeypatch):
+        monkeypatch.setattr(
+            "axolotl.utils.schemas.validation.lora_kernel_accelerator_available",
+            lambda: True,
+        )
+
     @pytest.mark.parametrize("amp", [{"bf16": True}, {"bf16": False, "fp16": True}])
     def test_autocast_skips_kernel_auto_enable(self, min_base_cfg, amp):
         cfg = validate_config(

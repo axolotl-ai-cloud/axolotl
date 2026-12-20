@@ -26,8 +26,28 @@ def _fake_support(monkeypatch, lora_kernels):
     monkeypatch.setattr(model_support, "resolve_model_support", lambda s: s)
 
 
-def test_enables_plain_lora():
+@pytest.fixture(name="with_lora_kernel_accelerator")
+def _with_lora_kernel_accelerator(monkeypatch):
+    monkeypatch.setattr(
+        "axolotl.utils.schemas.validation.lora_kernel_accelerator_available",
+        lambda: True,
+    )
+
+
+@pytest.fixture(name="without_lora_kernel_accelerator")
+def _without_lora_kernel_accelerator(monkeypatch):
+    monkeypatch.setattr(
+        "axolotl.utils.schemas.validation.lora_kernel_accelerator_available",
+        lambda: False,
+    )
+
+
+def test_enables_plain_lora(with_lora_kernel_accelerator):
     assert lora_kernels_auto_enable(_get()) is True
+
+
+def test_skips_plain_lora_without_accelerator(without_lora_kernel_accelerator):
+    assert lora_kernels_auto_enable(_get()) is False
 
 
 @pytest.mark.parametrize(
@@ -41,18 +61,20 @@ def test_enables_plain_lora():
         {"trust_remote_code": True},
     ],
 )
-def test_blocked_by_config(overrides):
+def test_blocked_by_config(overrides, with_lora_kernel_accelerator):
     assert lora_kernels_auto_enable(_get(**overrides)) is False
 
 
-def test_blocked_by_model_capability(monkeypatch):
+def test_blocked_by_model_capability(monkeypatch, with_lora_kernel_accelerator):
     _fake_support(monkeypatch, Unsupported("no fused kernels"))
     assert lora_kernels_auto_enable(_get(model_config_type="x")) is False
     _fake_support(monkeypatch, None)
     assert lora_kernels_auto_enable(_get(model_config_type="x")) is True
 
 
-def test_lora_kernel_enabled_follows_the_predicate(monkeypatch):
+def test_lora_kernel_enabled_follows_the_predicate(
+    monkeypatch, with_lora_kernel_accelerator
+):
     cfg = SimpleNamespace(**BASE, lora_mlp_kernel=None, model_config_type="x")
     _fake_support(monkeypatch, Unsupported("no fused kernels"))
     assert _lora_kernel_enabled(cfg, "lora_mlp_kernel") is False
@@ -60,4 +82,11 @@ def test_lora_kernel_enabled_follows_the_predicate(monkeypatch):
     assert _lora_kernel_enabled(cfg, "lora_mlp_kernel") is True
     cfg.lora_mlp_kernel = True
     _fake_support(monkeypatch, Unsupported("no fused kernels"))
+    assert _lora_kernel_enabled(cfg, "lora_mlp_kernel") is True
+
+
+def test_explicit_kernel_flag_stays_enabled_without_accelerator(
+    without_lora_kernel_accelerator,
+):
+    cfg = SimpleNamespace(**BASE, lora_mlp_kernel=True, model_config_type="x")
     assert _lora_kernel_enabled(cfg, "lora_mlp_kernel") is True

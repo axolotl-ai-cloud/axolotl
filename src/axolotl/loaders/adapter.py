@@ -7,9 +7,7 @@ import types
 from pathlib import Path
 from typing import Any
 
-import bitsandbytes as bnb
 import torch
-from bitsandbytes.nn import Params4bit
 from peft import (
     AdaptionPromptConfig,
     LoftQConfig,
@@ -32,6 +30,17 @@ from axolotl.utils.lora_tying import tie_lora_output_embeddings
 
 LOG = get_logger(__name__)
 
+try:
+    import bitsandbytes as bnb
+    from bitsandbytes.nn import Params4bit
+except ImportError:  # pragma: no cover - bitsandbytes is excluded on macOS
+    bnb = None
+    Params4bit = None
+
+
+def _is_params4bit(param: torch.nn.Parameter) -> bool:
+    return Params4bit is not None and isinstance(param, Params4bit)
+
 
 def setup_quantized_meta_for_peft(model: torch.nn.Module):
     """Replaces `quant_state.to` with a dummy function to prevent PEFT from moving `quant_state` to meta device"""
@@ -40,7 +49,7 @@ def setup_quantized_meta_for_peft(model: torch.nn.Module):
         return self
 
     for param in model.parameters():
-        if isinstance(param, Params4bit) and param.quant_state is not None:
+        if _is_params4bit(param) and param.quant_state is not None:
             param.quant_state._orig_to = param.quant_state.to
             param.quant_state.to = types.MethodType(temp_to_method, param.quant_state)
 
@@ -48,13 +57,15 @@ def setup_quantized_meta_for_peft(model: torch.nn.Module):
 def setup_quantized_peft_meta_for_training(model: torch.nn.Module):
     """Replaces dummy `quant_state.to` method with the original function to allow training to continue"""
     for param in model.parameters():
-        if isinstance(param, Params4bit) and hasattr(param.quant_state, "_orig_to"):
+        if _is_params4bit(param) and hasattr(param.quant_state, "_orig_to"):
             param.quant_state.to = param.quant_state._orig_to
             param.quant_state._orig_to = None
 
 
 def find_all_linear_names(model):
-    cls = (bnb.nn.Linear4bit, bnb.nn.Linear8bitLt, torch.nn.Linear)
+    cls: tuple[type, ...] = (torch.nn.Linear,)
+    if bnb is not None:
+        cls = (bnb.nn.Linear4bit, bnb.nn.Linear8bitLt, torch.nn.Linear)
     lora_module_names = set()
     for name, module in model.named_modules():
         if (
