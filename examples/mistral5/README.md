@@ -20,13 +20,15 @@ The architecture is a hybrid: Gated DeltaProduct linear attention layers, interl
     export USE_HUB_KERNELS=0
     ```
 
-3. (Optional) For vision only:
+3. Install [Cut Cross Entropy](https://docs.axolotl.ai/docs/custom_integrations.html#cut-cross-entropy) to reduce training VRAM usage.
+
+4. (Optional) For vision only:
 
     ```bash
     uv pip install 'mistral-common[opencv]>=1.13.0'
     ```
 
-4. Run one of the example configs:
+5. Run one of the example configs:
 
     ```bash
     # text-only

@@ -3,6 +3,9 @@
 base_model: AntonV/NemoChonk-Nano-95B-A7B-Preview-HF-testing
 processor_type: AutoProcessor
 
+plugins:
+  - axolotl.integrations.cut_cross_entropy.CutCrossEntropyPlugin
+
 model_quantization_config: FineGrainedFP8Config
 model_quantization_config_kwargs:
   dequantize: true
