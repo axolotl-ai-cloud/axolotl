@@ -12,12 +12,20 @@ from axolotl.model_support.templates import IMAGE_TEXT_TO_TEXT, VANILLA_CAUSAL_L
 
 
 def _before_model_build(context: ModelHookContext) -> None:
+    from axolotl.monkeypatch.models.mistral5_nemochonk.conversion_mapping import (
+        register_mistral5_expert_dequantize,
+    )
     from axolotl.monkeypatch.models.mistral5_nemochonk.modeling import (
         patch_mistral5_nemochonk_modeling,
     )
     from axolotl.monkeypatch.models.recurrent_support import trains_on_packed_rows
 
-    patch_mistral5_nemochonk_modeling(packing=trains_on_packed_rows(context.cfg))
+    cfg = context.cfg
+    patch_mistral5_nemochonk_modeling(packing=trains_on_packed_rows(cfg))
+    register_mistral5_expert_dequantize(
+        cfg.model_quantization_config == "FineGrainedFP8Config"
+        and bool((cfg.model_quantization_config_kwargs or {}).get("dequantize"))
+    )
 
 
 _CAPABILITIES = {

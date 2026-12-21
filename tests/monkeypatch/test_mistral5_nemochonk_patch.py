@@ -13,6 +13,7 @@ from transformers.models.mistral5_nemochonk.configuration_mistral5_nemochonk imp
 )
 
 from axolotl.monkeypatch.models.mistral5_nemochonk import (  # noqa: E402
+    conversion_mapping,
     modeling as patch_module,
 )
 
@@ -217,3 +218,84 @@ def test_unpacked_rows_keep_the_batched_path(patch_packing, monkeypatch):
 
 def test_unpacked_row_has_no_cu_seqlens():
     assert patch_module.get_cu_seqlens(torch.arange(9)[None]) is None
+
+
+FP4_E2M1 = torch.tensor(
+    [
+        0.0,
+        0.5,
+        1.0,
+        1.5,
+        2.0,
+        3.0,
+        4.0,
+        6.0,
+        -0.0,
+        -0.5,
+        -1.0,
+        -1.5,
+        -2.0,
+        -3.0,
+        -4.0,
+        -6.0,
+    ]
+)
+
+
+def test_dequantize_loads_stacked_fp4_experts(tmp_path):
+    """The transformers-format checkpoint layout: stacked packed-FP4 experts, FP8 linears."""
+    import json
+
+    from safetensors.torch import save_file
+    from transformers import FineGrainedFP8Config
+
+    model = _model()
+    model.config.text_config.moe_latent_size = 32
+    model.config.text_config.moe_intermediate_size = 64
+    model = modeling.Mistral5NemochonkForConditionalGeneration(model.config)
+    state = {k: v.contiguous() for k, v in model.state_dict().items()}
+    expected = {}
+    for key in list(state):
+        if key.endswith(("mlp.experts.up_proj", "mlp.experts.down_proj")):
+            codes = torch.randint(0, 16, state[key].shape, dtype=torch.uint8)
+            exponents = torch.randint(
+                -2, 3, (*state[key].shape[:-1], state[key].shape[-1] // 32)
+            )
+            expected[key] = (
+                FP4_E2M1[codes.long()] * exponents.repeat_interleave(32, -1).exp2()
+            )
+            state[key] = (codes[..., 0::2] | (codes[..., 1::2] << 4)).view(torch.int8)
+            state[f"{key}_scale_inv"] = (
+                exponents.float().exp2().to(torch.float8_e8m0fnu)
+            )
+        elif key.endswith("self_attn.q_proj.weight"):
+            fp8 = torch.randn_like(state[key]).to(torch.float8_e4m3fn)
+            expected[key] = fp8.float() * 2.0
+            state[key] = fp8
+            state[f"{key}_scale_inv"] = torch.full(
+                (state[key].shape[0], state[key].shape[1] // 32), 2.0
+            ).to(torch.float8_e8m0fnu)
+    save_file(state, str(tmp_path / "model.safetensors"), metadata={"format": "pt"})
+    config = model.config.to_dict()
+    config["quantization_config"] = {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "expert_dtype": "fp4",
+        "scale_fmt": "ue8m0",
+        "weight_block_size": [1, 32],
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    conversion_mapping.register_mistral5_expert_dequantize(True)
+    try:
+        loaded = modeling.Mistral5NemochonkForConditionalGeneration.from_pretrained(
+            tmp_path,
+            quantization_config=FineGrainedFP8Config(dequantize=True),
+            dtype=torch.float32,
+        )
+    finally:
+        conversion_mapping.register_mistral5_expert_dequantize(False)
+    loaded_state = loaded.state_dict()
+    assert not [k for k in loaded_state if k.endswith("_scale_inv")]
+    for key, value in expected.items():
+        torch.testing.assert_close(loaded_state[key], value)
