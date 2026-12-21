@@ -140,6 +140,11 @@ def _adam_kwargs(hparams: Mapping[str, Any]) -> dict[str, Any]:
     return adam_kwargs
 
 
+def _with_epsilon(adam_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """``adam_kwargs`` for Dion and DistMuon, which name ``eps`` ``epsilon``."""
+    return {("epsilon" if k == "eps" else k): v for k, v in adam_kwargs.items()}
+
+
 Branch = Callable[
     [Mapping[str, Any], OptimContext, dict[str, Any], dict[str, Any]], Any
 ]
@@ -204,6 +209,7 @@ def _muon(hparams, ctx, kwargs, adam_kwargs):
 
         optimizer_cls: Any = DistMuonOptimizerFactory
         kwargs["device_mesh"] = device_mesh
+        adam_kwargs = _with_epsilon(adam_kwargs)
     else:
         from axolotl.contribs.mit.muon import MuonOptimizerFactory
 
@@ -218,7 +224,7 @@ def _muon_8bit(hparams, ctx, kwargs, adam_kwargs):
     from axolotl.utils.optimizers.muon_8bit import Muon8bitOptimizerFactory
 
     kwargs["device_mesh"] = device_mesh
-    kwargs.update(adam_kwargs)
+    kwargs.update(_with_epsilon(adam_kwargs))
     return Muon8bitOptimizerFactory
 
 
@@ -228,7 +234,7 @@ def _dion(hparams, ctx, kwargs, adam_kwargs):
 
     kwargs["dion_lr"] = hparams["dion_learning_rate"]
     kwargs["dion_mu"] = hparams["dion_momentum"]
-    kwargs.update(adam_kwargs)
+    kwargs.update(_with_epsilon(adam_kwargs))
     device_mesh = ctx.mesh
     if device_mesh is not None:
         kwargs["device_mesh"] = device_mesh

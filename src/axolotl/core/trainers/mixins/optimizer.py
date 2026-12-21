@@ -240,7 +240,10 @@ class OptimizerMixin(Trainer):
                     training_args=self.args,
                 )
 
-            if optimizer_cls.__name__ == "Adam8bit":
+            if "bitsandbytes" in str(optimizer_cls) and (
+                optimizer_kwargs.get("optim_bits") == 8
+                or optimizer_cls.__name__.endswith("8bit")
+            ):
                 import bitsandbytes
 
                 manager = bitsandbytes.optim.GlobalOptimManager.get_instance()

@@ -38,6 +38,8 @@ HPARAMS = {
 }
 BASE = {"lr": 2e-5, "weight_decay": 0.01}
 ADAM = {"betas": (0.85, 0.97), "eps": 1e-7}
+# Dion and DistMuon name eps differently
+ADAM_EPSILON = {"betas": (0.85, 0.97), "epsilon": 1e-7}
 
 # name -> (module, class, kwargs besides lr and weight_decay), resolved from HPARAMS without a mesh
 EXPECTED: dict[str, tuple[str, str, dict[str, Any]]] = {
@@ -45,12 +47,12 @@ EXPECTED: dict[str, tuple[str, str, dict[str, Any]]] = {
     "muon_8bit": (
         "axolotl.utils.optimizers.muon_8bit",
         "Muon8bitOptimizerFactory",
-        {"device_mesh": None, **ADAM},
+        {"device_mesh": None, **ADAM_EPSILON},
     ),
     "dion": (
         "axolotl.contribs.mit.dion",
         "DionOptimizerFactory",
-        {"dion_lr": 0.01, "dion_mu": 0.95, **ADAM},
+        {"dion_lr": 0.01, "dion_mu": 0.95, **ADAM_EPSILON},
     ),
     "sinkgd": (
         "axolotl.utils.optimizers.sinkgd",
@@ -216,6 +218,10 @@ def test_mesh_selects_distributed_variant(name, cfg, module, cls_name, with_mesh
     )
     assert optimizer_cls is _cls(module, cls_name)
     assert kwargs.get("device_mesh") is mesh_calls.mesh
+    assert ("epsilon" in kwargs, "eps" in kwargs) == (
+        name != "sinkgd",
+        name == "sinkgd",
+    )
     assert mesh_calls.calls == 1
 
 
@@ -294,7 +300,7 @@ def test_builder_passes_custom_optimizers_to_the_trainer(monkeypatch):
     assert optimizer_cls is _cls(
         "axolotl.contribs.mit.muon.dist_muon", "DistMuonOptimizerFactory"
     )
-    assert kwargs == {**BASE, "device_mesh": mesh_calls.mesh, **ADAM}
+    assert kwargs == {**BASE, "device_mesh": mesh_calls.mesh, **ADAM_EPSILON}
     assert mesh_calls.calls == 1
     assert training_args_kwargs == HPARAMS
 
@@ -414,19 +420,27 @@ def test_kwargs_with_their_own_params_replace_the_groups(owned):
     assert kwargs == before
 
 
-@pytest.mark.parametrize("optimizer_cls", [torch.optim.SGD, _BiasOnlyFactory])
-def test_trainer_builds_through_build_optimizer(monkeypatch, optimizer_cls):
+def _trainer(model, optimizer_cls_and_kwargs, **lr_options):
     trainer = object.__new__(OptimizerMixin)
     trainer.args = types.SimpleNamespace(
-        loraplus_lr_ratio=None,
-        embedding_lr_scale=None,
-        embedding_lr=None,
-        lr_groups=None,
-        weight_decay=0.01,
+        **{
+            "loraplus_lr_ratio": None,
+            "embedding_lr_scale": None,
+            "embedding_lr": None,
+            "lr_groups": None,
+            "weight_decay": 0.01,
+            **lr_options,
+        }
     )
-    trainer.model = nn.Linear(4, 4)
+    trainer.model = model
     trainer.optimizer = None
-    trainer.optimizer_cls_and_kwargs = (optimizer_cls, {"lr": 0.1})
+    trainer.optimizer_cls_and_kwargs = optimizer_cls_and_kwargs
+    return trainer
+
+
+@pytest.mark.parametrize("optimizer_cls", [torch.optim.SGD, _BiasOnlyFactory])
+def test_trainer_builds_through_build_optimizer(monkeypatch, optimizer_cls):
+    trainer = _trainer(nn.Linear(4, 4), (optimizer_cls, {"lr": 0.1}))
     built = MagicMock(spec=["step"])
     build = MagicMock(return_value=built)
     monkeypatch.setattr(optimizer_mixin, "build_optimizer", build)
@@ -437,3 +451,48 @@ def test_trainer_builds_through_build_optimizer(monkeypatch, optimizer_cls):
         "model": trainer.model,
         "training_args": trainer.args,
     }
+
+
+@pytest.mark.parametrize("name", ["dion", "muon_8bit"])
+def test_adam_epsilon_reaches_dion_and_dist_muon(name):
+    pytest.importorskip("axolotl.contribs.mit")
+    resolved = resolve_optimizer_cls_and_kwargs(
+        name, cfg={}, training_args_kwargs=HPARAMS
+    )
+    optimizer = build_optimizer(*resolved, model=_model(), training_args=None)
+    assert {group["epsilon"] for group in optimizer.param_groups} == {1e-7}
+
+
+@pytest.mark.parametrize(
+    "lr_options",
+    [
+        {"embedding_lr": 1e-4},
+        {"lr_groups": [{"name": "mlp", "modules": ["mlp"], "lr": 1e-4}]},
+        {"loraplus_lr_ratio": 8},
+    ],
+    ids=["embedding_lr", "lr_groups", "loraplus"],
+)
+@pytest.mark.parametrize(
+    "cls_name,kwargs,overridden",
+    [
+        ("AdamW", {"optim_bits": 8}, True),
+        ("Adam8bit", {}, True),
+        ("AdamW", {"optim_bits": 32}, False),
+    ],
+)
+def test_bnb_8bit_keeps_embeddings_in_fp32(
+    monkeypatch, cls_name, kwargs, overridden, lr_options
+):
+    bnb_optim = pytest.importorskip("bitsandbytes.optim")
+    monkeypatch.setattr(bnb_optim.GlobalOptimManager, "_instance", None)
+    model = nn.ModuleDict({"embed_tokens": nn.Embedding(8, 4), "mlp": nn.Linear(4, 4)})
+    resolved = (getattr(bnb_optim, cls_name), {"lr": 1e-3, **kwargs})
+    _trainer(model, resolved, **lr_options).create_optimizer()
+
+    manager = bnb_optim.GlobalOptimManager.get_instance()
+    overrides = {
+        (id(module), name, config["optim_bits"])
+        for module, name, config in manager.module_weight_config_triple
+    }
+    expected = {(id(model["embed_tokens"]), "weight", 32)} if overridden else set()
+    assert overrides == expected
