@@ -204,5 +204,16 @@ def test_packed_rows_without_fla_raise(patch_packing, monkeypatch):
         )
 
 
+def test_unpacked_rows_keep_the_batched_path(patch_packing, monkeypatch):
+    model = _model()
+    patch_packing()
+    monkeypatch.setattr(patch_module, "get_cu_seqlens", lambda position_ids: 1 / 0)
+    with torch.no_grad():
+        model(
+            input_ids=torch.randint(0, 128, (2, 5)),
+            position_ids=torch.arange(5).expand(2, -1),
+        )
+
+
 def test_unpacked_row_has_no_cu_seqlens():
     assert patch_module.get_cu_seqlens(torch.arange(9)[None]) is None

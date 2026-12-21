@@ -104,7 +104,10 @@ def _make_text_model_forward(original):
         )
         cu_seqlens = kwargs.get("cu_seq_lens_q")
         if packed and cu_seqlens is None:
-            cu_seqlens = get_cu_seqlens(position_ids)
+            # rows that each hold one sequence keep the stock (batched, cacheable) path
+            position_ids = position_ids.reshape(inputs.shape[:2])
+            if bool((position_ids[:, 1:] <= position_ids[:, :-1]).any()):
+                cu_seqlens = get_cu_seqlens(position_ids)
         if not packed or cu_seqlens is None:
             return original(
                 self,
