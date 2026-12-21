@@ -104,7 +104,13 @@ class OptimizerRegistry:
                 f"several {self._entry_point_group} entry points are named {name!r}: {targets}"
             )
         if matches:
-            matches[0].load()
+            entries = dict(self._entries)
+            try:
+                matches[0].load()
+            except Exception:
+                # the target may have registered before failing; a retry must not find it
+                self._entries = entries
+                raise
             if name not in self._entries:
                 raise ValueError(
                     f"entry point {matches[0].value!r} did not register optimizer {name!r}; "
@@ -482,6 +488,11 @@ def _hf_entry(name: str) -> OptimizerEntry:
         ):
             raise NotImplementedError(
                 f"optimizer {name!r} resolves to a factory and cannot be built from param groups yet"
+            )
+        # GaLore, APOLLO and LOMO pick their own parameters, which would override param_groups
+        if owned := sorted({"params", "model", "optimizer_dict"} & kwargs.keys()):
+            raise NotImplementedError(
+                f"optimizer {name!r} sets {', '.join(owned)} itself and cannot be built from param groups"
             )
         return optimizer_cls(param_groups, **kwargs)
 

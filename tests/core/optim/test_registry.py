@@ -152,6 +152,12 @@ def _cls(module: str, name: str) -> Any:
     return getattr(importlib.import_module(module), name)
 
 
+def _skip_sinkgd_without_torchao(name: str) -> None:
+    # sinkgd subclasses torchao internals, so a stub module is not enough
+    if name == "sinkgd":
+        pytest.importorskip("torchao.optim.quant_utils")
+
+
 def test_every_enum_member_has_an_entry():
     names = {member.value for member in CustomSupportedOptimizers}
     assert set(OPTIMIZERS.names()) == set(EXPECTED) == names
@@ -159,6 +165,7 @@ def test_every_enum_member_has_an_entry():
 
 @pytest.mark.parametrize("name", sorted(EXPECTED))
 def test_entry_resolves(name):
+    _skip_sinkgd_without_torchao(name)
     module, cls_name, kind, extra = EXPECTED[name]
     mesh_calls = _MeshCalls(None)
     optimizer_cls, kwargs = resolve_optimizer_cls_and_kwargs(
@@ -211,6 +218,7 @@ def test_entry_resolves(name):
     ids=["muon", "muon_8bit", "dion", "sinkgd", "sinkgd_fsdp_no_mesh"],
 )
 def test_mesh_selects_distributed_variant(name, cfg, module, cls_name, with_mesh):
+    _skip_sinkgd_without_torchao(name)
     mesh_calls = _MeshCalls(object() if with_mesh else None)
     optimizer_cls, kwargs = resolve_optimizer_cls_and_kwargs(
         name, cfg=cfg, training_args_kwargs=HPARAMS, mesh_provider=mesh_calls
@@ -381,6 +389,20 @@ def test_class_entry_builds_from_param_groups(name, module, cls_name):
 def test_non_class_entries_do_not_build_yet(name):
     with pytest.raises(NotImplementedError, match=name):
         OPTIMIZERS.get(name).build([], {}, OptimContext(cfg={}))
+
+
+@pytest.mark.parametrize("owned", ["params", "model", "optimizer_dict"])
+def test_transformers_entry_with_its_own_params_does_not_build(monkeypatch, owned):
+    from transformers import Trainer
+
+    monkeypatch.setattr(
+        Trainer,
+        "get_optimizer_cls_and_kwargs",
+        staticmethod(lambda args, model=None: (torch.optim.SGD, {owned: []})),
+    )
+    ctx = OptimContext(cfg={}, training_args=types.SimpleNamespace())
+    with pytest.raises(NotImplementedError, match=f"'galore_adamw' sets {owned} "):
+        OPTIMIZERS.get("galore_adamw").build([], {}, ctx)
 
 
 def test_transformers_entry_resolves(tmp_path):

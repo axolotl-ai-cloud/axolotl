@@ -84,6 +84,18 @@ def test_entry_point_loads_on_first_lookup_of_its_name(installed):
     assert OPTIMIZERS.get("adamw_torch").name == "adamw_torch"
 
 
+def test_failed_entry_point_import_registers_nothing(installed):
+    def load():
+        register_optimizer("ep_sgd")(_sgd)
+        raise ImportError("missing dependency")
+
+    installed.points.append(_entry_point("ep_sgd", load))
+    for _ in range(2):
+        with pytest.raises(ImportError, match="missing dependency"):
+            OPTIMIZERS.is_custom("ep_sgd")
+    assert "ep_sgd" not in OPTIMIZERS.names()
+
+
 @pytest.mark.parametrize(
     "points,match",
     [
