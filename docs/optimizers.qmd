@@ -453,9 +453,8 @@ extra hyperparameters through `optim_args`, or declare typed fields in a plugin'
 `get_input_args()` and read them with `ctx.get(...)`.
 
 An optimizer that groups the model's parameters itself, as `adam_mini` and `polora` do,
-returns a `BaseOptimizerFactory` subclass (from `axolotl.integrations.base`) instead and
-registers with `kind="opaque"`. Axolotl then calls `Factory()(model, training_args, **kwargs)`
-and the factory owns parameter grouping.
+returns a `BaseOptimizerFactory` subclass (from `axolotl.integrations.base`) instead. Axolotl
+then calls `Factory()(model, training_args, **kwargs)` and the factory owns parameter grouping.
 
 Registering a name that is already taken, by a built-in or by a transformers optimizer, raises
 an error. Pass `replace=True` to override it on purpose.

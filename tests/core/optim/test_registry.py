@@ -13,13 +13,15 @@ import torch
 from torch import nn
 
 import axolotl.core.builders.base as builder_base
+import axolotl.core.trainers.mixins.optimizer as optimizer_mixin
 from axolotl.core.builders import HFCausalTrainerBuilder
 from axolotl.core.optim import (
     OPTIMIZERS,
-    OptimContext,
+    build_optimizer,
     parse_legacy_optim_args,
     resolve_optimizer_cls_and_kwargs,
 )
+from axolotl.core.trainers.mixins.optimizer import OptimizerMixin
 from axolotl.utils.dict import DictDefault
 from axolotl.utils.schemas.enums import CustomSupportedOptimizers
 
@@ -36,71 +38,61 @@ HPARAMS = {
 }
 BASE = {"lr": 2e-5, "weight_decay": 0.01}
 ADAM = {"betas": (0.85, 0.97), "eps": 1e-7}
-FACTORY = "param_groups_factory"
 
-# name -> (module, class, kind, kwargs besides lr and weight_decay), resolved from HPARAMS
-# without a mesh
-EXPECTED: dict[str, tuple[str, str, str, dict[str, Any]]] = {
-    "muon": ("axolotl.contribs.mit.muon", "MuonOptimizerFactory", FACTORY, ADAM),
+# name -> (module, class, kwargs besides lr and weight_decay), resolved from HPARAMS without a mesh
+EXPECTED: dict[str, tuple[str, str, dict[str, Any]]] = {
+    "muon": ("axolotl.contribs.mit.muon", "MuonOptimizerFactory", ADAM),
     "muon_8bit": (
         "axolotl.utils.optimizers.muon_8bit",
         "Muon8bitOptimizerFactory",
-        FACTORY,
         {"device_mesh": None, **ADAM},
     ),
     "dion": (
         "axolotl.contribs.mit.dion",
         "DionOptimizerFactory",
-        FACTORY,
         {"dion_lr": 0.01, "dion_mu": 0.95, **ADAM},
     ),
     "sinkgd": (
         "axolotl.utils.optimizers.sinkgd",
         "SinkGDOptimizerFactory",
-        FACTORY,
         ADAM,
     ),
     "polora": (
         "axolotl.utils.optimizers.polora",
         "PoloraOptimizerFactory",
-        "opaque",
         {},
     ),
-    "optimi_adamw": ("optimi", "AdamW", "class", {"foreach": False, **ADAM}),
-    "ao_adamw_fp8": ("torchao.optim.adam", "AdamWFp8", "class", ADAM),
-    "ao_adamw_4bit": ("torchao.optim.adam", "AdamW4bit", "class", ADAM),
-    "ao_adamw_8bit": ("torchao.optim.adam", "AdamW8bit", "class", ADAM),
+    "optimi_adamw": ("optimi", "AdamW", {"foreach": False, **ADAM}),
+    "ao_adamw_fp8": ("torchao.optim.adam", "AdamWFp8", ADAM),
+    "ao_adamw_4bit": ("torchao.optim.adam", "AdamW4bit", ADAM),
+    "ao_adamw_8bit": ("torchao.optim.adam", "AdamW8bit", ADAM),
     "adopt_adamw": (
         "axolotl.utils.optimizers.adopt",
         "ADOPT",
-        "class",
         {"decouple": True, **ADAM},
     ),
-    "adamc": ("axolotl.utils.optimizers.adamc", "AdamC", "class", ADAM),
+    "adamc": ("axolotl.utils.optimizers.adamc", "AdamC", ADAM),
     "adam_mini": (
         "axolotl.utils.optimizers.adam_mini",
         "AdamMiniOptimizerFactory",
-        "opaque",
         ADAM,
     ),
     "came_pytorch": (
         "came_pytorch",
         "CAME",
-        "class",
         {"betas": (0.85, 0.97, 0.999), "eps": (1e-7, 1e-15)},
     ),
     "q_galore_adamw8bit": (
         "q_galore_torch",
         "QGaLoreAdamW8bit",
-        "opaque",
         {"params": ANY, **ADAM},
     ),
-    "flash_adamw": ("flashoptim", "FlashAdamW", "class", ADAM),
-    "flash_adam": ("flashoptim", "FlashAdam", "class", ADAM),
-    "flash_sgd": ("flashoptim", "FlashSGD", "class", {}),
-    "flash_sgdw": ("flashoptim", "FlashSGDW", "class", {}),
-    "flash_lion": ("flashoptim", "FlashLion", "class", {"betas": (0.85, 0.97)}),
-    "scao": ("scao", "SCAO", "class", ADAM),
+    "flash_adamw": ("flashoptim", "FlashAdamW", ADAM),
+    "flash_adam": ("flashoptim", "FlashAdam", ADAM),
+    "flash_sgd": ("flashoptim", "FlashSGD", {}),
+    "flash_sgdw": ("flashoptim", "FlashSGDW", {}),
+    "flash_lion": ("flashoptim", "FlashLion", {"betas": (0.85, 0.97)}),
+    "scao": ("scao", "SCAO", ADAM),
 }
 MESH_NAMES = {"muon", "muon_8bit", "dion", "sinkgd"}
 
@@ -166,7 +158,7 @@ def test_every_enum_member_has_an_entry():
 @pytest.mark.parametrize("name", sorted(EXPECTED))
 def test_entry_resolves(name):
     _skip_sinkgd_without_torchao(name)
-    module, cls_name, kind, extra = EXPECTED[name]
+    module, cls_name, extra = EXPECTED[name]
     mesh_calls = _MeshCalls(None)
     optimizer_cls, kwargs = resolve_optimizer_cls_and_kwargs(
         name,
@@ -177,7 +169,6 @@ def test_entry_resolves(name):
     )
     assert optimizer_cls is _cls(module, cls_name)
     assert kwargs == {**BASE, **extra}
-    assert OPTIMIZERS.get(name).kind == kind
     assert mesh_calls.calls == (name in MESH_NAMES)
 
 
@@ -368,14 +359,18 @@ def test_malformed_optim_args_raise(value):
         ("adamc", "axolotl.utils.optimizers.adamc", "AdamC"),
     ],
 )
-def test_class_entry_builds_from_param_groups(name, module, cls_name):
+def test_resolved_class_builds_from_param_groups(name, module, cls_name):
     model = nn.Linear(4, 4)
     groups = [
         {"params": [model.weight], "weight_decay": 0.1},
         {"params": [model.bias], "weight_decay": 0.0, "lr": 1e-4},
     ]
-    hparams = {"learning_rate": 1e-3, "weight_decay": 0.01, "optim_args": {"eps": 1e-6}}
-    optimizer = OPTIMIZERS.get(name).build(groups, hparams, OptimContext(cfg={}))
+    resolved = resolve_optimizer_cls_and_kwargs(
+        name,
+        cfg={"optim_args": {"eps": 1e-6}},
+        training_args_kwargs={"learning_rate": 1e-3, "weight_decay": 0.01},
+    )
+    optimizer = build_optimizer(*resolved, groups, model=model, training_args=None)
     assert type(optimizer) is _cls(module, cls_name)
     assert [g["weight_decay"] for g in optimizer.param_groups] == [0.1, 0.0]
     assert [g["lr"] for g in optimizer.param_groups] == [1e-3, 1e-4]
@@ -385,54 +380,60 @@ def test_class_entry_builds_from_param_groups(name, module, cls_name):
     optimizer.step()
 
 
-@pytest.mark.parametrize("name", ["muon", "muon_8bit", "dion", "sinkgd", "polora"])
-def test_non_class_entries_do_not_build_yet(name):
-    with pytest.raises(NotImplementedError, match=name):
-        OPTIMIZERS.get(name).build([], {}, OptimContext(cfg={}))
+class _BiasOnlyFactory:
+    def __call__(self, opt_model, training_args, **kwargs):
+        lr = kwargs["lr"] * training_args.scale
+        return torch.optim.SGD([opt_model.bias], lr=lr)
+
+
+def test_factory_builds_from_the_model():
+    model = nn.Linear(4, 4)
+    optimizer = build_optimizer(
+        _BiasOnlyFactory,
+        {"lr": 0.1},
+        model=model,
+        training_args=types.SimpleNamespace(scale=2),
+    )
+    assert optimizer.param_groups[0]["params"] == [model.bias]
+    assert optimizer.param_groups[0]["lr"] == 0.2
 
 
 @pytest.mark.parametrize("owned", ["params", "model", "optimizer_dict"])
-def test_transformers_entry_with_its_own_params_does_not_build(monkeypatch, owned):
-    from transformers import Trainer
-
-    monkeypatch.setattr(
-        Trainer,
-        "get_optimizer_cls_and_kwargs",
-        staticmethod(lambda args, model=None: (torch.optim.SGD, {owned: []})),
+def test_kwargs_with_their_own_params_replace_the_groups(owned):
+    model = nn.Linear(4, 4)
+    kwargs = {"lr": 0.1, owned: [{"params": [model.bias]}]}
+    before = dict(kwargs)
+    optimizer = build_optimizer(
+        torch.optim.SGD,
+        kwargs,
+        [{"params": [model.weight]}],
+        model=model,
+        training_args=None,
     )
-    ctx = OptimContext(cfg={}, training_args=types.SimpleNamespace())
-    with pytest.raises(NotImplementedError, match=f"'galore_adamw' sets {owned} "):
-        OPTIMIZERS.get("galore_adamw").build([], {}, ctx)
+    assert [g["params"] for g in optimizer.param_groups] == [[model.bias]]
+    assert kwargs == before
 
 
-def test_transformers_entry_resolves(tmp_path):
-    from transformers import TrainingArguments
-
-    args = TrainingArguments(
-        output_dir=str(tmp_path),
-        optim="adafactor",
-        learning_rate=3e-4,
-        adam_beta1=0.8,
-        adam_beta2=0.9,
-        adam_epsilon=1e-6,
-        report_to=[],
+@pytest.mark.parametrize("optimizer_cls", [torch.optim.SGD, _BiasOnlyFactory])
+def test_trainer_builds_through_build_optimizer(monkeypatch, optimizer_cls):
+    trainer = object.__new__(OptimizerMixin)
+    trainer.args = types.SimpleNamespace(
+        loraplus_lr_ratio=None,
+        embedding_lr_scale=None,
+        embedding_lr=None,
+        lr_groups=None,
+        weight_decay=0.01,
     )
-    ctx = OptimContext(cfg={}, training_args=args)
-    assert not OPTIMIZERS.is_custom("adamw_torch")
-    cls, kwargs = OPTIMIZERS.get("adamw_torch").resolve({}, ctx)
-    assert cls is torch.optim.AdamW
-    assert kwargs == {"lr": 3e-4, "betas": (0.8, 0.9), "eps": 1e-6}
-    assert args.optim == "adafactor"
+    trainer.model = nn.Linear(4, 4)
+    trainer.optimizer = None
+    trainer.optimizer_cls_and_kwargs = (optimizer_cls, {"lr": 0.1})
+    built = MagicMock(spec=["step"])
+    build = MagicMock(return_value=built)
+    monkeypatch.setattr(optimizer_mixin, "build_optimizer", build)
 
-    cls, kwargs = OPTIMIZERS.get("adamw_torch_fused").resolve(
-        {"optim_args": {"amsgrad": True}}, ctx
-    )
-    assert cls is torch.optim.AdamW
-    assert kwargs["fused"] is True
-
-    model = nn.Linear(2, 2)
-    optimizer = OPTIMIZERS.get("adamw_torch").build(
-        [{"params": list(model.parameters())}], {}, ctx
-    )
-    assert type(optimizer) is torch.optim.AdamW
-    assert optimizer.param_groups[0]["betas"] == (0.8, 0.9)
+    assert trainer.create_optimizer() is built
+    assert build.call_args.args[:2] == (optimizer_cls, {"lr": 0.1})
+    assert build.call_args.kwargs == {
+        "model": trainer.model,
+        "training_args": trainer.args,
+    }

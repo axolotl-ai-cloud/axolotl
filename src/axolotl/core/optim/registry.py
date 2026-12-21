@@ -1,25 +1,19 @@
-"""Optimizer names mapped to how their class (or factory) and constructor kwargs resolve."""
+"""Optimizer names mapped to a class or factory and its kwargs, and the call that builds it."""
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
-from functools import lru_cache
 from importlib.metadata import entry_points
-from typing import Any, Literal
+from typing import Any
 
 import torch
 
 OPTIMIZER_ENTRY_POINT_GROUP = "axolotl.optimizers"
 
-Kind = Literal["class", "param_groups_factory", "opaque"]
 MeshProvider = Callable[[], tuple[Any, Any]]
 Resolve = Callable[[Mapping[str, Any], "OptimContext"], tuple[Any, dict[str, Any]]]
-Build = Callable[
-    [list[dict[str, Any]], Mapping[str, Any], "OptimContext"], torch.optim.Optimizer
-]
 
 
 def _no_mesh() -> tuple[Any, Any]:
@@ -31,14 +25,12 @@ class OptimContext:
     """What an entry may read besides its hyperparameters.
 
     ``mesh_provider`` returns ``(parallelism_config, device_mesh)`` and is only called by
-    entries that need a mesh. ``model`` is read only by opaque entries that group parameters
-    themselves; ``training_args`` only by entries that delegate to transformers.
+    entries that need a mesh.
     """
 
     cfg: Mapping[str, Any]
     mesh_provider: MeshProvider = _no_mesh
     model: Any = None
-    training_args: Any = None
 
     @property
     def mesh(self) -> Any:
@@ -53,9 +45,7 @@ class OptimContext:
 @dataclass(frozen=True)
 class OptimizerEntry:
     name: str
-    kind: Kind
     resolve: Resolve
-    build: Build
 
 
 class OptimizerRegistry:
@@ -70,11 +60,10 @@ class OptimizerRegistry:
         self._entries[entry.name] = entry
 
     def get(self, name: str) -> OptimizerEntry:
-        """The registered entry for ``name``, else one that resolves ``name`` through transformers."""
         key = _key(name)
-        if self.is_custom(key):
-            return self._entries[key]
-        return _hf_entry(key)
+        if not self.is_custom(key):
+            raise ValueError(f"Unhandled optimizer: {name}. Please raise an Issue.")
+        return self._entries[key]
 
     def names(self) -> tuple[str, ...]:
         return tuple(self._entries)
@@ -172,60 +161,30 @@ def _custom_resolve(branch: Branch) -> Resolve:
     return resolve
 
 
-def _build_class(resolve: Resolve) -> Build:
-    def build(
-        param_groups: list[dict[str, Any]],
-        hparams: Mapping[str, Any],
-        ctx: OptimContext,
-    ) -> torch.optim.Optimizer:
-        optimizer_cls, kwargs = resolve(hparams, ctx)
-        return optimizer_cls(param_groups, **kwargs)
-
-    return build
-
-
-def _build_unsupported(name: str, kind: Kind) -> Build:
-    def build(
-        param_groups: list[dict[str, Any]],
-        hparams: Mapping[str, Any],
-        ctx: OptimContext,
-    ) -> torch.optim.Optimizer:
-        raise NotImplementedError(
-            f"optimizer {name!r} ({kind}) cannot be built from param groups yet; "
-            "resolve it and call the returned factory with the model"
-        )
-
-    return build
-
-
 OPTIMIZERS = OptimizerRegistry(OPTIMIZER_ENTRY_POINT_GROUP)
 
 
-def _register(
-    name: str, kind: Kind = "class", *, replace: bool = False
-) -> Callable[[Branch], Branch]:
+def _register(name: str, *, replace: bool = False) -> Callable[[Branch], Branch]:
     def decorator(branch: Branch) -> Branch:
-        resolve = _custom_resolve(branch)
-        build = (
-            _build_class(resolve) if kind == "class" else _build_unsupported(name, kind)
+        OPTIMIZERS.register(
+            OptimizerEntry(name, _custom_resolve(branch)), replace=replace
         )
-        OPTIMIZERS.register(OptimizerEntry(name, kind, resolve, build), replace=replace)
         return branch
 
     return decorator
 
 
 def register_optimizer(
-    name: str, *, kind: Kind = "class", replace: bool = False
+    name: str, *, replace: bool = False
 ) -> Callable[[Branch], Branch]:
     """Make ``name`` available to the ``optimizer:`` config key.
 
     The decorated function is called as ``fn(hparams, ctx, kwargs, adam_kwargs)`` when the
-    trainer is built. It returns the optimizer class, or with ``kind="opaque"`` a
-    ``BaseOptimizerFactory`` subclass. ``kwargs`` starts with ``lr`` and ``weight_decay``;
-    add constructor kwargs to it in place. ``adam_kwargs`` holds ``betas`` and ``eps`` when
-    the config sets them. The config's ``optim_args`` are merged into ``kwargs`` afterwards.
-    ``replace=True`` overrides a name that is already registered or a transformers optimizer.
+    trainer is built. It returns the optimizer class or a ``BaseOptimizerFactory`` subclass.
+    ``kwargs`` starts with ``lr`` and ``weight_decay``; add constructor kwargs to it in place.
+    ``adam_kwargs`` holds ``betas`` and ``eps`` when the config sets them. The config's
+    ``optim_args`` are merged into ``kwargs`` afterwards. ``replace=True`` overrides a name
+    that is already registered or a transformers optimizer.
     """
     if not replace:
         from transformers.training_args import OptimizerNames
@@ -234,10 +193,10 @@ def register_optimizer(
             raise ValueError(
                 f"{name!r} is a transformers optimizer; pass replace=True to override it"
             )
-    return _register(name, kind, replace=replace)
+    return _register(name, replace=replace)
 
 
-@_register("muon", "param_groups_factory")
+@_register("muon")
 def _muon(hparams, ctx, kwargs, adam_kwargs):
     device_mesh = ctx.mesh
     if device_mesh is not None:
@@ -253,7 +212,7 @@ def _muon(hparams, ctx, kwargs, adam_kwargs):
     return optimizer_cls
 
 
-@_register("muon_8bit", "param_groups_factory")
+@_register("muon_8bit")
 def _muon_8bit(hparams, ctx, kwargs, adam_kwargs):
     device_mesh = ctx.mesh
     from axolotl.utils.optimizers.muon_8bit import Muon8bitOptimizerFactory
@@ -263,7 +222,7 @@ def _muon_8bit(hparams, ctx, kwargs, adam_kwargs):
     return Muon8bitOptimizerFactory
 
 
-@_register("dion", "param_groups_factory")
+@_register("dion")
 def _dion(hparams, ctx, kwargs, adam_kwargs):
     from axolotl.contribs.mit.dion import DionOptimizerFactory
 
@@ -276,7 +235,7 @@ def _dion(hparams, ctx, kwargs, adam_kwargs):
     return DionOptimizerFactory
 
 
-@_register("sinkgd", "param_groups_factory")
+@_register("sinkgd")
 def _sinkgd(hparams, ctx, kwargs, adam_kwargs):
     device_mesh = ctx.mesh
     # FSDP shards the weights into DTensors even when the parallelism config
@@ -295,7 +254,7 @@ def _sinkgd(hparams, ctx, kwargs, adam_kwargs):
     return optimizer_cls
 
 
-@_register("polora", "opaque")
+@_register("polora")
 def _polora(hparams, ctx, kwargs, adam_kwargs):
     from axolotl.utils.optimizers.polora import PoloraOptimizerFactory
 
@@ -352,7 +311,7 @@ def _adamc(hparams, ctx, kwargs, adam_kwargs):
     return AdamC
 
 
-@_register("adam_mini", "opaque")
+@_register("adam_mini")
 def _adam_mini(hparams, ctx, kwargs, adam_kwargs):
     from axolotl.utils.optimizers.adam_mini import AdamMiniOptimizerFactory
 
@@ -377,7 +336,7 @@ def _came_pytorch(hparams, ctx, kwargs, adam_kwargs):
     return CAME
 
 
-@_register("q_galore_adamw8bit", "opaque")
+@_register("q_galore_adamw8bit")
 def _q_galore_adamw8bit(hparams, ctx, kwargs, adam_kwargs):
     from axolotl.utils.optimizers.qgalore import (
         build_qgalore_param_groups,
@@ -452,53 +411,6 @@ def _scao(hparams, ctx, kwargs, adam_kwargs):
     return SCAO
 
 
-def _hf_optim_args(value: Any) -> Any:
-    if isinstance(value, dict):
-        return ",".join(f"{key}={item}" for key, item in value.items())
-    return value
-
-
-@lru_cache(maxsize=None)
-def _hf_entry(name: str) -> OptimizerEntry:
-    def resolve(
-        hparams: Mapping[str, Any], ctx: OptimContext
-    ) -> tuple[Any, dict[str, Any]]:
-        from transformers import Trainer
-        from transformers.training_args import OptimizerNames
-
-        if ctx.training_args is None:
-            raise ValueError(
-                f"optimizer {name!r} resolves through transformers and needs training_args"
-            )
-        args = copy.copy(ctx.training_args)
-        args.optim = OptimizerNames(name)
-        if optim_args := hparams.get("optim_args"):
-            args.optim_args = _hf_optim_args(optim_args)
-        return Trainer.get_optimizer_cls_and_kwargs(args, ctx.model)
-
-    def build(
-        param_groups: list[dict[str, Any]],
-        hparams: Mapping[str, Any],
-        ctx: OptimContext,
-    ) -> torch.optim.Optimizer:
-        optimizer_cls, kwargs = resolve(hparams, ctx)
-        if not (
-            isinstance(optimizer_cls, type)
-            and issubclass(optimizer_cls, torch.optim.Optimizer)
-        ):
-            raise NotImplementedError(
-                f"optimizer {name!r} resolves to a factory and cannot be built from param groups yet"
-            )
-        # GaLore, APOLLO and LOMO pick their own parameters, which would override param_groups
-        if owned := sorted({"params", "model", "optimizer_dict"} & kwargs.keys()):
-            raise NotImplementedError(
-                f"optimizer {name!r} sets {', '.join(owned)} itself and cannot be built from param groups"
-            )
-        return optimizer_cls(param_groups, **kwargs)
-
-    return OptimizerEntry(name, "class", resolve, build)
-
-
 def _once(mesh_provider: MeshProvider) -> MeshProvider:
     built: list[tuple[Any, Any]] = []
 
@@ -525,11 +437,35 @@ def resolve_optimizer_cls_and_kwargs(
     and the ``dion_*`` keys; ``optim_args`` comes from ``cfg`` and is applied last.
     ``mesh_provider`` is called at most once.
     """
-    if not registry.is_custom(name):
-        raise ValueError(f"Unhandled optimizer: {name}. Please raise an Issue.")
+    entry = registry.get(name)
     ctx = OptimContext(cfg=cfg, mesh_provider=_once(mesh_provider), model=model)
     hparams = {
         **training_args_kwargs,
         "optim_args": ctx.get("optim_args"),
     }
-    return registry.get(name).resolve(hparams, ctx)
+    return entry.resolve(hparams, ctx)
+
+
+def build_optimizer(
+    optimizer_cls: Any,
+    kwargs: Mapping[str, Any],
+    param_groups: list[dict[str, Any]] | None = None,
+    *,
+    model: Any,
+    training_args: Any,
+) -> torch.optim.Optimizer:
+    """Construct an optimizer from the class or factory and kwargs its name resolved to.
+
+    ``param_groups`` is only used by classes: a factory is given the model and groups its
+    parameters itself.
+    """
+    from transformers.trainer_optimizer import is_optimizer_factory
+
+    if is_optimizer_factory(optimizer_cls):
+        return optimizer_cls()(model, training_args, **kwargs)
+    kwargs = dict(kwargs)
+    # transformers resolves GaLore, APOLLO and LOMO to kwargs that carry their own parameters
+    for key in ("params", "model", "optimizer_dict"):
+        if key in kwargs:
+            param_groups = kwargs.pop(key)
+    return optimizer_cls(param_groups, **kwargs)

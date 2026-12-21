@@ -81,7 +81,6 @@ def test_entry_point_loads_on_first_lookup_of_its_name(installed):
 
     point.load.assert_called_once_with()
     assert installed.scans == [OPTIMIZER_ENTRY_POINT_GROUP] * 2
-    assert OPTIMIZERS.get("adamw_torch").name == "adamw_torch"
 
 
 def test_failed_entry_point_import_registers_nothing(installed):
