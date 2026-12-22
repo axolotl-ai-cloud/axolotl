@@ -13,7 +13,7 @@ This guide covers all the ways you can install and set up Axolotl for your envir
 
 ## Requirements {#sec-requirements}
 
-- NVIDIA GPU (Ampere architecture or newer for `bf16` and Flash Attention) or AMD GPU
+- NVIDIA GPU (Ampere architecture or newer for `bf16` and Flash Attention), AMD GPU, or Intel GPU (see @sec-intel-xpu)
 - Python ≥3.12
 - PyTorch ≥2.13.0 (2.13.0 recommended)
 
@@ -126,6 +126,10 @@ uv pip install -e '.'
 ```
 
 See @sec-troubleshooting for Mac-specific issues.
+
+### Intel GPUs (XPU) {#sec-intel-xpu}
+
+Install PyTorch from the PyTorch XPU wheel index and leave out the CUDA-only dependencies. See [Intel GPUs (XPU)](intel_xpu.qmd) for the install steps, the multi-GPU settings and current support.
 
 ### Windows {#sec-windows}
 

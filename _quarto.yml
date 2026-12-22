@@ -525,6 +525,7 @@ website:
             - docs/coreweave.qmd
             - docs/runcrate.qmd
             - docs/amd_hpc.qmd
+            - docs/intel_xpu.qmd
             - docs/mac.qmd
 
         - section: "How To Guides"
