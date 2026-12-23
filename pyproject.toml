@@ -12,7 +12,7 @@ requires-python = ">=3.12"
 
 dependencies = [
     # Core ML stack
-    "torch>=2.13.0,<2.16.0",
+    "torch>=2.14.0,<2.17.0",
     "packaging==26.3",
     "huggingface_hub>=2.4.0",
     "peft==0.22.0",
