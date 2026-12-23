@@ -118,13 +118,19 @@ class TestFakeTensor:
 
         with FakeTensorMode():
             gate_up = torch.empty(8, 32, device="cuda", dtype=torch.bfloat16)
-            gate, up = gate_up.chunk(2, dim=-1)
-            assert not gate.is_contiguous()
-            out_s = torch.ops.axolotl.swiglu_fwd(gate, up)
-            out_g = torch.ops.axolotl.geglu_fwd(gate, up, False)
-            assert out_s.shape == gate.shape and out_s.is_contiguous()
-            assert out_g.shape == gate.shape and out_g.is_contiguous()
+            chunked = gate_up.chunk(2, dim=-1)
+            transposed = tuple(
+                torch.empty(16, 8, device="cuda", dtype=torch.bfloat16).T
+                for _ in range(2)
+            )
+            for gate, up in (chunked, transposed):
+                assert not gate.is_contiguous()
+                out_s = torch.ops.axolotl.swiglu_fwd(gate, up)
+                out_g = torch.ops.axolotl.geglu_fwd(gate, up, False)
+                assert out_s.shape == gate.shape and out_s.is_contiguous()
+                assert out_g.shape == gate.shape and out_g.is_contiguous()
 
+            gate, up = chunked
             go = torch.empty(8, 16, device="cuda", dtype=torch.bfloat16)
             with pytest.raises(ValueError, match="contiguous"):
                 torch.ops.axolotl.swiglu_bwd(go, gate, up)
@@ -270,8 +276,11 @@ class TestOpcheck:
         g_chunk, u_chunk = gate_up.chunk(2, dim=-1)
         g_exp = torch.randn(1, 16, device="cuda").expand(8, 16)
         u_exp = torch.randn(8, 16, device="cuda")
+        g_t = torch.randn(16, 8, device="cuda").T
+        u_t = torch.randn(16, 8, device="cuda").T
         torch.library.opcheck(swiglu_forward, (g_chunk, u_chunk))
         torch.library.opcheck(swiglu_forward, (g_exp, u_exp))
+        torch.library.opcheck(swiglu_forward, (g_t, u_t))
 
     @pytest.mark.gpu
     @requires_cuda
@@ -288,9 +297,12 @@ class TestOpcheck:
         g_chunk, u_chunk = gate_up.chunk(2, dim=-1)
         g_exp = torch.randn(1, 16, device="cuda").expand(8, 16)
         u_exp = torch.randn(8, 16, device="cuda")
+        g_t = torch.randn(16, 8, device="cuda").T
+        u_t = torch.randn(16, 8, device="cuda").T
         torch.library.opcheck(geglu_forward, (g_chunk, u_chunk, False))
         torch.library.opcheck(geglu_forward, (g_chunk, u_chunk, True))
         torch.library.opcheck(geglu_forward, (g_exp, u_exp, False))
+        torch.library.opcheck(geglu_forward, (g_t, u_t, False))
 
     @pytest.mark.gpu
     @requires_cuda
