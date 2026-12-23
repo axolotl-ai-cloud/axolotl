@@ -13,7 +13,15 @@ torch_amp_custom_bwd = torch.amp.custom_bwd(device_type=_amp_device_type)
 
 
 def validate_elementwise_inputs(*inputs: torch.Tensor, inplace: bool = False) -> None:
-    if any(t.numel() != inputs[0].numel() for t in inputs[1:]):
-        raise ValueError("inputs must have the same number of elements")
-    if inplace and any(not t.is_contiguous() for t in inputs):
-        raise ValueError("inputs must be contiguous for in-place activation backward")
+    # torch._check_value defers to a runtime assert on unbacked SymInts under compile
+    for t in inputs[1:]:
+        torch._check_value(
+            t.numel() == inputs[0].numel(),
+            lambda: "inputs must have the same number of elements",
+        )
+    if inplace:
+        for t in inputs:
+            torch._check_value(
+                t.is_contiguous(),
+                lambda: "inputs must be contiguous for in-place activation backward",
+            )
