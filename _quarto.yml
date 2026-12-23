@@ -524,6 +524,7 @@ website:
             - docs/nebius-serverless.qmd
             - docs/coreweave.qmd
             - docs/runcrate.qmd
+            - docs/fluence.qmd
             - docs/amd_hpc.qmd
             - docs/mac.qmd
 
