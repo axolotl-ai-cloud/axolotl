@@ -760,7 +760,7 @@ class TestValidation(BaseValidation):
         with self._caplog.at_level("WARNING"):
             AxolotlConfigWCapabilities(**cfg.to_dict())
             assert any(
-                "AMP is not supported" in record.message
+                "no native bf16 support" in record.message
                 for record in self._caplog.records
             )
 
