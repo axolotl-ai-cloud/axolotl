@@ -65,12 +65,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - python_version: "3.12.16"
-            pytorch_version: "2.13.0"
           - python_version: "3.14.9"
             pytorch_version: "2.14.1"
           - python_version: "3.14.9"
             pytorch_version: "2.15.0"
+          - python_version: "3.14.9"
+            pytorch_version: "2.16.0"
     timeout-minutes: 45
 
     steps:
@@ -159,13 +159,6 @@ jobs:
         include:
           - cuda: 130
             cuda_version: 13.0.3
-            python_version: "3.12"
-            pytorch: 2.13.0
-            num_gpus: 1
-            axolotl_extras:
-            nightly_build: "true"
-          - cuda: 130
-            cuda_version: 13.0.3
             python_version: "3.14"
             pytorch: 2.14.1
             num_gpus: 1
@@ -175,6 +168,13 @@ jobs:
             cuda_version: 13.2.1
             python_version: "3.14"
             pytorch: 2.15.0
+            num_gpus: 1
+            axolotl_extras:
+            nightly_build: "true"
+          - cuda: 132
+            cuda_version: 13.2.1
+            python_version: "3.14"
+            pytorch: 2.16.0
             num_gpus: 1
             axolotl_extras:
             nightly_build: "true"
@@ -223,14 +223,6 @@ jobs:
         include:
           - cuda: 130
             cuda_version: 13.0.3
-            python_version: "3.12"
-            pytorch: 2.13.0
-            num_gpus: 2
-            axolotl_extras:
-            nightly_build: "true"
-            test_suite: multigpu
-          - cuda: 130
-            cuda_version: 13.0.3
             python_version: "3.14"
             pytorch: 2.14.1
             num_gpus: 2
@@ -241,6 +233,14 @@ jobs:
             cuda_version: 13.2.1
             python_version: "3.14"
             pytorch: 2.15.0
+            num_gpus: 2
+            axolotl_extras:
+            nightly_build: "true"
+            test_suite: multigpu
+          - cuda: 132
+            cuda_version: 13.2.1
+            python_version: "3.14"
+            pytorch: 2.16.0
             num_gpus: 2
             axolotl_extras:
             nightly_build: "true"

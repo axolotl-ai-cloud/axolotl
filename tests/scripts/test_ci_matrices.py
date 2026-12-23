@@ -7,7 +7,7 @@ import pytest
 
 yaml = pytest.importorskip("yaml")
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
-EXPECTED = {("3.12", "2.13.0"), ("3.14", "2.14.1"), ("3.14", "2.15.0")}
+EXPECTED = {("3.14", "2.14.1"), ("3.14", "2.15.0"), ("3.14", "2.16.0")}
 
 
 def workflow(name):

@@ -423,10 +423,10 @@ uv pip sync --offline --no-index --no-build --find-links "$BUNDLE/wheelhouse" "$
 uv pip install --offline --no-index --no-build --no-deps "$BUNDLE"/wheelhouse/axolotl-*.whl
 ```
 
-If the architectures differ, the wheelhouse cannot be installed on staging. Install the same Axolotl wheel online instead. Python 3.12 avoids the cp314 source builds:
+If the architectures differ, the wheelhouse cannot be installed on staging. Install the same Axolotl wheel online instead:
 
 ```{.bash}
-uv venv --python 3.12 "$HOME/.venv-staging"
+uv venv --python 3.14 "$HOME/.venv-staging"
 source "$HOME/.venv-staging/bin/activate"
 uv pip install --torch-backend cu130 "$BUNDLE"/wheelhouse/axolotl-*.whl
 ```

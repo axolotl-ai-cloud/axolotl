@@ -38,7 +38,7 @@ def _dg():
     if _DG is None:
         from kernels import get_kernel
 
-        _DG = get_kernel("kernels-community/deep-gemm", revision="v2")
+        _DG = get_kernel("kernels-community/deep-gemm", revision="v3")
     return _DG
 
 
