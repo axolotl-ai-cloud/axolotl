@@ -50,6 +50,7 @@
       "suites": {
         "activations": {
           "tests": [
+            "tests/e2e/kernels/test_activation_contract.py",
             "tests/e2e/kernels/test_geglu.py",
             "tests/e2e/kernels/test_swiglu.py"
           ],
