@@ -3,11 +3,11 @@ title: Runcrate
 description: How to run Axolotl training on a Runcrate GPU instance
 ---
 
-[Runcrate](https://www.runcrate.ai/?utm_source=axolotl&utm_medium=directory&utm_campaign=gpu_pricing) rents GPU virtual machines by the hour, from an RTX A6000 up to H100, H200, B200 and B300. Its **Finetune** image (`ubuntu-train`) comes with Docker and the NVIDIA container runtime, so the Axolotl Docker image runs on it without any setup. This guide starts an instance with the `runcrate` CLI, trains a LoRA adapter in the Axolotl image, copies the result back and deletes the instance.
+[Runcrate](https://www.runcrate.ai/) is an AI cloud offering on-demand GPU instances with zero egress fees, from RTX 5090 and RTX A6000 up to RTX PRO 6000, A100, H100, H200, B200, and B300. Its **Finetune** image (`ubuntu-train`) comes with Docker and the NVIDIA container runtime, so the CUDA Axolotl Docker image runs on it without any setup (for AMD MI300X instances on Runcrate, use a ROCm image per the [AMD guide](amd_hpc.qmd)). This guide starts an NVIDIA GPU instance with the `runcrate` CLI (or a 1-click deploy link), trains a LoRA adapter in the Axolotl image, copies the result back, and deletes the instance.
 
 ## Setup
 
-Install the [Runcrate CLI](https://www.runcrate.ai/docs/cli/installation?utm_source=axolotl&utm_medium=directory&utm_campaign=gpu_pricing) and sign in:
+Install the [Runcrate CLI](https://www.runcrate.ai/docs/cli/installation) and sign in:
 
 ```bash
 curl -sSL https://runcrate.ai/install.sh | sh
@@ -25,16 +25,16 @@ List the machines that have the GPU you want, with their price per hour:
 runcrate instances types --gpu A6000
 ```
 
-Create the instance with the Finetune image. `--max-runtime` terminates it four hours after it starts running, so a forgotten instance does not keep billing:
+Create the instance with the Finetune image. `--max-runtime` terminates it four hours after it starts running, and `--idle-stop` terminates it after 30 minutes of GPU idle time, so a forgotten instance does not keep billing:
 
 ```bash
 runcrate instances create --name axolotl --gpu A6000 \
-  --template ubuntu-train --max-runtime 4h
+  --template ubuntu-train --max-runtime 4h --idle-stop 30m
 ```
 
-Termination deletes the instance's disk, so pick a limit that covers both training and copying the result back. To give a running instance more time, raise the limit (it counts from the start): `runcrate instances auto-stop axolotl --max-runtime 8h`.
+Both limits terminate the instance and delete its local disk, so choose limits that leave enough time to copy outputs back after training finishes (or omit `--idle-stop` / disable it on a running instance). To adjust limits on a running instance: `runcrate instances auto-stop axolotl --max-runtime 8h --idle-stop off`.
 
-`runcrate instances status axolotl` reports `running` once the instance is ready, usually after a few minutes. You can also create it from the [deploy form](https://www.runcrate.ai/auth/signup?utm_source=axolotl&utm_medium=directory&utm_campaign=gpu_pricing&redirect=%2Fdashboard%2Finstances%3Faction%3Dcreate%26gpu%3DA6000%26template%3Dubuntu-train%26src%3Daxolotl).
+`runcrate instances status axolotl` reports `running` once the instance is ready, usually after a few minutes. You can also launch in the browser using a pre-filled [1-click deploy link (1x A6000, `ubuntu-train`)](https://www.runcrate.ai/deploy?gpu=a6000&count=1&image=ubuntu-train&src=axolotl) or [1x RTX PRO 6000 96GB](https://www.runcrate.ai/deploy?gpu=rtx-pro-6000&count=1&image=ubuntu-train&src=axolotl) for larger models.
 
 ## A first run
 
@@ -77,6 +77,8 @@ runcrate cp -r axolotl:/root/outputs/lora-out ./lora-out
 runcrate instances delete axolotl
 ```
 
+For multi-run checkpointing without copying files out before deletion, attach a persistent volume with `--volume <volume-id>` when creating the instance (mounted at `/workspace`; run `runcrate volumes list` to see existing volumes and `runcrate instances types --gpu A6000 --with-volume` to list volume-compatible offers). Mount `/workspace/outputs` instead of `/root/outputs` into the container (`-v /workspace/outputs:/workspace/axolotl/outputs`) so checkpoints land on the persistent volume, and copy locally if needed with `runcrate cp -r axolotl:/workspace/outputs/lora-out ./lora-out`.
+
 ## Several GPUs
 
-Create the instance with more GPUs on the same machine, for example `--gpu H100:4`, and launch the multi-GPU configs as described in the [multi-GPU guide](multi-gpu.qmd).
+Create an instance with multiple GPUs on the same node, for example `--gpu H100:4` (or launch via the [4x H100 deploy link](https://www.runcrate.ai/deploy?gpu=h100&count=4&image=ubuntu-train&src=axolotl)), and run the multi-GPU configs as described in the [multi-GPU guide](multi-gpu.qmd).
