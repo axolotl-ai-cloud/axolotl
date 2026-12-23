@@ -7,7 +7,7 @@ name = "axolotl"
 dynamic = ["version"]
 description = "LLM Trainer"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 # license = "Apache-2.0"
 
 dependencies = [

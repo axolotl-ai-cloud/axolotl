@@ -15,8 +15,8 @@ from .modal_testmon import run_local, run_remote
 df_args = {
     "AXOLOTL_EXTRAS": os.environ.get("AXOLOTL_EXTRAS", ""),
     "AXOLOTL_ARGS": os.environ.get("AXOLOTL_ARGS", ""),
-    "PYTORCH_VERSION": os.environ.get("PYTORCH_VERSION", "2.13.0"),
-    "BASE_TAG": os.environ.get("BASE_TAG", "main-base-py3.12-cu130-2.13.0"),
+    "PYTORCH_VERSION": os.environ.get("PYTORCH_VERSION", "2.14.1"),
+    "BASE_TAG": os.environ.get("BASE_TAG", "main-base-py3.14-cu130-2.14.1"),
     "DEPS_HASH": os.environ.get("DEPS_HASH", "dev"),
     "CUDA": os.environ.get("CUDA", "130"),
     "GPU_TYPE": os.environ.get("GPU_TYPE", "H100"),
