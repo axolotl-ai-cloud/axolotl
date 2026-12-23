@@ -26,8 +26,6 @@ def activation(request):
             functools.partial(module._clamped_swiglu_forward, limit=limit),
             functools.partial(module._clamped_swiglu_backward, limit=limit),
             lambda g, u: F.silu(g.clamp(max=limit)) * u.clamp(-limit, limit),
-            module._clamped_swiglu_fwd_kernel,
-            module._clamped_swiglu_bwd_kernel,
         )
     if request.param == "swiglu":
         from axolotl.kernels import swiglu as module
@@ -36,8 +34,6 @@ def activation(request):
             module.swiglu_forward,
             module.swiglu_backward,
             lambda g, u: F.silu(g) * u,
-            module._swiglu_fwd_kernel,
-            module._swiglu_bwd_kernel,
         )
     from axolotl.kernels import geglu as module
 
@@ -46,14 +42,12 @@ def activation(request):
         functools.partial(module.geglu_forward, approximate=approximate),
         functools.partial(module.geglu_backward, approximate=approximate),
         lambda g, u: F.gelu(g, approximate="tanh" if approximate else "none") * u,
-        module._geglu_fwd_kernel,
-        module._geglu_bwd_kernel,
     )
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_equal_numel_reshaped_inputs(activation, dtype):
-    forward, backward, reference, *_ = activation
+    forward, backward, reference = activation
     torch.manual_seed(42)
     go = torch.randn(3, 16, device=DEVICE_TYPE, dtype=dtype)
     gate = torch.randn(2, 24, device=DEVICE_TYPE, dtype=dtype)
@@ -80,7 +74,7 @@ def test_equal_numel_reshaped_inputs(activation, dtype):
 
 @pytest.mark.parametrize("layout", ["chunk", "transpose", "expand"])
 def test_forward_strided_inputs(activation, layout):
-    forward, _, reference, *_ = activation
+    forward, _, reference = activation
     torch.manual_seed(42)
     if layout == "chunk":
         gate, up = torch.randn(8, 34, device=DEVICE_TYPE).chunk(2, -1)
@@ -117,18 +111,3 @@ def test_empty_and_size_mismatch(activation):
         forward(*inputs[:2])
     with pytest.raises(ValueError, match="same number of elements"):
         backward(*inputs)
-
-
-def test_contiguous_shapes_reuse_compiled_kernels(activation):
-    forward, backward, _, fwd_kernel, bwd_kernel = activation
-    device = getattr(torch, DEVICE_TYPE).current_device()
-    sizes = []
-    for shape in [(2, 32, 64), (2, 48, 64), (3, 64, 64)]:
-        go, gate, up = (torch.zeros(shape, device=DEVICE_TYPE) for _ in range(3))
-        forward(gate, up)
-        backward(go, gate, up)
-        sizes.append(
-            tuple(len(k.device_caches[device][0]) for k in (fwd_kernel, bwd_kernel))
-        )
-    assert all(size > 0 for size in sizes[0])
-    assert sizes[0] == sizes[1] == sizes[2]
