@@ -488,6 +488,59 @@ def test_text_only_vision_masks_under_flash(restore_gemma4_module):
     assert full[0, 0, 8, 8]
 
 
+@pytest.fixture
+def packed_triton_policy():
+    from axolotl.monkeypatch.attention import large_head
+
+    saved = (large_head.get_large_head_policy(), large_head._PACKED)
+    large_head.set_large_head_policy("auto")
+    large_head.set_large_head_packed(True)
+    yield
+    large_head.set_large_head_policy(saved[0])
+    large_head.set_large_head_packed(saved[1])
+
+
+def test_packed_triton_policy_skips_global_mask(
+    restore_gemma4_module, packed_triton_policy
+):
+    """The global layers route to the Triton kernel only when handed no mask."""
+    import torch
+
+    modeling_gemma4 = restore_gemma4_module
+    from axolotl.monkeypatch.gemma4_hybrid_mask import patch_gemma4_hybrid_mask
+
+    patch_gemma4_hybrid_mask()
+    cfg = _flash_text_config()
+    block_sequence_ids = torch.full((2, 16), -1)
+
+    masks = modeling_gemma4.create_masks_for_vision_model(
+        block_sequence_ids=block_sequence_ids, **_packed_mask_kwargs(cfg)
+    )
+
+    assert masks["full_attention"] is None
+    assert masks["sliding_attention"] is None
+
+
+@pytest.mark.parametrize("keep", ["attention_mask", "cache", "past_key_values"])
+def test_packed_triton_policy_keeps_mask_with_padding_or_cache(
+    restore_gemma4_module, packed_triton_policy, keep
+):
+    """The kernel can't apply a padding mask or a cache offset, so those calls keep the mask."""
+    modeling_gemma4 = restore_gemma4_module
+    from axolotl.monkeypatch.gemma4_hybrid_mask import patch_gemma4_hybrid_mask
+
+    mock_factory = MagicMock(name="create_causal_mask", return_value="mask_4d")
+    modeling_gemma4.create_causal_mask = mock_factory
+    patch_gemma4_hybrid_mask()
+    kwargs = _packed_mask_kwargs(_flash_text_config())
+    kwargs.pop("cache")
+    kwargs[keep] = "present"
+
+    assert modeling_gemma4.create_causal_mask(**kwargs) == "mask_4d"
+    (passed_config, *_), _ = mock_factory.call_args
+    assert passed_config._attn_implementation == "sdpa"
+
+
 def test_unified_text_only_masks_under_flash(restore_gemma4_hybrid_mask_both):
     import torch
 
