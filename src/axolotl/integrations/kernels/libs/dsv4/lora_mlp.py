@@ -73,7 +73,7 @@ def _clamped_swiglu_forward(gate, up, limit):
 
 
 def _clamped_swiglu_backward(grad_output, gate, up, limit):
-    """Overwrite contiguous, non-overlapping inputs with equal element counts."""
+    """Overwrite contiguous inputs with equal element counts in place."""
     validate_elementwise_inputs(grad_output, gate, up, inplace=True)
     n = grad_output.numel()
     if n == 0:

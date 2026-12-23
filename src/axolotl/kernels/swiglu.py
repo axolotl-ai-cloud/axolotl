@@ -184,8 +184,8 @@ def swiglu_backward(
             - Gradient with respect to up-projection (`de`)
 
     Note:
-        Inputs must be contiguous, non-overlapping buffers with equal element
-        counts. All three inputs are overwritten; strided inputs are rejected.
+        Inputs must be contiguous with equal element counts and are overwritten
+        in place; non-contiguous inputs raise ValueError.
     """
     # op mutates in place; return the aliases here — op outputs must not alias inputs
     _swiglu_bwd_op(grad_output, gate, up)
