@@ -17,6 +17,9 @@ Current support:
 - [ ] bitsandbytes (meaning no 4/8 bits loading and bnb optimizers)
 - [ ] qlora
 - [ ] DeepSpeed
+- [ ] Fused LoRA kernels (`lora_mlp_kernel`, `lora_qkv_kernel`, `lora_o_kernel`, `lora_embedding_kernel`; GPU-only and left off on Mac)
+
+LoRA training on Mac does not require `bitsandbytes`. Leave the fused LoRA kernel flags unset or set them to `false`.
 
 Untested:
 
