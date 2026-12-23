@@ -117,7 +117,7 @@ Features:
 
 - NVIDIA GPU (Ampere or newer for `bf16` and Flash Attention) or AMD GPU
 - Python >=3.12 (3.12 recommended)
-- PyTorch ≥2.13.0 (2.13.0 recommended)
+- PyTorch ≥2.14.0 (2.14.1 recommended)
 
 ### Google Colab
 
@@ -136,7 +136,7 @@ export UV_TORCH_BACKEND=cu130
 uv venv --python 3.12
 source .venv/bin/activate
 
-uv pip install torch==2.14.0 torchvision
+uv pip install torch==2.14.1 torchvision
 uv pip install axolotl[deepspeed]
 
 # Download example axolotl configs, deepspeed configs

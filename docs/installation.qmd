@@ -15,7 +15,7 @@ This guide covers all the ways you can install and set up Axolotl for your envir
 
 - NVIDIA GPU (Ampere architecture or newer for `bf16` and Flash Attention) or AMD GPU
 - Python ≥3.12
-- PyTorch ≥2.13.0 (2.13.0 recommended)
+- PyTorch ≥2.14.0 (2.14.1 recommended)
 
 ## Installation {#sec-installation}
 
@@ -89,7 +89,7 @@ docker run --privileged --gpus '"all"' --shm-size 10g --rm -it \
 :::
 
 ::: {.callout-important}
-For Blackwell GPUs, please use `axolotlai/axolotl-uv:main-py3.12-cu130-2.13.0` or the cloud variant `axolotlai/axolotl-cloud-uv:main-py3.12-cu130-2.13.0`. For expert-parallel MoE training on B200 (DeepEP, flash-attn-4, SonicMoE), use `axolotlai/axolotl-cloud-uv:main-py3.12-cu130-2.14.1-blackwell`, which ships those kernels prebuilt; see the [Docker documentation](docker.qmd#cloud-blackwell).
+For Blackwell GPUs, please use `axolotlai/axolotl-uv:main-py3.12-cu130-2.14.1` or the cloud variant `axolotlai/axolotl-cloud-uv:main-py3.12-cu130-2.14.1`. For expert-parallel MoE training on B200 (DeepEP, flash-attn-4, SonicMoE), use `axolotlai/axolotl-cloud-uv:main-py3.12-cu130-2.14.1-blackwell`, which ships those kernels prebuilt; see the [Docker documentation](docker.qmd#cloud-blackwell).
 :::
 
 Please refer to the [Docker documentation](docker.qmd) for more information on the different Docker images that are available.
