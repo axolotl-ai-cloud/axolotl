@@ -146,7 +146,12 @@ def _do_merge_lora_efficient(*, cfg: DictDefault) -> None:
 
     output_path = Path(cfg.output_dir) / "merged"
     safe_tensors = getattr(cfg, "save_safetensors", True)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    if torch.cuda.is_available():
+        device = "cuda"
+    elif torch.xpu.is_available():
+        device = "xpu"
+    else:
+        device = "cpu"
 
     # Detect NF4 quantization from config to simulate QLoRA training dynamics.
     # Check both current and original (pre-override) config values since do_cli
