@@ -411,3 +411,101 @@ batches (vision towers, unrouted MoE experts) via `lora_exclude_modules`. On MoE
 does not fit due to noticeable slowdowns.
 
 :::
+
+## Adding your own optimizer
+
+An optimizer that neither transformers nor the list above covers can be registered under a
+new `optimizer:` name. Register a function that returns the optimizer class:
+
+```python
+# my_package/optim.py
+from axolotl.core.optim import register_optimizer
+
+
+@register_optimizer("my_adamw")
+def my_adamw(hparams, ctx, kwargs, adam_kwargs):
+    from my_package.my_adamw import MyAdamW  # keep heavy imports inside the function
+
+    kwargs.update(adam_kwargs)
+    return MyAdamW
+```
+
+```yaml
+optimizer: my_adamw
+optim_args:
+  decoupled: true
+```
+
+The function runs when the trainer is built and receives:
+
+- `hparams`: the training arguments Axolotl has built so far, such as `learning_rate`,
+  `weight_decay` and the `adam_*` keys.
+- `ctx`: `ctx.get(key)` reads a config value, `ctx.mesh` is the device mesh (`None` without
+  one) and `ctx.model` is the model.
+- `kwargs`: the constructor kwargs, starting with `lr` and `weight_decay`. Add to it in place.
+- `adam_kwargs`: `betas` and `eps` from `adam_beta1`, `adam_beta2` and `adam_epsilon`, when the
+  config sets them.
+
+Axolotl merges `optim_args` into `kwargs` after the function returns, then constructs the
+class with the trainer's parameter groups, so `embedding_lr`, `lr_groups` and LoRA+ apply to
+it as they do to built-in optimizers. Validation drops config keys nothing declares, so pass
+extra hyperparameters through `optim_args`, or declare typed fields in a plugin's
+`get_input_args()` and read them with `ctx.get(...)`.
+
+An optimizer that groups the model's parameters itself, as `adam_mini` and `polora` do,
+returns a `BaseOptimizerFactory` subclass (from `axolotl.integrations.base`) instead. Axolotl
+then calls `Factory()(model, training_args, **kwargs)` and the factory owns parameter grouping.
+
+Registering a name that is already taken, by a built-in or by a transformers optimizer, raises
+an error. Pass `replace=True` to override it on purpose.
+
+The registration has to run before the trainer is built. A plugin or an installed package
+takes care of that.
+
+### From a plugin
+
+Axolotl imports a plugin's module when it loads the plugin, so an optimizer registered in that
+module is available to every config that lists the plugin:
+
+```python
+# my_package/plugin.py
+from axolotl.core.optim import register_optimizer
+from axolotl.integrations.base import BasePlugin
+
+
+@register_optimizer("my_adamw")
+def my_adamw(hparams, ctx, kwargs, adam_kwargs):
+    ...
+
+
+class MyPlugin(BasePlugin):
+    ...
+```
+
+```yaml
+plugins:
+  - my_package.plugin.MyPlugin
+optimizer: my_adamw
+```
+
+A plugin published under the `axolotl.plugins` entry-point group (see
+[Custom Integrations](custom_integrations.qmd#publishing-an-always-on-training-plugin)) loads
+for every run without being listed.
+
+### From an installed package
+
+A package can also publish optimizers without a plugin, through the `axolotl.optimizers`
+entry-point group. The entry-point name is the optimizer name and the target is the
+registered function:
+
+```toml
+[project.entry-points."axolotl.optimizers"]
+my_adamw = "my_package.optim:my_adamw"
+```
+
+Axolotl imports the target the first time a config names `my_adamw`, and imports no other
+optimizer package. Importing the target must register that name, so point the entry point at
+the function decorated with `@register_optimizer("my_adamw")`. Built-in and already registered
+names take precedence over entry points, and two installed packages publishing the same name
+is an error. Entry points are read from installed package metadata, so reinstall the package
+(`pip install -e .`) after changing them.

@@ -6,6 +6,7 @@ from transformers.trainer import Trainer
 from transformers.trainer_optimizer import is_optimizer_factory
 from transformers.utils import is_sagemaker_mp_enabled
 
+from axolotl.core.optim import build_optimizer
 from axolotl.utils.logging import get_logger
 from axolotl.utils.optimizers.loraplus import apply_loraplus_lr_groups
 
@@ -176,10 +177,12 @@ class OptimizerMixin(Trainer):
             and self.optimizer_cls_and_kwargs is not None
             and is_optimizer_factory(self.optimizer_cls_and_kwargs[0])
         ):
-            optimizer_factory_cls, optimizer_kwargs = self.optimizer_cls_and_kwargs
-            # forward training_args for back-compat with our factory signatures
-            self.optimizer = optimizer_factory_cls()(
-                opt_model, self.args, **optimizer_kwargs
+            optimizer_cls, optimizer_kwargs = self.optimizer_cls_and_kwargs
+            self.optimizer = build_optimizer(
+                optimizer_cls,
+                optimizer_kwargs,
+                model=opt_model,
+                training_args=self.args,
             )
 
         if not self.optimizer:
@@ -229,28 +232,18 @@ class OptimizerMixin(Trainer):
                         loraplus_lr_ratio=self.args.loraplus_lr_ratio,
                         eligible=lambda _name, _param, _group: True,
                     )
-                # Overwrite `params` in case it's created by `get_optimizer_cls_and_kwargs`
-                # e.g. for GaLore optimizer.
-                if "params" in optimizer_kwargs:
-                    optimizer_grouped_parameters = optimizer_kwargs.pop("params")
-
-                # Overwrite `model` in case it's created by `get_optimizer_cls_and_kwargs`
-                # e.g. for LOMO optimizer.
-                if "model" in optimizer_kwargs:
-                    optimizer_grouped_parameters = optimizer_kwargs.pop("model")
-
-                # For layer-wise dummy optimizers we overwrite optimizer_grouped_parameters with `optimizer_dict`
-                # to avoid arguments conflicts.
-                if "optimizer_dict" in optimizer_kwargs:
-                    optimizer_grouped_parameters = optimizer_kwargs.pop(
-                        "optimizer_dict"
-                    )
-
-                self.optimizer = optimizer_cls(
-                    optimizer_grouped_parameters, **optimizer_kwargs
+                self.optimizer = build_optimizer(
+                    optimizer_cls,
+                    optimizer_kwargs,
+                    optimizer_grouped_parameters,
+                    model=opt_model,
+                    training_args=self.args,
                 )
 
-            if optimizer_cls.__name__ == "Adam8bit":
+            if "bitsandbytes" in str(optimizer_cls) and (
+                optimizer_kwargs.get("optim_bits") == 8
+                or optimizer_cls.__name__.endswith("8bit")
+            ):
                 import bitsandbytes
 
                 manager = bitsandbytes.optim.GlobalOptimManager.get_instance()
