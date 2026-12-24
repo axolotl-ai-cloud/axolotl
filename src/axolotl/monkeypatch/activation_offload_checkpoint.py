@@ -54,7 +54,8 @@ class _StreamOffloadManager:
     (inputs are consumed in reverse-of-offload order) to hide the reload."""
 
     def __init__(self, max_inflight=2):
-        self.s1 = torch.cuda.Stream()
+        self._device_module = torch.get_device_module()
+        self.s1 = self._device_module.Stream()
         self.max_inflight = max_inflight
         self.reset()
 
@@ -66,9 +67,9 @@ class _StreamOffloadManager:
 
     # ---- forward ----
     def offload(self, t):
-        s0 = torch.cuda.current_stream()
+        s0 = self._device_module.current_stream()
         self.s1.wait_stream(s0)  # input must be produced before we copy it
-        with torch.cuda.stream(self.s1):
+        with self._device_module.stream(self.s1):
             cpu_t = t.detach().to("cpu", non_blocking=True)
         ev = self.s1.record_event()
         tid = self.next_id
@@ -89,7 +90,7 @@ class _StreamOffloadManager:
     # ---- backward ----
     def _bring_back(self, tid):
         cpu_t, device, _ = self.cpu[tid]
-        with torch.cuda.stream(self.s1):
+        with self._device_module.stream(self.s1):
             gpu_t = cpu_t.to(device, non_blocking=True)
         return gpu_t, self.s1.record_event()
 
@@ -103,7 +104,7 @@ class _StreamOffloadManager:
         )  # next input needed (reverse order) — prefetch to overlap recompute
         if nxt >= 0 and nxt in self.cpu and nxt not in self.prefetched:
             self.prefetched[nxt] = self._bring_back(nxt)
-        s0 = torch.cuda.current_stream()
+        s0 = self._device_module.current_stream()
         s0.wait_event(ev)
         # gpu_t was allocated on the side stream; tell the allocator it's now used
         # on the compute stream so its storage isn't reused before the recompute
