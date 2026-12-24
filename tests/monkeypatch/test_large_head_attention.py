@@ -26,6 +26,37 @@ def _packed_pos(docs):
     return torch.cat([torch.arange(d) for d in docs])[None]
 
 
+@pytest.fixture
+def fake_kernel(monkeypatch):
+    """Stand-in for the Triton kernel so routing decisions are observable on CPU."""
+    import sys
+    from types import SimpleNamespace
+
+    calls = []
+
+    def flash_d512(q, k, v, causal, position_ids=None, scale=None):
+        calls.append(position_ids)
+        return q
+
+    monkeypatch.setitem(
+        sys.modules,
+        "axolotl.monkeypatch.attention.flash_attn_d512",
+        SimpleNamespace(flash_d512=flash_d512),
+    )
+    monkeypatch.setattr(lh, "_PACKED", None)
+    return calls
+
+
+def test_route_declines_cached_decode(fake_kernel):
+    q = torch.zeros(1, 2, 1, 512)
+    kv = torch.zeros(1, 2, 8, 512)
+    out = lh.flash_d512_route(
+        _Mod(), q, kv, kv, None, torch.tensor([[7]]), policy="triton_flash"
+    )
+    assert out is None
+    assert not fake_kernel
+
+
 def test_resolve_policy_intent_alias_default():
     assert (
         lh.resolve_large_head_policy(Cfg(large_head_attention="triton_flash"))

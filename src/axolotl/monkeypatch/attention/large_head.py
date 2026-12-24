@@ -76,6 +76,9 @@ def flash_d512_route(module, query, key, value, scaling, position_ids, policy=No
     # Allowlist: only the Triton policies route to the kernel, so a config typo can't enable it.
     if policy not in ("auto", "triton_flash") or query.shape[-1] <= _LARGE_HEAD_MIN_DIM:
         return None
+    # The kernel sizes keys from q, so a cached decode (q_len < kv_len) would silently drop keys.
+    if query.shape[2] != key.shape[2]:
+        return None
     pid = _multidoc_position_ids(position_ids)
     # auto: kernel only for packed rows (single-doc large-head is faster on SDPA is_causal)
     if policy == "auto" and pid is None:
