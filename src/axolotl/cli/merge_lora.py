@@ -146,7 +146,9 @@ def _do_merge_lora_efficient(*, cfg: DictDefault) -> None:
 
     output_path = Path(cfg.output_dir) / "merged"
     safe_tensors = getattr(cfg, "save_safetensors", True)
-    if torch.cuda.is_available():
+    if cfg.get("merge_device") == "cpu":
+        device = "cpu"
+    elif torch.cuda.is_available():
         device = "cuda"
     elif torch.xpu.is_available():
         device = "xpu"

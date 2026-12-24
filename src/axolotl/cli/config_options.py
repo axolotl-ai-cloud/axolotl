@@ -937,6 +937,12 @@ AXOLOTL_CONFIG_CLI_OPTIONS = (
         "Optional LoRA merge method. The generic default is 'memory_efficient'; model profiles can select a verified method when omitted.",
     ),
     (
+        ("--merge-device",),
+        None,
+        None,
+        "Device for the memory-efficient LoRA merge. 'auto' uses the GPU (CUDA, then XPU) when one is available, otherwise the CPU; 'cpu' always merges on the CPU, e.g. when the merge does not fit in GPU memory.",
+    ),
+    (
         ("--output-dir",),
         None,
         None,
