@@ -57,6 +57,15 @@ def test_route_declines_cached_decode(fake_kernel):
     assert not fake_kernel
 
 
+def test_route_declines_attention_dropout(fake_kernel):
+    q = torch.zeros(1, 2, 8, 512)
+    out = lh.flash_d512_route(
+        _Mod(), q, q, q, None, _packed_pos([4, 4]), policy="auto", dropout=0.1
+    )
+    assert out is None
+    assert not fake_kernel
+
+
 def test_route_expands_broadcast_position_ids(fake_kernel):
     q = torch.zeros(2, 2, 8, 512)
     out = lh.flash_d512_route(_Mod(), q, q, q, None, _packed_pos([4, 4]), policy="auto")

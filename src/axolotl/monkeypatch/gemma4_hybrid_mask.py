@@ -129,7 +129,13 @@ def _register_global_packed_sdpa() -> None:
         # nested-tensor SDPA. It declines (returns None) for single-doc/policy=sdpa -> SDPA below.
         if attention_mask is None:
             routed = flash_d512_route(
-                module, query, key, value, kwargs.get("scaling"), position_ids
+                module,
+                query,
+                key,
+                value,
+                kwargs.get("scaling"),
+                position_ids,
+                dropout=kwargs.get("dropout", 0.0),
             )
             if routed is not None:
                 return routed
