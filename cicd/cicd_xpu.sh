@@ -20,7 +20,7 @@ print(f"torch {torch.__version__}: {torch.xpu.get_device_name(0)} (ZE_AFFINITY_M
 XPU_ENV
 
 # a self-hosted runner keeps its own HF_HOME, so the CI cache archive is not fetched
-python -c "from kernels import get_kernel; get_kernel(\"kernels-community/flash-attn2\", version=3, trust_remote_code=True)"
+source cicd/xpu_pin_kernels.sh
 
 status=0
 run() {
