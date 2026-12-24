@@ -84,17 +84,20 @@ class LayerOffloadManager:
         )
 
         # Determine GPU device
+        accelerator = torch.accelerator.current_accelerator(check_available=True)
         for p in model.parameters():
-            if p.device.type == "cuda":
+            if accelerator is not None and p.device.type == accelerator.type:
                 self._device = p.device
                 break
         if self._device is None:
-            LOG.warning("LayerOffloadManager: no CUDA parameters found")
+            LOG.warning("LayerOffloadManager: no accelerator parameters found")
             self.enabled = False
             return
+        self._device_type = self._device.type
+        self._device_module = torch.get_device_module(self._device)
 
         # Transfer stream for async prefetch
-        self._transfer_stream = torch.cuda.Stream(device=self._device)
+        self._transfer_stream = self._device_module.Stream(device=self._device)
 
         # Track which layers have their frozen params on GPU
         self._on_gpu: set[int] = set(range(self.n_layers))
@@ -118,10 +121,10 @@ class LayerOffloadManager:
 
     def _offload_all(self):
         """Move all frozen params in all decoder layers to CPU."""
-        mem_before = torch.cuda.memory_allocated(self._device)
+        mem_before = self._device_module.memory_allocated(self._device)
         for i in range(self.n_layers):
             self._offload_layer(i)
-        mem_after = torch.cuda.memory_allocated(self._device)
+        mem_after = self._device_module.memory_allocated(self._device)
         freed = (mem_before - mem_after) / 1e6
         LOG.info(
             f"Layer offloading: offloaded frozen params from {self.n_layers} layers, "
@@ -133,7 +136,7 @@ class LayerOffloadManager:
         if idx not in self._on_gpu:
             return
         for name, param in self._frozen_params[idx]:
-            if param.device.type != "cuda":
+            if param.device.type != self._device_type:
                 continue
             # Allocate pinned CPU tensor on first offload
             if name not in self._cpu_data[idx]:
@@ -152,13 +155,13 @@ class LayerOffloadManager:
         if idx in self._on_gpu or idx < 0 or idx >= self.n_layers:
             return
         ctx = (
-            torch.cuda.stream(stream)
+            self._device_module.stream(stream)
             if stream is not None
             else contextlib.nullcontext()
         )
         with ctx:
             for _name, param in self._frozen_params[idx]:
-                if param.device.type == "cuda":
+                if param.device.type == self._device_type:
                     continue
                 gpu_data = param.data.to(self._device, non_blocking=True)
                 param.data = gpu_data
@@ -168,12 +171,18 @@ class LayerOffloadManager:
         """Async prefetch layer idx on the transfer stream."""
         if idx in self._on_gpu or idx < 0 or idx >= self.n_layers:
             return
-        self._transfer_stream.wait_stream(torch.cuda.default_stream(self._device))
+        self._transfer_stream.wait_stream(self._compute_stream())
         self._load_layer(idx, stream=self._transfer_stream)
+
+    def _compute_stream(self):
+        # torch.xpu has no default_stream; nothing here switches the XPU stream
+        if hasattr(self._device_module, "default_stream"):
+            return self._device_module.default_stream(self._device)
+        return self._device_module.current_stream(self._device)
 
     def _wait_transfer(self):
         """Make default stream wait for any in-flight transfers."""
-        torch.cuda.default_stream(self._device).wait_stream(self._transfer_stream)
+        self._compute_stream().wait_stream(self._transfer_stream)
 
     def setup_hooks(self):
         """Register forward and backward hooks on each decoder layer."""

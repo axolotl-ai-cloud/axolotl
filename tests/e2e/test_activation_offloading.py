@@ -13,6 +13,7 @@ from axolotl.utils.config import normalize_config, validate_config
 from axolotl.utils.dict import DictDefault
 
 from .utils import check_model_output_exists, requires_flash_attn
+from tests.accelerator import DEVICE_TYPE, device_module, gpu_available
 
 
 @pytest.mark.xfail(reason="flaky", strict=False)
@@ -300,20 +301,20 @@ class TestActivationOffloading:
             unpatch_hidden_states_offload,
         )
 
-        if not torch.cuda.is_available():
-            pytest.skip("hidden_states offload requires CUDA")
+        if not gpu_available():
+            pytest.skip("hidden_states offload requires a GPU")
 
         torch.manual_seed(0)
         model = AutoModelForCausalLM.from_pretrained(
             "HuggingFaceTB/SmolLM2-135M", dtype=torch.bfloat16, use_kernels=False
-        ).to("cuda")
+        ).to(DEVICE_TYPE)
         model.train()
         model.gradient_checkpointing_enable(
             gradient_checkpointing_kwargs={"use_reentrant": True}
         )
 
         torch.manual_seed(1)
-        input_ids = torch.randint(0, 1000, (1, 512), device="cuda")
+        input_ids = torch.randint(0, 1000, (1, 512), device=DEVICE_TYPE)
         batch = {"input_ids": input_ids, "labels": input_ids.clone()}
 
         def run():
@@ -360,8 +361,8 @@ class TestActivationOffloading:
         """
         import torch
 
-        if not torch.cuda.is_available():
-            pytest.skip("VRAM-leak test requires CUDA")
+        if not gpu_available():
+            pytest.skip("VRAM-leak test requires a GPU")
 
         mem_per_step: list[int] = []
         seed_id = [10**9]
@@ -370,8 +371,8 @@ class TestActivationOffloading:
         original_step = ActivationOffloadingMixin.training_step
 
         def wrapped_step(self, *args, **kwargs):
-            torch.cuda.synchronize()
-            mem_per_step.append(torch.cuda.memory_allocated())
+            device_module().synchronize()
+            mem_per_step.append(device_module().memory_allocated())
             out = original_step(self, *args, **kwargs)
 
             # Inject the MoE-style leftover: a CUDA tensor stuck in
@@ -381,7 +382,7 @@ class TestActivationOffloading:
             # memory. Without the fix these accumulate step-over-step.
             ctx = self.activation_offload_context
             seed_id[0] += 1
-            seed = torch.empty(seed_bytes // 2, dtype=torch.float16, device="cuda")
+            seed = torch.empty(seed_bytes // 2, dtype=torch.float16, device=DEVICE_TYPE)
             ctx.tracker[seed_id[0]] = (seed, False, None, None, None)
             # Stop the next forward's pack_tensor from raising on its
             # "tracker should have been cleared" guard. With the fix this
