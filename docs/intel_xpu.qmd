@@ -11,16 +11,18 @@ on Linux with the `xe` driver.
 Install the GPU driver and the Level Zero runtime for your distribution first, following
 [Intel's client GPU installation guide](https://dgpu-docs.intel.com/driver/client/overview.html).
 
-Then create a venv and install PyTorch from the PyTorch XPU wheel index:
+Then create a venv. With `UV_TORCH_BACKEND=xpu`, uv takes PyTorch from the PyTorch XPU wheel index (the one
+[PyTorch's install selector](https://pytorch.org/get-started/locally/) gives for Linux, Pip and XPU), in a version that
+Axolotl supports (see [Requirements](installation.qmd#sec-requirements)):
 
 ```{.bash}
-uv venv --python 3.12
+export UV_TORCH_BACKEND=xpu
+uv venv
 source .venv/bin/activate
-uv pip install torch==2.14.0 torchvision --index-url https://download.pytorch.org/whl/xpu
 ```
 
-Some of Axolotl's dependencies are CUDA-only. Leave them out with an overrides file, and pin the XPU build of
-PyTorch so the install cannot replace it with the CUDA wheel from PyPI:
+Some of Axolotl's dependencies are CUDA-only. Leave them out with an overrides file and install Axolotl together with
+PyTorch:
 
 ```{.bash}
 cat > xpu-overrides.txt <<'EOF'
@@ -29,14 +31,15 @@ pytorch-triton ; python_version < "0"
 xformers ; python_version < "0"
 nvidia-ml-py ; python_version < "0"
 EOF
-TORCH_PIN="torch==$(python -c 'import torch; print(torch.__version__)')"
-# optional: DeepSpeed builds against the installed PyTorch, so install it first
-uv pip install --no-build-isolation --overrides xpu-overrides.txt "$TORCH_PIN" "deepspeed>=0.18.6,<0.20.0"
-uv pip install --overrides xpu-overrides.txt "$TORCH_PIN" axolotl
+uv pip install --overrides xpu-overrides.txt axolotl torch torchvision
+# optional: DeepSpeed, built against the installed PyTorch
+uv pip install --no-build-isolation-package deepspeed --overrides xpu-overrides.txt "axolotl[deepspeed]"
 ```
 
-Triton comes from the XPU PyTorch wheel's own dependency, `triton-xpu`. From a clone of the repository, use
-`cicd/xpu-overrides.txt` and `uv pip install --overrides cicd/xpu-overrides.txt "$TORCH_PIN" -e .` instead.
+Keep `UV_TORCH_BACKEND=xpu` set for later `uv pip install` commands, so they cannot replace the XPU build of PyTorch
+with the CUDA wheel from PyPI. Triton comes from the XPU PyTorch wheel's own dependency, `triton-xpu`. From a clone of
+the repository, use `cicd/xpu-overrides.txt` and `uv pip install --overrides cicd/xpu-overrides.txt -e . torch torchvision`
+instead.
 
 Check that PyTorch sees the GPUs:
 
@@ -46,8 +49,7 @@ python -c "import torch; print(torch.xpu.device_count(), torch.xpu.get_device_na
 
 ## Multi-GPU training {#sec-intel-multi-gpu}
 
-Multi-GPU training needs a release newer than Axolotl 0.22.0; until then, install from source. Before
-`axolotl train`, set:
+Before `axolotl train` with more than one GPU, set:
 
 ```{.bash}
 # oneCCL collectives crash on memory from expandable segments, and the axolotl CLI
