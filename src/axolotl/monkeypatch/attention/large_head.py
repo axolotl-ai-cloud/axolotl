@@ -68,7 +68,9 @@ def _multidoc_position_ids(position_ids):
     return p if int((p == 0).sum()) > p.shape[0] else None
 
 
-def flash_d512_route(module, query, key, value, scaling, position_ids, policy=None):
+def flash_d512_route(
+    module, query, key, value, scaling, position_ids, policy=None, dropout=0.0
+):
     """Route a large-head attention call through the Triton flash_d512 kernel, or return None to
     signal the caller to fall back to SDPA. Inputs are ``[B, H, S, D]``; on success returns
     ``(attn_output [B, S, Hq, D], None)`` matching ``sdpa_attention_forward``'s contract."""
@@ -76,10 +78,19 @@ def flash_d512_route(module, query, key, value, scaling, position_ids, policy=No
     # Allowlist: only the Triton policies route to the kernel, so a config typo can't enable it.
     if policy not in ("auto", "triton_flash") or query.shape[-1] <= _LARGE_HEAD_MIN_DIM:
         return None
+    # The kernel sizes keys from q, so a cached decode (q_len < kv_len) would silently drop keys.
+    if query.shape[2] != key.shape[2]:
+        return None
+    # The kernel has no dropout; SDPA applies it.
+    if dropout:
+        return None
     pid = _multidoc_position_ids(position_ids)
     # auto: kernel only for packed rows (single-doc large-head is faster on SDPA is_causal)
     if policy == "auto" and pid is None:
         return None
+    # The kernel reads positions per query batch, so broadcast [1, S] rows would read out of bounds.
+    if pid is not None and pid.shape[0] != query.shape[0]:
+        pid = pid.expand(query.shape[0], -1)
     try:
         from axolotl.monkeypatch.attention.flash_attn_d512 import flash_d512
 
@@ -116,6 +127,7 @@ def patch_sdpa_large_head(policy: str | None = None) -> bool:
                 value,
                 kwargs.get("scaling"),
                 kwargs.get("position_ids"),
+                dropout=kwargs.get("dropout", 0.0),
             )
             if routed is not None:
                 return routed
