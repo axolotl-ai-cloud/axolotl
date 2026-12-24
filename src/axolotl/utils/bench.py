@@ -25,7 +25,7 @@ except ImportError:
 def check_cuda_device(default_value):
     """
     wraps a function and returns the default value instead of running the
-    wrapped function if cuda isn't available or the device is auto
+    wrapped function if no accelerator is available or the device is auto
     :param default_value:
     :return:
     """
@@ -37,7 +37,7 @@ def check_cuda_device(default_value):
 
             if (
                 device is None
-                or not torch.cuda.is_available()
+                or not torch.accelerator.is_available()
                 or device == "auto"
                 or torch.device(device).type == "cpu"
                 or torch.device(device).type == "meta"
@@ -52,15 +52,16 @@ def check_cuda_device(default_value):
 
 @check_cuda_device(0.0)
 def gpu_memory_usage(device=0):
-    return torch.cuda.memory_allocated(device) / 1024.0**3
+    return torch.accelerator.memory_allocated(device) / 1024.0**3
 
 
 @check_cuda_device((0.0, 0.0, 0.0))
 def gpu_memory_usage_all(device=0):
-    active = torch.cuda.memory_stats().get("active_bytes.all.peak", 0) / 1024.0**3
-    allocated = torch.cuda.max_memory_allocated(device) / 1024.0**3
-    reserved = torch.cuda.max_memory_reserved(device) / 1024.0**3
-    torch.cuda.reset_peak_memory_stats(device)
+    stats = torch.accelerator.memory_stats()
+    active = stats.get("active_bytes.all.peak", 0) / 1024.0**3
+    allocated = torch.accelerator.max_memory_allocated(device) / 1024.0**3
+    reserved = torch.accelerator.max_memory_reserved(device) / 1024.0**3
+    torch.accelerator.reset_peak_memory_stats(device)
     return active, allocated, reserved
 
 
@@ -99,7 +100,9 @@ def get_gpu_memory_usage(device: int | torch.device = 0):
         usage, cache, misc = mps_memory_usage_all()
     elif "npu" in cur_device_type and is_torch_npu_available():
         usage, cache, misc = npu_memory_usage_all(device)
-    elif "cuda" in cur_device_type and torch.cuda.is_available():
+    elif ("cuda" in cur_device_type and torch.cuda.is_available()) or (
+        "xpu" in cur_device_type and torch.xpu.is_available()
+    ):
         usage, cache, misc = gpu_memory_usage_all(device)
     else:
         return 0.0, 0.0, 0.0
