@@ -85,12 +85,20 @@ class LayerOffloadManager:
 
         # Determine GPU device
         accelerator = torch.accelerator.current_accelerator(check_available=True)
+        # MPS has no stream API; offloading stays off there
+        if accelerator is not None and not all(
+            hasattr(torch.get_device_module(accelerator), name)
+            for name in ("Stream", "stream", "current_stream", "memory_allocated")
+        ):
+            accelerator = None
         for p in model.parameters():
             if accelerator is not None and p.device.type == accelerator.type:
                 self._device = p.device
                 break
         if self._device is None:
-            LOG.warning("LayerOffloadManager: no accelerator parameters found")
+            LOG.warning(
+                "LayerOffloadManager: no parameters on an accelerator with stream support"
+            )
             self.enabled = False
             return
         self._device_type = self._device.type

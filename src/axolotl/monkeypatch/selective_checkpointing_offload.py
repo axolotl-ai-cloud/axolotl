@@ -96,10 +96,17 @@ class SacOffloadEngine:
         self.stats = SacOffloadStats()
 
         accelerator = torch.accelerator.current_accelerator(check_available=True)
-        self._device_type = accelerator.type if accelerator is not None else None
-        self._device_module = (
+        device_module = (
             torch.get_device_module(accelerator) if accelerator is not None else None
         )
+        # MPS has no stream API; offload stays off there
+        if device_module is not None and not all(
+            hasattr(device_module, name)
+            for name in ("Stream", "stream", "current_stream")
+        ):
+            accelerator, device_module = None, None
+        self._device_type = accelerator.type if accelerator is not None else None
+        self._device_module = device_module
         self.s0 = self._device_module.current_stream() if self._device_module else None
         self.s1 = self._device_module.Stream() if self._device_module else None
 
