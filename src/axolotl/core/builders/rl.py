@@ -93,6 +93,7 @@ class HFRLTrainerBuilder(TrainerBuilderBase):
             trainer_cls = GRPOStrategy.get_trainer_class(
                 context_parallel=self.cfg.context_parallel_size > 1,
                 async_grpo=GRPOStrategy.is_async(self.cfg),
+                mopd=bool(self.cfg.mopd),
             )
             trainer_cls_args.extend(GRPOStrategy.set_trainer_args(self.cfg))
             trainer_kwargs.update(GRPOStrategy.set_trainer_kwargs(self.cfg))
@@ -192,7 +193,7 @@ class HFRLTrainerBuilder(TrainerBuilderBase):
 
             async_grpo = GRPOStrategy.is_async(self.cfg)
             training_args_cls = GRPOStrategy.get_training_args_class(
-                async_grpo=async_grpo
+                async_grpo=async_grpo, mopd=bool(self.cfg.mopd)
             )
             blocklist_args_kwargs = GRPOStrategy.get_blocklist_args_kwargs()
             if async_grpo:
