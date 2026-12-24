@@ -57,6 +57,13 @@ def test_route_declines_cached_decode(fake_kernel):
     assert not fake_kernel
 
 
+def test_route_expands_broadcast_position_ids(fake_kernel):
+    q = torch.zeros(2, 2, 8, 512)
+    out = lh.flash_d512_route(_Mod(), q, q, q, None, _packed_pos([4, 4]), policy="auto")
+    assert out is not None
+    assert fake_kernel[0].shape == (2, 8)
+
+
 def test_resolve_policy_intent_alias_default():
     assert (
         lh.resolve_large_head_policy(Cfg(large_head_attention="triton_flash"))

@@ -83,6 +83,9 @@ def flash_d512_route(module, query, key, value, scaling, position_ids, policy=No
     # auto: kernel only for packed rows (single-doc large-head is faster on SDPA is_causal)
     if policy == "auto" and pid is None:
         return None
+    # The kernel reads positions per query batch, so broadcast [1, S] rows would read out of bounds.
+    if pid is not None and pid.shape[0] != query.shape[0]:
+        pid = pid.expand(query.shape[0], -1)
     try:
         from axolotl.monkeypatch.attention.flash_attn_d512 import flash_d512
 
