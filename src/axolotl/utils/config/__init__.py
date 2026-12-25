@@ -301,6 +301,10 @@ def resolve_reentrant(cfg):
 
 
 def normalize_config(cfg):
+    from axolotl.utils.hub_kernels import set_config_pins
+
+    set_config_pins(cfg.hub_kernel_pins)
+
     # setup some derived config / hyperparams
     if not cfg.use_ray:
         cfg.gradient_accumulation_steps = cfg.gradient_accumulation_steps or (

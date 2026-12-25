@@ -1,10 +1,12 @@
 """Module with validation methods for config pydantic model."""
 
+import contextlib
 import fnmatch
 import json
 import os
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +32,22 @@ from axolotl.utils.schemas.peft import VALUE_INDEPENDENT_LORA_INIT
 from axolotl.utils.schemas.utils import is_deepspeed_zero3_config
 
 LOG = get_logger(__name__)
+
+_SKIP_HOST_FLASH_ATTN_PROBE: ContextVar[bool] = ContextVar(
+    "skip_host_flash_attn_probe", default=False
+)
+
+
+@contextlib.contextmanager
+def skip_host_flash_attn_probe() -> Iterator[None]:
+    """Validate without loading a flash-attn build on this host, for a config
+    meant for another machine."""
+    token = _SKIP_HOST_FLASH_ATTN_PROBE.set(True)
+    try:
+        yield
+    finally:
+        _SKIP_HOST_FLASH_ATTN_PROBE.reset(token)
+
 
 # modules whose forward a fused kernel replaces, so module-scope SAC hooks on
 # them never fire; containers are listed because their hooks still fire but the
@@ -2052,6 +2070,8 @@ class SystemValidationMixin:
     @model_validator(mode="after")
     def check_flash_attn_available(self):
         if self.attn_implementation not in ("flash_attention_2", "flash_attention_3"):
+            return self
+        if _SKIP_HOST_FLASH_ATTN_PROBE.get():
             return self
 
         import torch
