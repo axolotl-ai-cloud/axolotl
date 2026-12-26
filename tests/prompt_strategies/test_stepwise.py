@@ -55,9 +55,44 @@ class TestStepWiseSupervisedPromptTokenizingStrategy:
         ]
         expected = [-100] * prompt_len
         for completion_len, label in zip(
-            completion_lengths, sample["labels"], strict=False
+            completion_lengths, sample["labels"], strict=True
         ):
             expected.extend([-100] * (completion_len - 1))
             expected.append(int(label))
 
         assert labels == expected
+
+    def test_stepwise_supervised_input_and_label_lengths_match(
+        self, qwen3_tokenizer, stepwise_supervised_dataset
+    ):
+        strategy = StepwiseSupervisedPromptTokenizingStrategy(
+            qwen3_tokenizer,
+            sequence_len=2048,
+            step_separator="\n",
+        )
+        tokenized = strategy.tokenize_prompt(stepwise_supervised_dataset[0])
+        assert len(tokenized["input_ids"]) == len(tokenized["labels"])
+
+    def test_stepwise_supervised_rejects_more_completions_than_labels(
+        self, qwen3_tokenizer
+    ):
+        strategy = StepwiseSupervisedPromptTokenizingStrategy(qwen3_tokenizer)
+        sample = {
+            "prompt": "test prompt",
+            "completions": ["step one", "step two", "step three"],
+            "labels": [True, False],
+        }
+        with pytest.raises(ValueError, match="same length"):
+            strategy.tokenize_prompt(sample)
+
+    def test_stepwise_supervised_rejects_more_labels_than_completions(
+        self, qwen3_tokenizer
+    ):
+        strategy = StepwiseSupervisedPromptTokenizingStrategy(qwen3_tokenizer)
+        sample = {
+            "prompt": "test prompt",
+            "completions": ["step one"],
+            "labels": [True, False],
+        }
+        with pytest.raises(ValueError, match="same length"):
+            strategy.tokenize_prompt(sample)
