@@ -1,0 +1,28 @@
+# known-pip-check.txt — allowed `pip check` conflict lines for the clean Ascend NPU env.
+#
+# ONLY the five triton-ascend 3.2.1 overlay metadata conflicts observed in the
+# clean Python 3.12 reference environment are whitelisted here. The overlay
+# wheel is installed LAST with --no-deps over triton 3.5.0 and declares stale
+# exact pins for attrs / decorator / numpy / psutil / scipy.
+#
+# The installer requires this file to exist (a missing whitelist is a hard
+# failure), captures `pip check` output, and compares every non-empty line with
+# this whitelist after normalization (lowercase, whitespace collapsed, version
+# tokens replaced by <ver>). Comments and blank lines are ignored.
+#
+# Rules:
+#   - Any line not covered by this whitelist is a failure. This includes missing
+#     axolotl dependencies, CANN/system-package conflicts, and version drift.
+#   - Exit status 0 passes (`pip check` reported no conflicts; empty output is
+#     fine).
+#   - Non-zero `pip check` exit status is accepted ONLY when the output is
+#     non-empty and every reported line matches this whitelist. Non-zero exit
+#     status with empty output is a hard failure (never treated as success).
+#   - No expected/conflict line count is hardcoded.
+
+# --- triton-ascend 3.2.1 overlay metadata (expected: installed --no-deps) ---
+triton-ascend 3.2.1 has requirement attrs==24.2.0, but you have attrs 26.1.0.
+triton-ascend 3.2.1 has requirement decorator==5.1.1, but you have decorator 5.3.2.
+triton-ascend 3.2.1 has requirement numpy==1.26.4, but you have numpy 2.3.5.
+triton-ascend 3.2.1 has requirement psutil==6.0.0, but you have psutil 7.2.2.
+triton-ascend 3.2.1 has requirement scipy==1.13.1; python_version < "3.13", but you have scipy 1.18.1.

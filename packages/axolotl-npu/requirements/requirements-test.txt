@@ -1,0 +1,4 @@
+# requirements-test.txt — test tooling for tests/integrations/axolotl_npu.
+# Versions match requirements/constraints-npu.txt and the clean-venv validation.
+pytest==8.3.2
+pytest-xdist==3.6.1

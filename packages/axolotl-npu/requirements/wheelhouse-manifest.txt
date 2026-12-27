@@ -1,0 +1,315 @@
+# wheelhouse-manifest.txt -- minimal-closure third-party artifact manifest for
+# the offline axolotl-npu wheelhouse (Ascend Atlas A2 / Ascend910B3, Linux aarch64,
+# CPython 3.12).
+#
+# Minimal closure: an entry is kept only when its (package name, version) exactly
+# matches an entry in requirements/lock-clean-py312.txt (all same-version alias
+# filenames are retained), plus the build-time wheels
+# setuptools_scm-10.3.4-py3-none-any.whl, vcs_versioning-2.6.0-py3-none-any.whl,
+# and wheel-0.48.0-py3-none-any.whl required to build the local wheels (setuptools itself is already pinned by the
+# lock). Any entries not present in the lock closure are intentionally excluded.
+# Artifact counts are not hardcoded here;
+# scripts/prepare_wheelhouse.sh reads this manifest and reports the loaded and
+# verified entry counts dynamically. Local axolotl / axolotl-npu build wheels
+# are intentionally NOT listed; SHA256SUMS itself is not listed.
+#
+# Format (one artifact per line, whitespace-separated):
+#   <sha256>  <filename>  <source-category>  <notes>
+#
+# Source categories (only these three are accepted; unknown categories fail):
+#   pytorch-cpu      PyTorch CPU official index (https://download.pytorch.org/whl/cpu)
+#   ascend-release   Ascend release wheel (torch_npu / triton-ascend); not on PyPI;
+#                    prepare_wheelhouse.sh fails fast and prints manual placement steps
+#   pypi-mirror      Public PyPI / mirror wheel or source archive (pip download --no-deps)
+#
+# Alias entries: same-sha256 alias filenames (e.g. Jinja2 vs jinja2, or alternate
+# platform tag orderings) and same-version source archives are retained as
+# separate entries so --verify-only covers every file in the minimal wheelhouse.
+# When filling missing public artifacts, prepare_wheelhouse.sh accepts a pip
+# download with a different filename when its sha256 matches exactly,
+# renames/copies it to the manifest filename (with a log line), and copies an
+# already-verified same-sha artifact for missing aliases. `--verify-only` itself
+# requires every manifest filename to exist.
+#
+# Manual corrections:
+#   - py2.py3 wheels had a mirror copy named "*-py2-none-any.whl" whose bytes
+#     matched the official "*-py2.py3-none-any.whl" wheel (WHEEL metadata declares
+#     Tag: py2-none-any and Tag: py3-none-any); those entries are restored to the
+#     compound py2.py3-none-any filename and marked in the notes.
+#   - python_dateutil-2.9.0.post0-py2.py3-none-any.whl: see its note for the factual
+#     filename-vs-WHEEL tag description.
+#   - complete re-fetched replacements for truncated quarantine copies
+#     (bitsandbytes, hf_transfer, networkx, zstandard) are marked in the notes.
+#
+# Consumers:
+#   scripts/prepare_wheelhouse.sh --verify-only  offline verify (all hashes + no extras)
+#   scripts/prepare_wheelhouse.sh               verify + download missing public artifacts
+#   scripts/install_npu.sh                      verifies via prepare_wheelhouse.sh --verify-only
+#
+# NOTE: a wheelhouse SHA256SUMS file, if present, is optional legacy metadata;
+# this repository manifest is authoritative.
+
+721200f2f0e9960f2ca9dc3a2a706b201f5f75d812c158f059cbbe29eeafbdb8  absl_py-2.5.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+180885b6d7b05a19dc2dd6f722c5ce930f615e81e9e5f79d3ca910ddb9e6859e  accelerate-1.16.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+249bb56bbfd3cdc2a004ea0ff4c2b6ddc84d53bc2194761636eb314d5cfa5dfc  addict-2.4.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+858d8999b83ad70baae89ee2ad67f40443f9d94e0257351a74866d643f22d54d  adlfs-2026.8.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+de0ccbcb82b6b0009f1b6667f48442e9d0432f9b8bfe6172fa51777cbea89d03  aiobotocore-3.10.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+24e86426f7717000016a99635561a7c2c010ec4ff8effdaf3a3b3f5ed3a01326  aiofile-3.14.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+9243213661e29250eb41368e5daa826fc017156c3b8a11440826b2e3ed376472  aiohappyeyeballs-2.7.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+abfda5cb094a829f7bc25216a32f7db2e85cc65bd59910f8e7b40b3d9b224764  aiohttp-3.14.5-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+0be0292b856f08dfac90e31f4739432f4cb6d7520ab9eb73e143f4f2fa5259be  aioitertools-0.13.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+053243f8b92b990551949e63930a839ff0cf0b0ebbe0597b0f3fb19e1a0fe82e  aiosignal-1.4.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+6bc31bbbec6dfaaedc1676dbc11dbda96fe22a2b5c400e9ebad113fec44a9dc6  annotated_doc-0.0.7-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0  annotated_types-0.8.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+fe3835eb8d33daece0e799090eda89719dbccee7aa39ef94eed3818cafa5a7e8  antlr4_python3_runtime-4.13.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+9f505dda5ac9f0c8309b5e8bd445a8c2bf7246f3ce950121e45ea15bc41d1494  anyio-4.14.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+70706408144c45c666caab690627d5c74aea7b6c7ce8cc968408ddeef8d84afd  art-6.5-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+db4e40728b728508912cbb3d44f19ce188f218e9eba635821bb4b68564f8fd67  asn1crypto-1.5.1-py2.py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309  attrs-26.1.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+3285629ad6ed0e8ca01a32b3eebbce22fc5f0f99cfc8052b189af1b981d4e7e2  axolotl_contribs_lgpl-0.0.7-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+f797b3fd0adb5cbf93ed7070c8de61f90fd2f42cb93713e394970ab0e0a77a4d  axolotl_contribs_lgpl-0.0.7.tar.gz  pypi-mirror  public PyPI/mirror source archive (sdist)
+e866d074d0b26ab18b4cafa4ada3c6f92f58e20679e6a2d813d171bdac6dcc49  axolotl_contribs_mit-0.0.6-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+f48a63f5878269cd85e5a78b5f3bb44aabe9ffd0143664c91c5841d8ecefdf26  axolotl_contribs_mit-0.0.6.tar.gz  pypi-mirror  public PyPI/mirror source archive (sdist)
+f76743764f224b70a5c761014d18ad7fcfa1d2c20a3869c89c176843563f8ccf  axolotl_cut_cross_entropy-0.3.3-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+522b4011e8180b1a3dcd2024396a4e7fe9ac37fb8597db47163d230b5efe892d  azure_core-1.41.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+a6b87817ee08c59e79bc082698b247ab26ee9db368322437acb623fb29b21b13  azure_identity-1.27.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+9e012d5f4ab658b7cb8a4581329d7a7aa2bf5f39b4d63baeefaae7f9e90fe6f0  azure_storage_blob-12.31.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+63579f9a0628e06278f7e47b7d7d5b6ce20dc65c5e96a6f3ca99a6adca0396e8  backoff-2.2.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+4461b4dc57e3fdd6c8a8464b22cf118002eea107c33e9fef651c69068ab3cce3  beartype-0.23.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+d5772560dd94c4d9c57f50c9b017450a1707f7687bfd4b3dc86f7342aafe721e  bitsandbytes-0.50.2-py3-none-manylinux_2_24_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+5920ef9b3002e1361846549078549d9154a6e0004c22853c01ce7b279d05d495  botocore-1.43.117-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+875975f91870682cca4371260522ad3f22d636e845b5c5355c52bc045c0f75c8  brotli-1.2.1-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+bfde872a3964b249d4d8ff61a426010e44b2fa95c1984685831f84ceb678dca6  cachetools-8.0.5-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+ad756b0ade7faf6eff9176c728a279f17a562ea450bf7fd7f00b9ff3cc683886  caio-1.0.0-cp312-cp312-manylinux_2_34_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f  certifi-2026.11.20-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+68e62fe11f30d5ca8289242866f0a5291402d8529ca2178ab8afc5c9694ae890  cffi-2.1.1-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+c894a36800549adf7bb5f2af47033281b75fdfcd2aa0f0243be0ad22a52e2dcb  chardet-6.0.0.post1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+70f65dd0c2ed79ea2d9776096e9c7d25e398c2c03eb31877753598d201d91784  charset_normalizer-3.5.3-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+1be3c42840d623eb656c76c64fd8364d7c03f1081decda2b0af84e974be073fc  circuitbreaker-2.3.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37  click-8.5.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+1654f4f18e416447210a63c5c25a135d65a292156aa5fa519dfa4baf7726dddb  cloudpickle-3.1.3-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6  colorama-0.4.6-py2.py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel; manual filename repair restored py2.py3-none-any from a mirror copy named py2-none-any (bytes identical; WHEEL metadata Tag: py2-none-any + py3-none-any)
+612ee75c546f53e92e70049c9dbfcc18c935a2b9a53b66085ce9ef6a6e5c0934  coloredlogs-15.0.1-py2.py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel; manual filename repair restored py2.py3-none-any from a mirror copy named py2-none-any (bytes identical; WHEEL metadata Tag: py2-none-any + py3-none-any)
+e41ebe7c2f0fdcd9f3a3fd206989a36b460b4d3f24816d53e5be6c7dba72c5e1  crc32c-2.8-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+87e9ce85beb6b328ba370cc6e6aea483c92617b4c95b1d33a49297eb662bfb04  cryptography-50.0.2-cp311-abi3-manylinux_2_34_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+3ff43ebab38a553877da8951305924a39a6f30809aae7f567de9ed1104d7ef15  cwevals-0.0.1b3-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+7e9d2318ad4c2ed367ca7737d8ac92d05ddd5080bc91e72f296cfe0bd2d04587  cyclopts-5.10.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+cf026aa002dbd6c57c619ec6741ffd61ae7bf2f20481951d8af2dff44480340e  DataProperty-1.1.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+4be9e2882caaf5db13eadc39e93f3da2a995187b99acebac1595bf6c58dfa927  datasets-5.2.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+d3fb2a434ac31e231d14175ecbda823d83f26b7e45270cd7cd4d0350264b79e2  decorator-5.3.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+a352e7e428770286cc899e2542b6cdaedb2b4953ff269a210103ec58f6198a61  defusedxml-0.7.1-py2.py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+1e1ce33e978ae97fcfcff5638477032b801c46c7c65cf717f95fbc2248f79a9d  dill-0.4.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+7bffd925d65168f85027d8da9af6bddab658135b840670a223589bc0c8ef02b2  distro-1.9.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+af15f7d385a6ae2fb35a796fde2138004c8c42c7389090e2addc83e3b3340fd8  dnspython-2.9.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+b3fcbed555c47d8479be0796ef7e19c2670d428d72e96da63f3a40122860374b  docstring_parser-0.18.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+54058201ac7087911181bfec4af6091bb59380360f069276601256a76af08193  einops-0.8.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+4454e41c4e1c6b6caee34a1dc71d5e736791562be8fd179b02e298f796522684  email_validator-2.4.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+3ff079ab09572c0a2c1e6d749887c19f6783ab993320412cd39f6fe501d28510  evaluate-0.4.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+41c6a70dfec22050d3d8b43386b059a4dc0bca3f3d40a40971cb206fff1785af  exceptiongroup-1.3.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+67fba928dd5a544b783f6056f449e5e3931a5c378b128bc18501f7ea79e296ec  execnet-2.1.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+93a769d406576581ac037d6f4b6a16f065b6a010f4749175a11a20506cafaf66  fastapi-0.168.4-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+1ab887bee5facc68c8c70b63bee87b1cf8b5137ab3e532bc91179d0fe4fb5506  fastcore-2.3.39-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+e27edb678f0c30f586ba97f504e84bbb4726e2ca0e20ae5f75e82579e17f7a3f  fastmcp-4.2.11-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+a7ca6d08c609a645ffb8931c37b4a5c7efbabdc8a965871f9ae3885c658e3649  fastmcp_slim-4.2.11-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+115d34506566898db8d5ff1e2a09a7a5714442ba3e85c9865bd8fa77d7ce3a05  filelock-4.6.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+e43fd8a5033a9001e7e2973bab96070694b9f12f2e0ecf96d4683971b5ab1882  fire-0.7.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+96f423a119f4777a4a056b66ce11527366a8bb92f54e541ade21f2374433f6d4  frozenlist-1.8.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+8dd6e646e99ea382bd85f97a45e6b526a442d79423a7dc673f1e2756d05fcb5f  fsspec-2026.9.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+037e7e1fa695f12719eeb778be6453085dce0ecd8b17ef1dbeecbbce05fa3b60  gcsfs-2026.10.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+5bd3274bbd7fdb4c4d0cf423da10afa0b9aa100d012cc4921757e1b74ee2eb9a  google_api_core-2.46.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+f16b9bebc3ce358cbc1196d2ce052c8aad0742a0ab869ec07f85de586abb6058  google_auth-2.63.7-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+e7057df843732e031bbe0f3666172166b4080bccf05df1f6d84bc9993aea6c9b  google_auth_oauthlib-1.6.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+d4e66eff6820044cf239ee5782eaa3f21f39833fab8061c2ac811141efbbd23a  google_cloud_core-2.9.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+dd34504c126b0bbbd6111b2377dd61aa338a95d31347b523a644821a1b634467  google_cloud_storage-3.18.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+ed313e855d0d65810181ab9134882b474d5f7583c13dca723765aa0e993127a4  google_cloud_storage_control-1.17.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+9d97071f0e4d2b148a17c090a64c613ea28b89bd29332c7c4a2233423f1ae3d2  google_crc32c-1.9.1-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+295299bf590682f1bdeb381cec845e3c95c04b1efa7c118342c2fca2d47b2d38  google_resumable_media-2.11.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+59e13344a9f3651aa201a03e2bee815a3bf43a4baf1f9ff8a9b62a840ce25fac  googleapis_common_protos-1.76.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+0d5170c3dfa445ee932979ecf0abac43a3814b603868d4d2c6efec5b5605372c  gradio-6.32.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+12c9d2d940df28eb8dce58eef61f5e808265ad87bbbca53704d1330aa701e5e2  gradio_client-2.7.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+585fde796d3766998962a7cf9b7f8c4764087b54d53d40a1100611456552c1c8  griffelib-2.5.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+7f7975bab18c729a257a8b1ae9dcd70b7cafb1720481beae47719af57c35fa64  groovy-0.1.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+042705a3ce306f289b9c6eafc3453b23f953bab955adcac3c36545758ccd681a  grpc_google_iam_v1-0.14.6-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+97486fc0edbdb0eaf772cc48b9d202753f4cc6d5f0256f8f709183daa18f998c  grpcio-1.86.1-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+024a580dd74ff365d81cdba29a569ada3df796c012821f89e22301421bef7579  grpcio_status-1.86.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86  h11-0.16.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+76b8cb8be6abe62d74c1ad2d35b42f0629db89aa9e1a8d033cecfe7c856eeab3  hf_gradio-0.4.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+8fd0167c4407a3bc4cdd0307e65ada2294ec04f1813d8a69a5243e379b22e9d8  hf_transfer-0.1.9-cp38-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+c2fa65c06d2f9c39083c2eb13b128d9c40f8ae4a40eb526eb7ae36dc18f8400e  hf_xet-1.8.2-cp38-abi3-manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+2d400746a40668fc9dec9810239072b40b4484b640a8c38fd654a024c7a1bf55  httpcore-1.0.9-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+cd1679a427a9ae15145b8c5489d38f1a2e3eaf800c6172ad5047c4eb0fececf9  httpcore2-2.18.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+58a1b0ec4cbb930e69669f9771715b2c7898d3cdf064d9811f7a66afef96b544  httptools-0.9.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+6734dcf742ced6e8018e45d3f9f7728975b6b3e1085a24f3e2c056069d858bd1  httpx-0.29.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+fd5a5442460e9ee9ca8c20cb8a804353a6405b53ede0deb63eecc530e357acc9  httpx2-2.18.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+e70940e7dda7b2c49d5bfe521d380501322ba9b96c33745318ffd902793c5ad6  huggingface_hub-2.8.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+4b81ab6caae69668d04ba85f5446bf193a96e98ecc585ed211043892e912ac87  humanfriendly-10.1-py2.py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4  idna-3.22-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+d728b2c2410d698d95e6200237feb50a695584d20289ad3379a439aa3d90baba  immutabledict-4.2.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7  iniconfig-2.3.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+28009937d8031054830160fce6d409ed342816b543597cece116d966c6d99e15  isodate-0.7.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67  Jinja2-3.1.6-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67  jinja2-3.1.6-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+e53c0cc8bda95a9f1c2d501d9fc0cdee51780a537461725510892eb3f1b8a259  jiter-0.21.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+a5663118de4908c91729bea0acadca56526eb2698e83de10cd116ae0f4e97c64  jmespath-1.1.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+3dbbf9f6e4b592a2357b854608e980fe6390d131d7a82f011a377ef2ebef7aba  joblib-1.6.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+176b836ac7ed9a46a88629e24076314b475f33a75d0bad7f26146e572eed7c79  joserfc-1.8.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+185b334ff2ca5a91362993f42e83588a360cf95ce4b71a73548502bda52a7c55  jsonlines-4.0.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+590dc7773df6c21cbf948b5dac07a72a251db28b0238ceecce0a2abfa8ec30a9  jsonref-1.1.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce  jsonschema-4.26.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+2790a070bc7abb08ea3dbe4d340ece4efadf639223001f020c7503229ba068e2  jsonschema_path-0.5.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe  jsonschema_specifications-2025.9.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+72a9a2356860d5b18aebbce2a883361b3298655451b628043dbc1206a4e0fc17  kernels-0.19.3-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+2502d6537d3ab076daa2f172828a3b4bbc44cf50c19f83003963874d62ddff79  langdetect-1.0.9-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+cbc1fef89f8d062739774bd51eda3da3274006b3661d199c2655f6b3f6d605a0  langdetect-1.0.9.tar.gz  pypi-mirror  public PyPI/mirror source archive (sdist)
+60789cd576af073ab9b192b570d2597fd0cdad489cd62fb44fb16256d43754c9  liger_kernel-0.8.5-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+6e8df54380110ea5e9127386e739d2b0829cc6dfa4a24a9195226336c91b06d5  llvmlite-0.50.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+9c9945475a715558649a38ffcb90f46e7bd23a849524a5e838f249161b030517  lm_eval-0.4.11-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+b9f181f15e04b7e06730c87d437a0b97fbc38d11c46ccf38fdf29af5185bdc7b  lxml-6.2.1-cp312-cp312-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+4bf779938bcae68e41a4dafe94d1162e15ceb29ef2812d2507642c82bc608151  markdown-3.11.5-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+54aabf22be5c222fb6267aa11bed4c616658c7cee1ba0dc9bd87a1e3258395ad  markdown_it_py-4.4.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+6a45c3d514f2436064db00d7fc8778d888f0236ebfed649b53d13a59e69ad51b  MarkupSafe-3.0.4-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+6a45c3d514f2436064db00d7fc8778d888f0236ebfed649b53d13a59e69ad51b  markupsafe-3.0.4-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+4a50fe113d4abecfd86e8f716b2e413cce03d63af83ec3c7cdbe81dec0e519ed  mbstrdecoder-1.1.5-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+172d0b4eca9ec477363d66482792d4f94fffed40d63983403bf4ed9d179f0681  mcp-2.4.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+7de6ba58ee5448a5609e7b78781c84bea90d6dbf624eaee0f62ff1adc8be8f3a  mcp_types-2.4.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8  mdurl-0.1.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+6304455b69ae9ca02cddb9bb3bb888ab8dcbe3945a3cafe3368897795611993d  mistral_common-1.13.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+35a7377edd1dd6608dcb2cdf534ded55ea32d49448875ad042cd3f879fb1ded0  more_itertools-11.2.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+a0b2b9fe80bbcd81a6647ff13108738cfb482d481d826cc0e02f5b35e5c88d2c  mpmath-1.3.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+1ba3f419ef75ae01a5367ef4c582bbfc2ee89997446ade053cb2da74aaa58760  msal-1.40.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+96d3de4d034504e969ac5e85bae8106c8373b5c6568e4c8fa7af2eca9dbe6bca  msal_extensions-1.3.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+7705d62c48ea0d9cc287afd34b6d1f8b7dff80251d898c5b657e349f0e4d2630  multidict-7.3.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+3a56c0e85dd5025161bac5ce138dcac1e49174c7d8e74596537e729fd5c53c28  multiprocess-0.70.19-py312-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+0c24d825592f8dee23e9fc869d7a129456481f6e7708def3091d04f68efafde6  narwhals-2.31.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+e3fd2c13a7814cee3746340d8d7f8598a67f16a58bf47fb7f8793fab6efca1b0  networkx-3.7-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+769ba5413f265b7d3e87cd163cc28efa01e29eeef8bb6080bc907949d9fcfb51  nltk-3.10.4-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+fc764aa37deab88718de20151af0f53aa72d1c5cb3b54c6eb648473323f80a5c  numba-0.68.1-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+8b973c57ff8e184109db042c842423ff4f60446239bd585a5131cc47f06f789d  numpy-2.3.5-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+fea371c94d63e38a611c17bbb85fe400e9c8ddb9e8684a9cd0e47786a4bc3c73  nvidia_ml_py-12.560.30-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+498a298876e996301950a5b053d12c31628bb7b895db03666430c69ce182eb61  oauthlib-4.0.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+ac5eaf771925b983fe781f7d8ad15e2d86d9668fd827298e737ec49e4902a07e  oci-2.195.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+b81bbe65405c1f1af3603af867e51c2f7534c4b72d799179a9215afa047c6e10  ocifs-1.3.4-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+7f19d5b371e35f9b95d78b1c2102ce50081dae78ff322d920bdc5b1a9de25eb8  openai-3.76.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+8bd6d548a250da37db96f461bcd52b3468e8834ad7d6db14b00a6b2ebbd163a3  openapi_pydantic-0.6.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+859e875c9d5211b157c30fb9abc681606fcf0bf1b6ffcdf404678992823a1df0  openenv_core-0.3.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+fabde235081afc2c5a5203d5df75e15297720295c423a6258ac729b60d6ac15e  opentelemetry_api-1.46.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+7015dd787cf1bd9ae1fe6f3b4069162f080ecb3e13b487357d1fad8e6e3d552d  opentelemetry_exporter_otlp_proto_common-1.46.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+541730434c7e286b36add8f6cb9ec999e5ba9d005486e2542d5abe6cab540872  opentelemetry_proto-1.46.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+97eb8db96090b74ef5532ffff5fa3af44ab2ff1bdf5406dca74940b499860af6  opentelemetry_sdk-1.46.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+aae493a3c8c5947a905bc4ed4983b2a38d149f312e5cf43098bb697abcb3d8c5  opentelemetry_semantic_conventions-0.67b2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+29ad8fe53b565646bb06d8779c398e0149d220570654acdf5e3790eb1aef790d  optimum-1.16.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+ae1d895cf7bbfd50ef34bb63bb727b14514f259f3e3f8dd010783bd38e864c6e  orjson-3.13.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+ae1d895cf7bbfd50ef34bb63bb727b14514f259f3e3f8dd010783bd38e864c6e  orjson-3.13.0-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c  packaging-26.3-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+ac731e4a1a9b03a8d155ea65171aa37124345ef16ec8370d751386b1f1e2dd62  pandas-3.1.2-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+82c4ca6c98c502ad12e0d4e9779b6210afee93c38990988c8c5d1b49bdcdf566  pathable-0.6.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+5263baab691f8e1af96092fa5137ee17df5bdfbd6cff1fcac4d6ef4bc2e1735f  pathvalidate-3.3.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+397f09710e3e1b6ad730211468839aa271732b51a50e99d4f44f2a6e8d9a9f0b  peft-0.22.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+8bf295fe459343bc6093c8e5e0df60bfa189e0fcb775a22e2c2488fdeccc6c0d  pillow-13.0.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+b1e850499b77dd0c1d949a34c72f54efa964c59e66eb94bcc9ea05ceeb33dc18  platformdirs-4.16.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec  pluggy-1.7.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+a7155dbbf4b07379980cc01bd2cd367bbb5fcf9646703cd9193ed364a9730c1a  portalocker-4.5.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+31421a88437cef2ce20f60c14ee8d298b2e765a6de0617cb95d1fcef54170749  posthog-6.7.11-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+60a64cbccaa11b7760ce705a14ada17ba459e7ca9f23ba587eb013821032d7ef  propcache-0.5.4-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+8acd070469a7aaf43f440b022ef9757c8cac1a9f866e933f59ae98669ddc6c8b  proto_plus-1.29.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+c494ba8431716cae99d878cf5c7bacb778e4037b0da3c9b060e93e799705801b  protobuf-7.37.1-cp310-abi3-manylinux2014_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+b0726cecd84f9474419d67252add4ac0cd9811b04d61123054b9fb6f57df6e9e  psutil-7.2.2-cp36-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+14268b72d1e2b94268c5b457a9bb065e9ee031c6617fa9c5adac795a776ccbfa  py_key_value_aio-0.5.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+445cf09ebd76cd75afa74d1950ad77b6cd74b3be6a0daa8eb454a186d0989001  pyarrow-27.0.0-cp312-cp312-manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+4017b0fce125096b8573b39c989fdb1a4b19cf761e683398184550fea0e66587  pyasn1-0.6.5-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+29253a9207ce32b64c3ac6600edc75368f98473906e8fd1043bd6b5b1de2c14a  pyasn1_modules-0.4.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+237c41e29157b962835d356b370ededd57594a26d5894a795960f0047cb5caf5  pybind11-2.13.6-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+115c4baf7cceaa30f59a4694d79483c9167dbce7a9de4d3d571c5f3ea77c305a  pycountry-26.2.16-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e  pycparser-3.12-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+346a034f080da3755d8e9cb5e00e8b07de1d39e4f6e2c87d8ab7cafa0b269a73  pydantic-2.13.5-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+4fdc8b93a41521988916eeaa271173fcca7fa0803d62f87675aac8dcec1c8e29  pydantic_core-2.46.5-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+4fdc8b93a41521988916eeaa271173fcca7fa0803d62f87675aac8dcec1c8e29  pydantic_core-2.46.5-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+1722ea2bddae5628ace25f2aa685b69978ef533123e5638cfbddb999e0100ec1  pydantic_extra_types-2.11.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+4847e7bee4579e8cc3c74beb22e462807270811e6aaadb4d07271a481e9daa75  pydantic_settings-2.16.4-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+65617e33033874b59d87db603aa1ed450633288aefead953b30bded59cb599a6  pydub-0.25.1-py2.py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel; manual filename repair restored py2.py3-none-any from a mirror copy named py2-none-any (bytes identical; WHEEL metadata Tag: py2-none-any + py3-none-any)
+25abec17e464ad42ce80606a0f2f9d9097c59868e168ec41f28620c1d74f15e6  pygments-2.21.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193  PyJWT-2.15.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+4bac4bdf7c4a8004318afbf6291b0a67da0ac5c83c70a277215cd7a846f5df1c  pyOpenSSL-26.5.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+299403e9ff44581cb9ba2ffeed69c7aa96a008622ad0c46cb575ca75b5b84273  pyperclip-1.11.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+e906ff7ff5151d70a5f66e0f7b75642a7f2dce8d893c265b79cc9cf6bc04ddb4  pytablewriter-1.2.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+4ba08f9ae7dcf84ded419494d229b48d0903ea6407b030eaec46df5e6a73bba5  pytest-8.3.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+9ed4adfb68a016610848639bb7e02c9352d5d9f03d04809919e2dafc3be4cca7  pytest_xdist-3.6.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+a8b2bc7bffae282281c8140a97d3aa9c14da0b136dfe83f850eea9a5f7470427  python_dateutil-2.9.0.post0-py2.py3-none-any.whl  pypi-mirror  PyPI/mirror wheel; manual filename/tag correction note: actual filename tag is py2.py3-none-any while WHEEL metadata declares two tags (py2-none-any and py3-none-any, equivalent to the compound py2.py3-none-any tag; not a single py3-none-any tag)
+42269a8a5b3fd54ffa6f3d84b18abed50064717576b4ecf03dc4a55d8aa04fdc  python_dotenv-1.2.4-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+d5b93904aa435d764f9fe8136daf870671aeaba51655be8c1112131bfe8369cd  python_multipart-0.0.37-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+e05cb5d780bbccdee2588be4fc98c977e4f2024a70ae70a1a109d47a9afd525b  python_pkcs11-0.9.4-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+7fed3fee8fd6bd4a2b7b75a8d56021d0624127bf69bd5691f115db929ac570b3  pytz-2026.6-py2.py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel; manual filename repair restored py2.py3-none-any from a mirror copy named py2-none-any (bytes identical; WHEEL metadata Tag: py2-none-any + py3-none-any)
+9149cad251584d5fb4981be1ecde53a1ca46c891a79788c0df828d2f166bda28  PyYAML-6.0.3-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+9149cad251584d5fb4981be1ecde53a1ca46c891a79788c0df828d2f166bda28  pyyaml-6.0.3-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231  referencing-0.37.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+98282db1b17e8cd8e2f6577d959a966c5cac5ebbb3c3ee4a4d03fc1fa0aeedca  regex-2026.12.23-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0  requests-2.34.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+7dd8a5c40426b779b0868c404bdef9768deccf22749cde15852df527e6269b36  requests_oauthlib-2.0.0-py2.py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+15c63ad16de13ee8e7182d99c9334f64fd81f1ee79f90748d527c28f7ca9dd51  responses-0.18.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+33bd4ef74232fb73fe9279a257718407f169c09b78a87ad3d296f548e27de0bb  rich-15.0.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+1ea1c43813dc4a8d86475fce27ffb74e0ada3d4656c9f8130ba2a59868055fe9  rich_rst-2.2.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+c7d4da2683e68c9abf0135ef915d63a46643666f848e558a1b9f7ead17ff0f04  rouge_score-0.1.2.tar.gz  pypi-mirror  public PyPI/mirror source archive (sdist)
+6dd2f03b32ceaa1845a67a3e86fb223d4a4b31477c47fd5685a24cb5426e23ce  rpds_py-2026.12.2-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+eb185fd98e20a1c9375087d9b2a6ef506f0cd01ae0c0c94efc79f88403fb81fe  s3fs-2026.9.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+3edc1531575cfe4ad04ce53491a9307e234af1c3f805a1f491cbec844229a8a8  sacrebleu-2.6.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+5332ca32a4dcfd816ef4ec7934b5664dcbaebc11ba154108f24466a9cda6ac2b  safehttpx-0.1.9-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+7a46e5ff292c356d6991e60942ba7f79817682d3a2cef0702136448cb9c4d235  safetensors-0.8.0-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+7a46e5ff292c356d6991e60942ba7f79817682d3a2cef0702136448cb9c4d235  safetensors-0.8.0-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+21602d3a0d35ee190152e3d56f547ea725d316310bd198fa6108f8039386b242  schedulefree-1.4.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+57d8a58fffd6ce1827f74911ad06d28173dcab479caec25037add6f6306764b3  scikit_learn-1.10.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+3c085faa2cfa879c5141df483f836f4d691045a078224a670fa570fa01612d89  scipy-1.18.1-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+de78a3b8e0feda74cabc54aab2da702113e33ac9d9eb9d2389bcf1f58b7d9177  semantic_version-2.10.0-py2.py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel; manual filename repair restored py2.py3-none-any from a mirror copy named py2-none-any (bytes identical; WHEEL metadata Tag: py2-none-any + py3-none-any)
+a6b735a8027b998c163e540fdde66ac0bb95fc471f6f4165c8df35fb45385116  sentencepiece-0.2.3-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2  setuptools-84.2.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+82f34c3e3084fc2b57d397200637cc13f2338004052d2fee47baa5f0e902464e  setuptools_scm-10.3.4-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+7ecfff8f2fd72616f7481040475a65b2bf8af90a56c89140852d1120324e8686  shellingham-1.5.4-py2.py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel; manual filename repair restored py2.py3-none-any from a mirror copy named py2-none-any (bytes identical; WHEEL metadata Tag: py2-none-any + py3-none-any)
+4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274  six-1.17.0-py2.py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel; manual filename repair restored py2.py3-none-any from a mirror copy named py2-none-any (bytes identical; WHEEL metadata Tag: py2-none-any + py3-none-any)
+2f6da418d1f1e0fddd844478f41680e794e6051915791a034ff65e5f100525a2  sniffio-1.3.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+4d8675d436895ea9d3fd6ce601480c766595f84c1288bc004be03273e9f8e5e5  sqlitedict-2.1.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+03d9cfb96d602996f1d4c2db2856f1224b96a9c431bdd16e78032a72940f9e8c  sqlitedict-2.1.0.tar.gz  pypi-mirror  public PyPI/mirror source archive (sdist)
+6541e721b83e15231fff916d9880249e60a857076ef4366e0006b379584074c5  sse_starlette-4.0.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+90b90d0111f9dee1411d613b4a57efb31e6cd8c3f506efddd5f7b15dd32e1aa1  starlette-1.11.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+e091cc3e99d2141a0ba2847328f5479b05d94a6635cb96148ccb3f34671bd8f5  sympy-1.14.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+a1e57afc4767b51bef551114c0df31f205d712dbb75e3caf9be7834a79f23136  tabledata-1.3.5-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+f0b0622e567335c8fabaaa659f1b33bcb6ddfe2e496071b743aa113f8774f2d3  tabulate-0.10.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+26a59d52027e175a37e0aba72efc99dda43f074db71f55b316d3de37d3251378  tcolorpy-0.1.7-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+ae3fd7746625789a96376b9b64118d2746f5fefe608d09b87f1f0df9a0886f34  tensorboard-2.22.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+7e0610d205889588983836ec05dc098e80f97b7e7bbff7e994ebb78f578d0ddb  tensorboard_data_server-0.7.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+eacb73868bc126e423bce347b91a8bbe437851dd2ac6adaf917bfcb087b44d76  termcolor-3.4.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+f1b49c82704d50f13ffae019c727b0fa4f6791a58f48f06a09c45face1be66da  threadpoolctl-3.8.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+7db45b98e94adf4173a5cd7422b150999a7ee11ff847783a14f6e1b80cc38cb6  tiktoken-0.14.0-cp312-cp312-manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+ec82e80e65a862275b97c3d90b7a523df8d9519ee48aeb4e9625b2cc909274e0  tokenizers-0.23.3-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+ec82e80e65a862275b97c3d90b7a523df8d9519ee48aeb4e9625b2cc909274e0  tokenizers-0.23.3-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+bf0b5e8e0f68ebb494356e577c06c139161efd8d3b9050f93b39b7c26cc54ff0  tomli-2.5.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+188306098d013b691fcadc011abd66727d3c414c571bb01b1a174ba8c983cf90  tomli_w-1.2.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+592064ed85b40fa213469f81ac584f67a4f2992509a7c3ea2d632208623a3680  tomlkit-0.14.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+da8140c3d4a41500d29710e35bf8e66a4295ec31026487c69f54a3f583310f8d  torch-2.14.0+cpu-cp312-cp312-manylinux_2_28_aarch64.whl  pytorch-cpu  PyTorch CPU official index (https://download.pytorch.org/whl/cpu); offline copy, exact wheel for torch==2.14.0+cpu
+67c47e96a8fe83e299b3ef0bcd4310321901433b6970ad377e2aef37416d6db3  torch_npu-2.14.0-cp312-cp312-manylinux_2_28_aarch64.whl  ascend-release  Ascend torch_npu 2.14.0 release wheel; not on PyPI. Obtain the exact file from the Ascend PyTorch release matching CANN 9.2.0 (https://gitcode.com/ascend/pytorch/tags) and place it in the wheelhouse manually
+5420da0446299e28e4ffacbf567e78f76c304202c830ce2d8333284137ec592e  tqdm-4.70.2-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+1e491d94e580615a1f2950ec24f2c333f0b71b168378c8ae4bf17cba4e41bf27  trackio-0.45.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+ce1887eb0c67d2d2a9fb7638c3f979a4b0619845ac9343a88a0c3bf7068d3b84  transformers-5.27.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+2019d18990fb56fff08445c664ba1ed0bdb3c71cdddf2e97dff5f5a4ba972f7e  tree_recurrence-0.1.5-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+7da21fccceafc163e3a5e857abe34351ef76345af06cabf9637a914742671f0b  triton-3.5.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+3e7b638ef04c333fd3eeeec35076c6636b708480f01a01d0f5a4c005ccb95521  triton_ascend-3.2.1-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl  ascend-release  Ascend triton-ascend 3.2.1 release overlay wheel; not on PyPI. Obtain the exact file from the triton-ascend 3.2.1 release (https://gitcode.com/Ascend/triton-ascend/tags) and place it in the wheelhouse manually
+2c6c8d8c5a046a0026a8db7448f2542130bbaf5fe3d08977d082ba0c7eb318ae  trl-1.19.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c  truststore-0.10.5-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+de361b59609c7503efc2edbe9d7a4e053ae71307bf90ae1678ec4d6bcd807922  typepy-1.3.5-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+75caa44ed46a03fb2dab8808753ffacdbfea88495e74c85a28c5eefcf5f39c89  typer-0.25.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+f0fa19c6845758ab08074a0cfa8b7aecb71c999ca73d62883bc25cc018c4e548  typing_extensions-4.15.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+bc210535442b39e1bf2805e0c7a17dfd6a4ace760c84c7f7d16245d23a6b1c39  typing_inspection-0.4.5-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+9fd20178d7b485c753b2ea72387e10c23256feefd852ac7e6474d53bd01d718d  uncalled_for-0.7.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+12e17a1ecf5a4b92c85b50e43c624b039033bf0ffadb98f77cd8e53fa57b0435  urllib3-2.8.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+438461e63406d4d7688c70cfe5b83ac9bbb3dae0554e653fe4d154c64665603e  uvicorn-0.58.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+7826b3a9b81656f85886cc2b704a01540e7e021c55aeed0c7772b0c70d77f8da  uvloop-0.24.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+f8bebd1302ebc12e67ceb30fc7dd698ec969414b6fa43b30c3f14ac9b1e72c41  vcs_versioning-2.6.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+51d02e9411d7e040146cbf351bbe07a5d7b60bbfac7d243762f3d4fbf433201e  wandb-0.32.0-py3-none-manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+4af9c464d410e8c44b58ddf1cbec7c3a02c1cb2c6c80df9c74659ba2fbda0ab5  watchfiles-1.3.0-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+51adfc30f467077293a6695d8149bcef501c0728386f3a491054f835dadb60b2  websockets-17.4-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+6392e50c78460ba618e5b21f08a71f59c99ce99cdc6cf6e3dd7e6ccca8754fab  Werkzeug-3.1.9-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab  wheel-0.48.0-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+a8570e772864cc51cceadcb654eda993b017b0b2e7f227c9553cc81d7aae7ed3  word2number-1.1-py3-none-any.whl  pypi-mirror  public PyPI/mirror wheel
+70e27a5d387f67b04c71fbb7621c05930b19bfd26efd6851e6e0f9969dcde7d0  word2number-1.1.zip  pypi-mirror  public PyPI/mirror source archive (sdist)
+d108bd98ab2c5ccbf55cf2154e0a73341df930030df2e01ee35d71a44a99d3ad  wrapt-2.5.2-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+09b78ce392272a9d121feb2fe6cb48d9538aa882bf8210485da4623e408b5b86  xxhash-4.1.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+4d781294bb815ecb5ea57ff6bbf8038e0a31a95fdf3e1788f66e0dc100d64b58  yarl-1.25.1-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl  pypi-mirror  public PyPI/mirror wheel
+6dffecc361d079bb48d7caef5d673c88c8988d3d33fb74ab95b7ee6da42652ea  zstandard-0.25.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl  pypi-mirror  public PyPI/mirror wheel

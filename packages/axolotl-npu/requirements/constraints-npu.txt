@@ -1,0 +1,41 @@
+# constraints-npu.txt — curated key-stack pins for the validated Ascend NPU env.
+#
+# Platform: Linux aarch64 (Atlas A2 / Ascend 910B3)
+# Python:   3.12.15 (requires-python >=3.12)
+# CANN:     9.2.0
+#
+# Use with scripts/install_npu.sh or as pip constraints:
+#   python -m pip install --no-index --find-links <wheelhouse> ... -c constraints-npu.txt
+#
+# The full 249-package clean-venv snapshot is kept for reference only in
+# requirements/lock-clean-py312.txt (not used as a forced install lock).
+#
+# Notes:
+# - triton-ascend==3.2.1 is an overlay installed LAST with --no-deps after
+#   triton==3.5.0. It overwrites triton's package files: triton metadata stays
+#   3.5.0, triton.__version__ reports 3.2.0.
+# - Pip constraints are intentionally limited to the validated stack; transitive
+#   dependencies without a documented pin are resolved by pip from the wheelhouse.
+# - pydantic==2.13.5 is pinned as part of the validated stack snapshot; the
+#   plugin does not require an exact pydantic version at runtime.
+torch==2.14.0+cpu
+torch_npu==2.14.0
+triton==3.5.0
+triton-ascend==3.2.1
+transformers==5.27.0
+accelerate==1.16.0
+peft==0.22.0
+trl==1.19.0
+datasets==5.2.0
+tokenizers==0.23.3
+numpy==2.3.5
+numba==0.68.1
+scipy==1.18.1
+pydantic==2.13.5
+PyYAML==6.0.3
+python-dateutil==2.9.0.post0
+packaging==26.3
+evaluate==0.4.1
+pybind11==2.13.6
+pytest==8.3.2
+pytest-xdist==3.6.1
