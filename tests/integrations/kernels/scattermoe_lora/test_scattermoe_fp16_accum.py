@@ -80,12 +80,12 @@ def test_single2scatter_unaligned_matches_fp32_ref(dtype):
 
 
 def test_single2scatter_bf16_canceling_large_blocks():
-    # BF16 partial sum loses small offsets if summed in BF16 instead of FP32.
+    # Block 0 sums 65536 + 1 = 65537 and block 1 sums -65536; BF16 reduction drops the 1.0 in block 0.
     x = torch.ones((1, 256), device=DEVICE, dtype=torch.bfloat16)
     w = torch.zeros((1, 256, 128), device=DEVICE, dtype=torch.bfloat16)
     w[:, :64, :] = 1024.0
-    w[:, 64:128, :] = -1024.0
-    w[:, 128, :] = 1.0
+    w[:, 64, :] = 1.0
+    w[:, 128:192, :] = -1024.0
     expert_idxs = torch.zeros((1, 1), device=DEVICE, dtype=torch.int32)
     out = single2scatter(x, w, expert_idxs)
     assert torch.equal(out, torch.full_like(out, 1.0))
@@ -165,13 +165,13 @@ def test_group_bwd_w_unaligned_nan_bordered_multi_expert(dtype, has_bias):
 
 
 def test_group_bwd_w_bf16_bias_preserves_fp32_precision():
-    # Exact sum is 1.0; summing in BF16 loses 1.0 against the +/-16384 partial sums.
-    dy = torch.zeros((33, 128), device=DEVICE, dtype=torch.bfloat16)
+    # Block 0 sums 16384 + 1 = 16385 and block 1 sums -16384; BF16 reduction drops the 1.0 in block 0.
+    dy = torch.zeros((48, 128), device=DEVICE, dtype=torch.bfloat16)
     dy[:16, :] = 1024.0
-    dy[16:32, :] = -1024.0
-    dy[32, :] = 1.0
-    x = torch.ones((33, 128), device=DEVICE, dtype=torch.bfloat16)
-    expert_offsets = torch.tensor([33], device=DEVICE, dtype=torch.int32)
+    dy[16, :] = 1.0
+    dy[32:48, :] = -1024.0
+    x = torch.ones((48, 128), device=DEVICE, dtype=torch.bfloat16)
+    expert_offsets = torch.tensor([48], device=DEVICE, dtype=torch.int32)
     _, db = group_bwd_W(dy, x, expert_offsets, E=1, has_bias=True)
     assert torch.isfinite(db).all()
     assert torch.equal(db, torch.full_like(db, 1.0))
