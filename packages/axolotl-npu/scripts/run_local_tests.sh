@@ -36,8 +36,8 @@
 #      development runs.)
 #
 # This script does NOT run NPU end-to-end tests; those are executed separately
-# on the official NPU validation matrix. GitHub CI integration is pending the
-# upstream PR decision.
+# on the official NPU validation matrix. The npu-plugin GitHub Actions
+# workflow runs these CPU unit tests in CI.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

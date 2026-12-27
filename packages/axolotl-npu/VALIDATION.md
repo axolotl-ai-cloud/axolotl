@@ -101,7 +101,9 @@ path.
 
 ## Tests
 
-Plugin CPU unit tests pass in a clean installed-wheel env:
+Plugin CPU unit tests pass with 707 tests in the validation venv (repository
+source with `AXOLOTL_NPU_TEST_SOURCE=1` against installed-wheel dependencies).
+The installed-wheel state can also be verified with:
 
 ```bash
 packages/axolotl-npu/scripts/run_local_tests.sh \
@@ -111,9 +113,9 @@ packages/axolotl-npu/scripts/run_local_tests.sh \
 
 The script asserts the installed non-editable wheel state, the
 `axolotl.plugins` entry point, and that every installed `axolotl_npu` `.py`
-file matches the repository source. The plugin CPU suite passes with 707 tests,
-and the upstream validation tests (`test_npu_config`, `test_config_validators`,
-`test_flash_attn_availability`) pass with 181 tests. Static checks pass through
+file matches the repository source. The upstream validation tests
+(`test_npu_config`, `test_config_validators`, `test_flash_attn_availability`)
+pass with 181 tests on CPU-emulated validation. Static checks pass through
 the repository pre-commit hooks (`ruff`, `ruff-format`, `mypy`, `bandit`, and
 the YAML/EOF/whitespace checks).
 
@@ -122,10 +124,10 @@ implementation before the final upstream `sdpa` allowance and validator-cleanup
 change. After that change, the minimal NPU smoke matrix was re-run on validated
 910B3: Qwen2.5-0.5B preprocess, LoRA SFT (`sdpa`), LoRA merge, base/merged
 inference, strict inference, tiny-qwen2-129m `eager` SFT, and 2-card DDP all
-passed; the negative config gates (FSDP rejection, full fine-tune, sample
-packing, activation offloading to CPU/disk, layer offloading, strict full
-fine-tune training, YAML `inference: true` training, and IPO/KTO) also rejected
-as expected. The IPO loss-type
-gate was additionally validated on 910B3: the canonical `rl: dpo` +
+passed; the negative config gates (FSDP rejection, full fine-tune,
+activation offloading to CPU/disk, layer offloading, strict full fine-tune
+training, YAML `inference: true` training, and IPO/KTO) also rejected as
+expected. Sample packing rejection is covered by plugin CPU unit tests. The
+IPO loss-type gate was additionally validated on 910B3: the canonical `rl: dpo` +
 `dpo_loss_type: [ipo]` config is rejected by the plugin config gate, while a
 2-step Qwen2.5-0.5B LoRA DPO run with standard DPO loss completes successfully.

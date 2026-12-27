@@ -131,8 +131,9 @@ wheels from the Ascend release pages (`torch_npu` 2.14.0 from
 `triton-ascend` 3.2.1 from <https://gitcode.com/Ascend/triton-ascend/tags>;
 exact filenames and sha256 values are in
 [`requirements/WHEELS.md`](requirements/WHEELS.md)) and install them with
-`--no-deps`. `triton-ascend` is installed last with `--no-deps` to overlay
-`triton==3.5.0`. The final wheel install uses
+`--no-deps`. Install `triton-ascend` with `--no-deps` after `triton==3.5.0`
+so the overlay is in place before the Axolotl wheels are installed. The final
+wheel install uses
 `-c packages/axolotl-npu/requirements/constraints-npu.txt`
 ([constraints-npu.txt](requirements/constraints-npu.txt)) to pin the validated
 stack versions. The test tooling step is only needed to run local CPU unit
@@ -261,7 +262,7 @@ the NPU stack, its transitive dependencies, the Axolotl dependencies, and
 (when needed) the local test tooling entirely from `<wheelhouse-dir>`, which
 must contain the complete stack closure (`torch==2.14.0+cpu`,
 `torch_npu==2.14.0`, `triton==3.5.0`, `pybind11==2.13.6` and
-`triton-ascend==3.2.1` installed last with `--no-deps` as an overlay on
+`triton-ascend==3.2.1` installed with `--no-deps` as an overlay on
 `triton==3.5.0`). The test tooling step is only needed to run local CPU unit
 tests. No network access is needed when `<wheelhouse-dir>` contains the full
 closure.
