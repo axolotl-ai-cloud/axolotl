@@ -1,0 +1,55 @@
+# Ascend NPU (Atlas A2 / 910B3) SmolLM2-135M LoRA SFT example.
+# SmolLM2-135M is a validated Llama-architecture checkpoint; validated Llama
+# checkpoints are Llama-2-7b-hf, Llama-3.2-1B-Instruct, and
+# Llama-3.1-8B-Instruct (LoRA SFT on A2 910B3). Other Llama checkpoints
+# (including Llama-3.2-11B-Vision-Instruct) are not claimed.
+# Standard uv install: docs/npu.qmd. The offline helper
+# (packages/axolotl-npu/scripts/install_npu.sh) and
+# packages/axolotl-npu/requirements/WHEELS.md are air-gapped alternatives.
+# The dataset is the deterministic repository fixture below. The public HF model
+# ID requires network access or a populated cache; for offline/local runs,
+# replace `base_model` with a local checkpoint path.
+# Launch:
+#   ASCEND_RT_VISIBLE_DEVICES=0 axolotl train examples/npu/smollm2-lora-sft.yaml --launcher python
+base_model: HuggingFaceTB/SmolLM2-135M
+adapter: lora
+lora_r: 8
+lora_alpha: 16
+lora_dropout: 0.0
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+datasets:
+  - path: examples/npu/data/sft_tiny.jsonl
+    type: alpaca
+val_set_size: 0.0
+sequence_len: 512
+sample_packing: false
+pad_to_sequence_len: false
+micro_batch_size: 1
+gradient_accumulation_steps: 2
+num_epochs: 1
+max_steps: 30
+learning_rate: 1.0e-3
+weight_decay: 0.0
+lr_scheduler: linear
+warmup_steps: 2
+optimizer: adamw_torch_fused
+bf16: auto
+tf32: false
+attn_implementation: sdpa
+activation_checkpointing: true
+output_dir: ./outputs/npu-smollm2-lora-sft
+save_steps: 30
+save_strategy: steps
+save_total_limit: 1
+logging_steps: 1
+report_to: none
+seed: 42
+dataloader_pin_memory: false

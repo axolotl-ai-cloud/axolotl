@@ -442,6 +442,7 @@ website:
             - docs/installation.qmd
             - docs/inference.qmd
             - docs/support-matrix.qmd
+            - docs/npu.qmd
             - section: "Model Guides"
               contents:
                 - docs/models/cohere-transcribe-2.qmd

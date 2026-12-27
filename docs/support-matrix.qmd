@@ -223,6 +223,7 @@ Generic HuggingFace support is universal. This table lists **added acceleration/
 | `llm_compressor` | sparse fine-tuning |
 | `grokfast` | grokking-accelerated optimizer |
 | `lm_eval` | post-train eval harness |
+| `axolotl-npu` 🟡 | standalone Ascend NPU integration (experimental; validated only on Atlas A2 / Ascend 910B3; see [Ascend NPU](npu.qmd)) |
 
 ## Experiment tracking
 
@@ -323,8 +324,6 @@ Not in a tagged release yet:
 
 ### ⚪ Out-of-scope / won't-fix
 
-- **Ascend NPU** feature parity: attention, optimizers, and quantization are all unsupported there (cross-cutting, no single-row home)
-
 Everything else out-of-scope is marked on its own row above:
 
 - GGUF / K-quant training, see [Precision x trainable params](#precision-x-trainable-params)
@@ -332,3 +331,4 @@ Everything else out-of-scope is marked on its own row above:
 - BitNet + LoRA, see [Model architectures](#model-architectures)
 - CPU-only + activation offloading, see [Throughput / memory](#throughput-memory)
 - FP8 + DDP + `torch.compile`, see [Incompatible combinations](#incompatible)
+- Ascend NPU devices/features outside the validated A2 / 910B3 scope, see [Ascend NPU](npu.qmd)

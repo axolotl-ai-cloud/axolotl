@@ -1,0 +1,58 @@
+# Ascend NPU (Atlas A2 / 910B3) two-card DDP example over HCCL.
+# Only 2-card DDP is validated; 8-card DDP is not validated or claimed.
+# Standard uv install: docs/npu.qmd. The offline helper
+# (packages/axolotl-npu/scripts/install_npu.sh) and
+# packages/axolotl-npu/requirements/WHEELS.md are air-gapped alternatives.
+# This config intentionally sets neither FSDP nor dp_shard_size; DDP uses the
+# plugin's derived two-rank mesh internally.
+# The dataset is the deterministic repository fixture below. The public HF model
+# ID requires network access or a populated cache; for offline/local runs,
+# replace `base_model` with a local checkpoint path.
+# Launch:
+#   ASCEND_RT_VISIBLE_DEVICES=0,1 axolotl train examples/npu/qwen2-ddp.yaml \
+#     --launcher torchrun -- --nproc_per_node=2 --master_port=44401
+base_model: Qwen/Qwen2.5-0.5B
+adapter: lora
+lora_r: 8
+lora_alpha: 16
+lora_dropout: 0.0
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+datasets:
+  - path: examples/npu/data/sft_tiny.jsonl
+    type: alpaca
+val_set_size: 0.0
+sequence_len: 512
+sample_packing: false
+pad_to_sequence_len: false
+micro_batch_size: 1
+gradient_accumulation_steps: 1
+num_epochs: 1
+max_steps: 20
+learning_rate: 1.0e-3
+weight_decay: 0.0
+lr_scheduler: linear
+warmup_steps: 2
+optimizer: adamw_torch_fused
+bf16: auto
+tf32: false
+attn_implementation: sdpa
+activation_checkpointing: false
+ddp: true
+ddp_timeout: 900
+ddp_find_unused_parameters: false
+output_dir: ./outputs/npu-qwen2-ddp
+save_steps: 20
+save_strategy: steps
+save_total_limit: 1
+logging_steps: 1
+report_to: none
+seed: 42
+dataloader_pin_memory: false

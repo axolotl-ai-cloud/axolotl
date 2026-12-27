@@ -1,0 +1,73 @@
+name: npu-plugin
+on:
+  push:
+    branches:
+      - "main"
+    paths:
+      - "packages/axolotl-npu/**"
+      - "tests/integrations/axolotl_npu/**"
+      - "examples/npu/**"
+      - "docs/npu.qmd"
+      - "docs/support-matrix.qmd"
+      - "docs/installation.qmd"
+      - "_quarto.yml"
+      - "src/axolotl/**"
+      - "pyproject.toml"
+      - "README.md"
+      - ".github/workflows/npu-plugin.yml"
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "packages/axolotl-npu/**"
+      - "tests/integrations/axolotl_npu/**"
+      - "examples/npu/**"
+      - "docs/npu.qmd"
+      - "docs/support-matrix.qmd"
+      - "docs/installation.qmd"
+      - "_quarto.yml"
+      - "src/axolotl/**"
+      - "pyproject.toml"
+      - "README.md"
+      - ".github/workflows/npu-plugin.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: npu-plugin CPU unit tests
+    runs-on: ubuntu-latest
+    if: ${{ !github.event.pull_request.draft }}
+    timeout-minutes: 45
+    env:
+      AXOLOTL_DO_NOT_TRACK: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false
+      - name: Install CPU torch and axolotl
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python torch==2.14.0 \
+            --index-url https://download.pytorch.org/whl/cpu
+          uv pip freeze --python .venv/bin/python | grep -E "^torch==" > /tmp/torch-pin.txt
+          uv pip install --python .venv/bin/python -e . --override /tmp/torch-pin.txt
+          uv pip install --python .venv/bin/python pytest==8.3.2 pytest-xdist==3.6.1
+          uv build --python .venv/bin/python packages/axolotl-npu --wheel --out-dir dist
+          uv pip install --python .venv/bin/python dist/axolotl_npu-*.whl
+      - name: Run axolotl-npu unit tests
+        run: |
+          .venv/bin/python -m pytest tests/integrations/axolotl_npu \
+            --confcutdir=tests/integrations/axolotl_npu -v -p no:cacheprovider
