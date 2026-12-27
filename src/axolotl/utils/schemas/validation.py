@@ -94,6 +94,37 @@ _LORA_KERNEL_FLAGS = (
     "lora_embedding_kernel",
 )
 
+_VALIDATED_ASCEND_NPU_DEVICES = ("Ascend910B3",)
+
+
+def _is_validated_ascend_npu() -> bool:
+    """Return True when every visible NPU is a validated Ascend 910B3 device.
+
+    A host with an available CUDA device is not treated as a validated NPU
+    host even when ``torch_npu`` is installed, so the upstream NPU rejection
+    remains in effect there.
+    """
+    try:
+        import torch
+
+        cuda = getattr(torch, "cuda", None)
+        cuda_is_available = getattr(cuda, "is_available", None)
+        if callable(cuda_is_available) and cuda_is_available():
+            return False
+        npu = getattr(torch, "npu", None)
+        if npu is None or not npu.is_available():
+            return False
+        device_count = int(npu.device_count())
+        if device_count <= 0:
+            return False
+        return all(
+            str(npu.get_device_name(index)).strip() in _VALIDATED_ASCEND_NPU_DEVICES
+            for index in range(device_count)
+        )
+    except Exception as exc:
+        LOG.debug("Could not determine validated Ascend NPU devices: %s", exc)
+        return False
+
 
 def _float32_with_autocast(get: Callable[[str], Any]) -> bool:
     return bool(get("float32")) and (get("bf16") is True or get("fp16") is True)
@@ -2016,9 +2047,10 @@ class SystemValidationMixin:
             }
             attn_impl = data.get("attn_implementation")
             if attn_impl and attn_impl in unsupported_npu_impls:
-                raise NotImplementedError(
-                    f"attn_implementation={attn_impl!r} is currently not supported on Ascend NPU."
-                )
+                if not (attn_impl == "sdpa" and _is_validated_ascend_npu()):
+                    raise NotImplementedError(
+                        f"attn_implementation={attn_impl!r} is currently not supported on Ascend NPU."
+                    )
             # Legacy flags still present at this point (normalizer strips them later).
             attn_list = ["flash_attention", "sdp_attention"]
             for attn in attn_list:
