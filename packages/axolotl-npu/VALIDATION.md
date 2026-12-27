@@ -111,7 +111,7 @@ packages/axolotl-npu/scripts/run_local_tests.sh \
 
 The script asserts the installed non-editable wheel state, the
 `axolotl.plugins` entry point, and that every installed `axolotl_npu` `.py`
-file matches the repository source. The plugin CPU suite passes with 706 tests,
+file matches the repository source. The plugin CPU suite passes with 707 tests,
 and the upstream validation tests (`test_npu_config`, `test_config_validators`,
 `test_flash_attn_availability`) pass with 181 tests. Static checks pass through
 the repository pre-commit hooks (`ruff`, `ruff-format`, `mypy`, `bandit`, and

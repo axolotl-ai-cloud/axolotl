@@ -1494,6 +1494,72 @@ def test_lora_embedding_npu_backward_helper_matches_reference():
     torch.testing.assert_close(d_B, expected_B, atol=1e-5, rtol=1e-5)
 
 
+def test_lora_embedding_npu_backward_dora_helper_matches_reference():
+    torch.manual_seed(2)
+    vocab, hidden, rank = 12, 6, 3
+    A = torch.randn(rank, vocab)
+    B = torch.randn(hidden, rank)
+    W = torch.randn(vocab, hidden)
+    magnitude = torch.rand(hidden) + 0.5
+    x = torch.tensor([[0, 1, 1, 2], [3, 4, 0, 4]])
+    padding_idx = 0
+    scale_grad_by_freq = True
+    s = 0.7
+
+    weight_norm = torch.linalg.norm(W + s * (B @ A).t(), dim=0).detach()
+    mag_scale = magnitude / weight_norm
+    after_A = torch.nn.functional.embedding(
+        x,
+        A.t(),
+        padding_idx=padding_idx,
+        scale_grad_by_freq=scale_grad_by_freq,
+    )
+    pre_scaled = torch.nn.functional.embedding(
+        x,
+        W,
+        padding_idx=padding_idx,
+        scale_grad_by_freq=scale_grad_by_freq,
+    ) + s * (after_A @ B.t())
+    out = mag_scale.unsqueeze(0) * pre_scaled
+    grad_output = torch.randn_like(out)
+
+    ctx = SimpleNamespace(
+        s=s,
+        has_dora=True,
+        has_lora=True,
+        padding_idx=padding_idx,
+        scale_grad_by_freq=scale_grad_by_freq,
+        saved_tensors=(x, A, B, after_A, magnitude, mag_scale, pre_scaled),
+    )
+    result = npu_patches._lora_embedding_backward_npu(ctx, grad_output)
+    d_A, d_B, d_mag = result[2], result[3], result[5]
+
+    A_ref = A.clone().requires_grad_()
+    B_ref = B.clone().requires_grad_()
+    mag_ref = magnitude.clone().requires_grad_()
+    weight_norm_ref = torch.linalg.norm(W + s * (B_ref @ A_ref).t(), dim=0).detach()
+    mag_scale_ref = mag_ref / weight_norm_ref
+    after_A_ref = torch.nn.functional.embedding(
+        x,
+        A_ref.t(),
+        padding_idx=padding_idx,
+        scale_grad_by_freq=scale_grad_by_freq,
+    )
+    pre_scaled_ref = torch.nn.functional.embedding(
+        x,
+        W,
+        padding_idx=padding_idx,
+        scale_grad_by_freq=scale_grad_by_freq,
+    ) + s * (after_A_ref @ B_ref.t())
+    ref = mag_scale_ref.unsqueeze(0) * pre_scaled_ref
+    expected_A, expected_B, expected_mag = torch.autograd.grad(
+        ref, (A_ref, B_ref, mag_ref), grad_output
+    )
+    torch.testing.assert_close(d_A, expected_A, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(d_B, expected_B, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(d_mag, expected_mag, atol=1e-5, rtol=1e-5)
+
+
 # ---------------------------------------------------------------------------
 # Patch robustness: locking, ownership, rollback failures, fail-closed optionals
 # ---------------------------------------------------------------------------
