@@ -1552,6 +1552,16 @@ def _key_has_lora(key, shape, lora_state, weight_renamings, param_wrapper_map=No
     return False
 
 
+def _merge_device(device) -> Union[str, torch.device]:
+    """``device`` if it is an available CUDA or XPU device, else the CPU."""
+    kind = torch.device(device).type
+    if (kind == "cuda" and torch.cuda.is_available()) or (
+        kind == "xpu" and torch.xpu.is_available()
+    ):
+        return device
+    return "cpu"
+
+
 def _dequantize_quantized_shard(
     shard_tensors: Dict[str, torch.Tensor],
     device: str,
@@ -1579,7 +1589,7 @@ def _dequantize_quantized_shard(
 
     bitsandbytes 4-bit weights (detected by their serialized quant-state components) are ALWAYS
     dequantized, whatever ``dequant_all`` says: the merged checkpoint is bf16."""
-    dev = device if (device != "cpu" and torch.cuda.is_available()) else "cpu"
+    dev = _merge_device(device)
     e8m0 = getattr(torch, "float8_e8m0fnu", None)
     out: Dict[str, torch.Tensor] = dict(shard_tensors)
     drop: set = set()
@@ -1833,7 +1843,7 @@ class _Nvfp4ExpertMergeWriter:
         self.num_experts = expected_num_experts
         self.dequant = dequant
         self.scale_mode = scale_mode
-        self._dev = device if (device != "cpu" and torch.cuda.is_available()) else "cpu"
+        self._dev = _merge_device(device)
         # prefix -> proj -> expert_idx -> {leaf: tensor}
         self.pending: Dict[str, Dict[str, Dict[int, Dict[str, torch.Tensor]]]] = {}
         self._prefix_lora: Dict[str, bool] = {}
