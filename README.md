@@ -116,7 +116,7 @@ Features:
 **Requirements**:
 
 - NVIDIA GPU (Ampere or newer for `bf16` and Flash Attention) or AMD GPU
-- Python >=3.12 (3.12 recommended)
+- Python >=3.14
 - PyTorch ≥2.14.0 (2.14.1 recommended)
 
 ### Google Colab
@@ -133,7 +133,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 export UV_TORCH_BACKEND=cu130
 
 # create a new virtual environment
-uv venv --python 3.12
+uv venv --python 3.14
 source .venv/bin/activate
 
 uv pip install torch==2.14.1 torchvision

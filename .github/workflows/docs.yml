@@ -48,7 +48,7 @@ jobs:
               .github/workflows/docs.yml
         - name: Install docs dependencies
           run: |
-            uv pip install --system 'torch>=2.13.0,<2.16.0' --index-url https://download.pytorch.org/whl/cpu
+            uv pip install --system 'torch>=2.14.0,<2.17.0' --index-url https://download.pytorch.org/whl/cpu
             uv pip install --system -r docs/requirements.txt
         - name: Build autodoc
           run: quartodoc build

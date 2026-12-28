@@ -33,7 +33,7 @@ jobs:
             // one: [skip ci] or path-filtered pushes, cancelled runs and evicted caches all leave gaps.
             // A failed lookup refreshes anyway.
             // The cells of testmon-cpu.yml's matrix on main:
-            const cells = ['py3.14.9-torch2.14.1', 'py3.12.16-torch2.13.0', 'py3.14.9-torch2.15.0'];
+            const cells = ['py3.14.9-torch2.14.1', 'py3.14.9-torch2.15.0', 'py3.14.9-torch2.16.0'];
             try {
               const caches = await github.paginate(github.rest.actions.getActionsCacheList, {
                 ...context.repo,

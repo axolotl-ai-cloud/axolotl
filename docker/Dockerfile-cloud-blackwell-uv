@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Blackwell (sm_100) kernel stack on top of the cloud image: DeepEP for expert parallelism,
 # flash-attn-4 and the quack / cutlass DSL kernels behind SonicMoE. linux/amd64 only.
-ARG BASE_TAG=main-py3.12-cu130-2.14.1
+ARG BASE_TAG=main-py3.14-cu130-2.14.1
 FROM axolotlai/axolotl-cloud-uv:$BASE_TAG
 
 ARG DEEP_EP_REF=v1.2.1

@@ -268,7 +268,7 @@ Removing and reapplying the label requests another full run. The label handler m
 be on the default branch before label-triggered reruns are available.
 
 The general CPU, single-GPU, GPU-kernel and multi-GPU matrices use Python/Torch
-3.12/2.13.0, 3.14/2.14.1 and 3.14/2.15.0 in both PR and scheduled runs.
+3.14/2.14.1, 3.14/2.15.0 and 3.14/2.16.0 in both PR and scheduled runs.
 Nightly HF dependencies use separate testmon baselines from pinned dependencies.
 Slow CPU/GPU and hardware-specific NF4/NVFP4 suites retain their narrower
 3.14/2.14.1 environment across PR, scheduled and manual runs.
@@ -425,7 +425,7 @@ The label handler uses `pull_request_target` with trusted inline code only and m
 
 Outside of PRs, the `docker-e2e-tests` suite runs on merges to `main`, and the multi-GPU suite runs on its semi-weekly schedule or manual dispatch.
 
-The regular single-GPU Docker jobs select against each environment's pinned Modal baseline on PRs and main pushes. Python 3.14 / PyTorch 2.14.1 runs first; on success, Python 3.12 / PyTorch 2.13.0 and Python 3.14 / PyTorch 2.15.0 run once each, alongside the kernel and Blackwell jobs. To run all three regular suites with Codecov, apply `run-tests-full` to a GPU-enabled PR or manually dispatch the Docker e2e workflow. Use **Refresh testmon baselines** on main to rebuild selection data.
+The regular single-GPU Docker jobs select against each environment's pinned Modal baseline on PRs and main pushes. Python 3.14 / PyTorch 2.14.1 runs first; on success, Python 3.14 / PyTorch 2.15.0 and Python 3.14 / PyTorch 2.16.0 run once each, alongside the kernel and Blackwell jobs. To run all three regular suites with Codecov, apply `run-tests-full` to a GPU-enabled PR or manually dispatch the Docker e2e workflow. Use **Refresh testmon baselines** on main to rebuild selection data.
 
 ##### Slow GPU Tests
 

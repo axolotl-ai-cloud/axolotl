@@ -19,9 +19,9 @@ aliases where they exist. Tags follow the same format for both names.
 
 ## Supported variants
 
-Current Axolotl runtime images target Python 3.12 on CUDA 13.0 with PyTorch
-2.13.0 and 2.14.0+. The floating `main-latest` tags point at the Python 3.12 /
-CUDA 13.0 / PyTorch 2.13.0 build. Bare release tags, such as `0.16.1`, point
+Current Axolotl runtime images target Python 3.14 on CUDA 13.0 and 13.2 with
+PyTorch 2.14.1, 2.15.0 and 2.16.0. The floating `main-latest` tags point at the Python 3.14 /
+CUDA 13.0 / PyTorch 2.14.1 build. Bare release tags, such as `0.16.1`, point
 at the same latest matrix entry for that release.
 
 Base images may include additional uv-based tags for build compatibility, and
@@ -50,8 +50,8 @@ main-base-py{python_version}-cu{cuda_version}-{pytorch_version}
 
 Tags examples:
 
-- `main-base-py3.12-cu130-2.13.0`
-- `main-base-py3.12-cu130-2.14.0`
+- `main-base-py3.14-cu130-2.14.1`
+- `main-base-py3.14-cu132-2.16.0`
 
 ## Main
 
@@ -92,10 +92,10 @@ There may be some extra tags appended to the image, like `-vllm` which installs 
 
 Tags examples:
 
-- `main-py3.12-cu130-2.13.0`
-- `main-py3.12-cu130-2.14.0`
+- `main-py3.14-cu130-2.14.1`
+- `main-py3.14-cu132-2.16.0`
 - `main-latest`
-- `main-20260924-py3.12-cu130-2.13.0`
+- `main-20260924-py3.14-cu130-2.14.1`
 - `0.18.0`
 - `0.18.0-py3.12-cu130-2.13.0`
 - `0.18.0-latest`
@@ -152,7 +152,7 @@ for example the [Beam B200 configs](https://github.com/axolotl-ai-cloud/axolotl/
 - `flash-attn-4` (`attn_implementation: flash_attention_4`)
 - `quack-kernels` and the `nvidia-cutlass-dsl` CUDA 13 runtime behind SonicMoE (`use_sonicmoe: true`)
 
-It is built for `linux/amd64` only, from the Python 3.12 / CUDA 13.0 / PyTorch 2.14.1 cloud image.
+It is built for `linux/amd64` only, from the Python 3.14 / CUDA 13.0 / PyTorch 2.14.1 cloud image.
 
 #### Image
 
@@ -160,8 +160,8 @@ It is built for `linux/amd64` only, from the Python 3.12 / CUDA 13.0 / PyTorch 2
 axolotlai/axolotl-cloud:{tag}-blackwell
 ```
 
-Tags: `main-py3.12-cu130-2.14.1-blackwell` on push to main and
-`{version}-py3.12-cu130-2.14.1-blackwell` for a tagged release. There are no `-latest` or nightly tags.
+Tags: `main-py3.14-cu130-2.14.1-blackwell` on push to main and
+`{version}-py3.14-cu130-2.14.1-blackwell` for a tagged release. There are no `-latest` or nightly tags.
 
 ## Cloud-no-tmux
 

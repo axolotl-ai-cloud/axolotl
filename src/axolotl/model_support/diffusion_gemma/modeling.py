@@ -188,9 +188,12 @@ def _sac_checkpoint_kwargs(gradient_checkpointing_kwargs: dict | None) -> dict:
         )
     kwargs["use_reentrant"] = False
     if kwargs.get("context_fn") is None:
-        from axolotl.monkeypatch.selective_checkpointing import build_sac_context_fn
+        from axolotl.monkeypatch.selective_checkpointing import (
+            build_sac_context_fn,
+            sac_checkpoint_kwargs,
+        )
 
-        kwargs["context_fn"] = build_sac_context_fn(save=[])
+        kwargs.update(sac_checkpoint_kwargs(build_sac_context_fn(save=[])))
     return kwargs
 
 

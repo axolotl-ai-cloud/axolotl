@@ -362,10 +362,6 @@ jobs:
       matrix:
         include:
           - cuda: 130
-            python_version: "3.12"
-            pytorch: 2.13.0
-            axolotl_extras:
-          - cuda: 130
             python_version: "3.14"
             pytorch: 2.14.1
             axolotl_extras:
@@ -376,6 +372,10 @@ jobs:
           - cuda: 132
             python_version: "3.14"
             pytorch: 2.15.0
+            axolotl_extras:
+          - cuda: 132
+            python_version: "3.14"
+            pytorch: 2.16.0
             axolotl_extras:
     steps:
       - name: Checkout
