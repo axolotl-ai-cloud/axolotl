@@ -186,6 +186,10 @@ workflow runs the lane on a self-hosted runner labelled `xpu`, on manual dispatc
 `run-xpu-tests` label to a PR. A fork with its own `xpu` runner can enable the workflow by setting the repository
 variable `XPU_CI` to `true`.
 
+The XPU lane loads a pinned build of the `kernels-community/flash-attn2` hub kernel (`FLASH_ATTN2_REVISION` in
+`cicd/xpu_pin_kernels.sh`), so a new hub build can't change CI results unnoticed. Bump it deliberately, after checking
+the new build on an Intel GPU.
+
 ## How to Contribute
 
 ### Reporting Bugs

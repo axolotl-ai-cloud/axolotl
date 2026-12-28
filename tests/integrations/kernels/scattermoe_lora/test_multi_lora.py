@@ -20,9 +20,6 @@ from tests.accelerator import DEVICE_TYPE, gpu_available
 
 pytestmark = [
     pytest.mark.skipif(not gpu_available(), reason="GPU required"),
-    pytest.mark.skip_xpu(
-        reason="the scattermoe Triton launch enters torch.cuda.device(), which rejects xpu devices"
-    ),
 ]
 
 
