@@ -1,0 +1,79 @@
+---
+title: Intel GPUs (XPU)
+description: Installing and running Axolotl on Intel GPUs
+---
+
+Axolotl runs on Intel GPUs through the XPU build of PyTorch. It is tested on Intel Arc Pro B60 and B70 GPUs
+on Linux with the `xe` driver.
+
+## Install {#sec-intel-install}
+
+Install the GPU driver and the Level Zero runtime for your distribution first, following
+[Intel's client GPU installation guide](https://dgpu-docs.intel.com/driver/client/overview.html).
+
+Then create a venv. With `UV_TORCH_BACKEND=xpu`, uv takes PyTorch from the PyTorch XPU wheel index (the one
+[PyTorch's install selector](https://pytorch.org/get-started/locally/) gives for Linux, Pip and XPU), in a version that
+Axolotl supports (see [Requirements](installation.qmd#sec-requirements)):
+
+```{.bash}
+export UV_TORCH_BACKEND=xpu
+uv venv
+source .venv/bin/activate
+```
+
+Some of Axolotl's dependencies are CUDA-only. Leave them out with an overrides file and install Axolotl together with
+PyTorch:
+
+```{.bash}
+cat > xpu-overrides.txt <<'EOF'
+triton ; python_version < "0"
+pytorch-triton ; python_version < "0"
+xformers ; python_version < "0"
+nvidia-ml-py ; python_version < "0"
+EOF
+uv pip install --overrides xpu-overrides.txt axolotl torch torchvision
+# optional: DeepSpeed, built against the installed PyTorch
+uv pip install --no-build-isolation-package deepspeed --overrides xpu-overrides.txt "axolotl[deepspeed]"
+```
+
+Keep `UV_TORCH_BACKEND=xpu` set for later `uv pip install` commands, so they cannot replace the XPU build of PyTorch
+with the CUDA wheel from PyPI. Triton comes from the XPU PyTorch wheel's own dependency, `triton-xpu`. From a clone of
+the repository, use `cicd/xpu-overrides.txt` and `uv pip install --overrides cicd/xpu-overrides.txt -e . torch torchvision`
+instead.
+
+Check that PyTorch sees the GPUs:
+
+```{.bash}
+python -c "import torch; print(torch.xpu.device_count(), torch.xpu.get_device_name(0))"
+```
+
+## Multi-GPU training {#sec-intel-multi-gpu}
+
+Before `axolotl train` with more than one GPU, set:
+
+```{.bash}
+# oneCCL collectives crash on memory from expandable segments, and the axolotl CLI
+# turns them on unless both variables are set
+export PYTORCH_ALLOC_CONF=expandable_segments:False
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False
+# oneCCL loads its libraries by name from the venv
+export LD_LIBRARY_PATH="$VIRTUAL_ENV/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
+Without the allocator settings, DDP, FSDP2 and DeepSpeed runs segfault in the first collective. Without
+`LD_LIBRARY_PATH`, the process group fails to start with "oneCCL could not be initialized". The process group
+uses the `xccl` backend; the rest of [Multi-GPU](multi-gpu.qmd) applies unchanged.
+
+## Current support {#sec-intel-support}
+
+Tested on Intel GPUs:
+
+- Full fine-tuning and LoRA, including Axolotl's LoRA kernels
+- Sample packing
+- DPO, reward models and process reward models
+- DDP, FSDP2, and DeepSpeed ZeRO-1 and ZeRO-3
+- MoE expert quantization, ScatterMoE and expert parallelism
+- Activation offloading and QAT
+
+To run the test suite on an Intel GPU, see
+[CONTRIBUTING](https://github.com/axolotl-ai-cloud/axolotl/blob/main/.github/CONTRIBUTING.md#running-gpu-tests-on-intel-gpus-xpu).
