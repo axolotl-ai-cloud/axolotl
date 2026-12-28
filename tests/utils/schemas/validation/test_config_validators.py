@@ -1021,3 +1021,20 @@ class TestCheckpointSaveRetry:
         cfg = min_base_cfg | {"checkpoint_save_retry": {"wait_seconds": -1}}
         with pytest.raises(ValueError):
             validate_config(cfg)
+
+
+def test_hub_kernel_pins_validate_names_and_refs(min_base_cfg):
+    cfg = (
+        DictDefault(
+            hub_kernel_pins={
+                "sonic-moe": "me/sonic-moe@fix",
+                "deep-gemm": {"repo_id": "me/deep-gemm", "version": 3},
+            }
+        )
+        | min_base_cfg
+    )
+    assert validate_config(cfg).hub_kernel_pins["sonic-moe"] == "me/sonic-moe@fix"
+
+    for pins in ({"flash-attn2": "me/fa2@v9"}, {"deep-gemm": "me/deep-gemm"}):
+        with pytest.raises(ValueError, match="hub_kernel_pins"):
+            validate_config(DictDefault(hub_kernel_pins=pins) | min_base_cfg)

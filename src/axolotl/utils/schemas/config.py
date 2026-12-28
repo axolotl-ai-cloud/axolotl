@@ -936,6 +936,19 @@ class AxolotlInputConfig(
         },
     )
 
+    hub_kernel_pins: dict[str, str | dict[str, Any]] | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": (
+                "Replace the Hub repo and ref of a kernel Axolotl loads itself. Keys: "
+                "sonic-moe, deep-gemm, causal-conv1d, mamba-ssm, tree-attention-fallback. "
+                "Values: 'org/name@ref', or a mapping of repo_id with version or revision. "
+                "Takes precedence over pins from the axolotl.hub_kernel_pins entry-point "
+                "group. Attention kernels are chosen with attn_implementation."
+            )
+        },
+    )
+
     gemma4_hybrid_attn_impl: bool | None = Field(
         default=None,
         json_schema_extra={
@@ -1770,6 +1783,14 @@ class AxolotlInputConfig(
                 f"large_head_attention must be one of {sorted(valid)}, got {value!r}"
             )
         return str(value).lower()
+
+    @field_validator("hub_kernel_pins")
+    @classmethod
+    def validate_hub_kernel_pins(cls, value):
+        from axolotl.utils.hub_kernels import parse_pins
+
+        parse_pins(value, "hub_kernel_pins")
+        return value
 
     @field_validator("attn_implementation", mode="before")
     @classmethod

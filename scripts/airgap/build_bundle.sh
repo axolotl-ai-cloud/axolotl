@@ -17,7 +17,15 @@
 #   TARGET_ARCH     x86_64 | aarch64              (uname -m of this host)
 #   TORCH_BACKEND   uv torch backend              (cu130)
 #   CONFIG          training config to bundle     ($BUNDLE/axolotl/examples/llama-3/lora-1b.yml)
-#   KERNELS         space separated: fa2 fa3 fa4  (fa2)
+#   KERNELS         space separated Hub kernels   (auto)
+#                   auto: what CONFIG loads; all: every kernel Axolotl can load;
+#                   none; fa2 fa3 fa4; or org/name[@ref]. Combine freely.
+#   TARGET_GPU      smNN, a compute capability, or ampere|ada|hopper|blackwell|blackwell-rtx (unset: any)
+#                   picks GPU-specific kernels and drops builds the GPU cannot run
+#   TARGET_WORLD_SIZE  training ranks on the target (the config's world_size, else 1)
+#   KERNEL_PLAN_STRICT 1 fails the plan when the base model's kernel facts are incomplete (0)
+#   CONSTRAINTS     pip constraints file for the resolve, e.g. to hold a kernel's
+#                   Python dependencies at known versions (none)
 #   EXTRAS          comma separated pyproject extras   (fla,ringmaster,ray,deepspeed; aarch64: ringmaster,ray)
 #                   deepspeed is sdist-only and is built here with DS_BUILD_OPS=0
 #   PREPROCESS      1 tokenizes the dataset on staging (1)
@@ -31,7 +39,11 @@ PY_VERSION=${PY_VERSION:-3.14.4}
 PBS_RELEASE=${PBS_RELEASE:-20260414}
 TARGET_ARCH=${TARGET_ARCH:-$(uname -m)}
 TORCH_BACKEND=${TORCH_BACKEND:-cu130}
-KERNELS=${KERNELS:-fa2}
+KERNELS=${KERNELS:-auto}
+TARGET_GPU=${TARGET_GPU:-}
+TARGET_WORLD_SIZE=${TARGET_WORLD_SIZE:-}
+KERNEL_PLAN_STRICT=${KERNEL_PLAN_STRICT:-0}
+CONSTRAINTS=${CONSTRAINTS:-}
 if [ "${TARGET_ARCH:-$(uname -m)}" = aarch64 ]; then EXTRAS=${EXTRAS-ringmaster,ray}; else EXTRAS=${EXTRAS-fla,ringmaster,ray,deepspeed}; fi
 PREPROCESS=${PREPROCESS:-1}
 SPLIT_SIZE=${SPLIT_SIZE:-}
@@ -56,9 +68,14 @@ step_prepare() {
   need git; need curl; need uv; need tar; need sha256sum
   case $TARGET_ARCH in x86_64|aarch64) ;; *) die "TARGET_ARCH must be x86_64 or aarch64";; esac
   UV_VERSION=${UV_VERSION:-$(uv --version | awk '{print $2}')}
-  log "bundle=$BUNDLE target=$TARGET_ARCH uv=$UV_VERSION python=$PY_VERSION+$PBS_RELEASE torch=$TORCH_BACKEND kernels=$KERNELS"
+  log "bundle=$BUNDLE target=$TARGET_ARCH uv=$UV_VERSION python=$PY_VERSION+$PBS_RELEASE torch=$TORCH_BACKEND kernels=$KERNELS gpu=${TARGET_GPU:-any}"
   mkdir -p "$BUNDLE"/{uv,python-mirror,wheelhouse,hf}
   [ "$(uv --version | awk '{print $2}')" = "$UV_VERSION" ] || die "uv on PATH is not $UV_VERSION; install it with: curl -LsSf https://astral.sh/uv/$UV_VERSION/install.sh | sh"
+}
+
+require_planner() {
+  [ -f "$BUNDLE/axolotl/scripts/airgap/kernel_plan.py" ] \
+    || die "AXOLOTL_REF=$AXOLOTL_REF has no scripts/airgap/kernel_plan.py; use a ref that contains it"
 }
 
 step_clone() {
@@ -69,6 +86,7 @@ step_clone() {
   git -C "$BUNDLE/axolotl" fetch --tags origin
   git -C "$BUNDLE/axolotl" checkout --quiet "$AXOLOTL_REF"
   git -C "$BUNDLE/axolotl" rev-parse HEAD
+  require_planner
   CONFIG=${CONFIG:-$BUNDLE/axolotl/examples/llama-3/lora-1b.yml}
   [ -f "$CONFIG" ] || die "CONFIG not found: $CONFIG"
 }
@@ -95,9 +113,11 @@ step_resolve() {
   local extra=() e
   for e in ${EXTRAS//,/ }; do extra+=(--extra "$e"); done
   local inputs=(pyproject.toml)
-  if [[ " $KERNELS " == *" fa4 "* ]]; then
-    printf '%s\n' 'nvidia-cutlass-dsl[cu13]' apache-tvm-ffi einops > "$BUNDLE/kernel-deps.in"
-    inputs+=("$BUNDLE/kernel-deps.in")
+  # written by the kernel_plan step, which then resolves again
+  [ ! -s "$BUNDLE/kernel-deps.in" ] || inputs+=("$BUNDLE/kernel-deps.in")
+  if [ -n "$CONSTRAINTS" ]; then
+    [ -f "$CONSTRAINTS" ] || die "CONSTRAINTS not found: $CONSTRAINTS"
+    extra+=(--constraint "$(cd "$(dirname "$CONSTRAINTS")" && pwd)/$(basename "$CONSTRAINTS")")
   fi
   (cd "$BUNDLE/axolotl" && uv pip compile "${inputs[@]}" "${extra[@]}" \
       --python-version "$PY_MINOR" \
@@ -108,8 +128,7 @@ step_resolve() {
   grep -v -E -i "$NOWHEEL_RE" "$BUNDLE/requirements.target.txt" > "$BUNDLE/requirements.binary.txt"
 }
 
-step_wheels() {
-  log "download binary wheels"
+download_wheels() {
   local plat=() v
   for v in $(seq 28 -1 5); do plat+=(--platform "manylinux_2_${v}_$TARGET_ARCH"); done
   plat+=(--platform "manylinux2014_$TARGET_ARCH" --platform "manylinux2010_$TARGET_ARCH" --platform "manylinux1_$TARGET_ARCH")
@@ -117,7 +136,12 @@ step_wheels() {
     --python-version "$PY_MINOR" --implementation cp \
     --abi "$PY_TAG" --abi abi3 --abi none \
     --extra-index-url "https://download.pytorch.org/whl/$TORCH_BACKEND" \
-    -r "$BUNDLE/requirements.binary.txt" -d "$BUNDLE/wheelhouse"
+    -r "$1" -d "$BUNDLE/wheelhouse"
+}
+
+step_wheels() {
+  log "download binary wheels"
+  download_wheels "$BUNDLE/requirements.binary.txt"
 
   log "build pure-python wheels"
   local pins
@@ -159,8 +183,83 @@ step_staging_env() {
     uv pip install --python "$STAGING_VENV/bin/python" --offline --no-index --no-build --no-deps "$whl"
   else
     uv venv --clear --python 3.12 "$STAGING_VENV"
-    uv pip install --python "$STAGING_VENV/bin/python" --torch-backend "$TORCH_BACKEND" "$whl"
+    # the plan records these versions and the target checks them, so hold them at the pins
+    planner_pins "$BUNDLE/requirements.target.txt" | grep -v -i '^torch==' > "$STAGING_VENV/.planner-constraints"
+    uv pip install --python "$STAGING_VENV/bin/python" --torch-backend "$TORCH_BACKEND" \
+      --constraint "$STAGING_VENV/.planner-constraints" "$whl"
   fi
+  # written last: the pins this environment was completely built from
+  planner_pins "$BUNDLE/requirements.target.txt" > "$STAGING_VENV/.planner-pins"
+}
+
+write_config() {
+  grep -v '^dataset_prepared_path:' "$CONFIG" > "$BUNDLE/config.yaml"
+  echo 'dataset_prepared_path: /opt/axolotl/bundle/prepared' >> "$BUNDLE/config.yaml"
+}
+
+run_kernel_plan() {
+  local args=()
+  [ -z "$TARGET_GPU" ] || args+=(--gpu "$TARGET_GPU")
+  [ -z "$TARGET_WORLD_SIZE" ] || args+=(--world-size "$TARGET_WORLD_SIZE")
+  [ "$KERNEL_PLAN_STRICT" != 1 ] || args+=(--strict)
+  "$STAGING_VENV/bin/python" "$BUNDLE/axolotl/scripts/airgap/kernel_plan.py" plan \
+    --config "$BUNDLE/config.yaml" --kernels "$KERNELS" --arch "$TARGET_ARCH" \
+    --torch-backend "$TORCH_BACKEND" --python-version "$PY_MINOR" \
+    --requirements "$BUNDLE/requirements.target.txt" ${args[@]+"${args[@]}"} \
+    --out "$BUNDLE/kernels.plan.json" --deps-out "$BUNDLE/kernel-deps.in"
+}
+
+# The pins the planner reads its kernel tables and variant rules from.
+planner_pins() {
+  grep -E -i '^(torch|transformers|trl|kernels|huggingface[-_]hub|apache[-_]tvm[-_]ffi)==' "$1" | sort
+}
+
+# The kernel dependencies and pins a plan was made with.
+kernel_plan_state() {
+  cat "$BUNDLE/kernel-deps.in"
+  sha256sum < "$BUNDLE/requirements.target.txt"
+  [ -z "$CONSTRAINTS" ] || sha256sum < "$CONSTRAINTS"
+}
+
+step_kernel_plan() {
+  log "plan Hub kernels ($KERNELS) for ${TARGET_GPU:-any GPU}"
+  [ -f "$STAGING_VENV/.planner-pins" ] || die "run the staging_env step first"
+  require_planner
+  # plan from the config that ships, so its hash in the plan matches on the target
+  write_config
+  local before="$BUNDLE/requirements.before-kernels.txt" round settled
+  # A kernel's Python dependencies change the pins, and the pins (torch, tvm-ffi,
+  # the libraries holding the kernel tables) decide the plan. Repeat until a plan
+  # is made from pins and a staging environment that already hold its dependencies.
+  for round in 1 2 3 4; do
+    run_kernel_plan
+    # Written only once the wheels are in and the staging environment is in sync, so
+    # a run that died part way is not mistaken for a finished one.
+    local applied="$STAGING_VENV/.kernel-deps.applied"
+    if [ -f "$applied" ] && [ "$(kernel_plan_state)" = "$(cat "$applied")" ]; then
+      return 0
+    fi
+    settled=1
+    log "resolve with the plan's kernel dependencies (round $round)"
+    cat "$BUNDLE/kernel-deps.in"
+    cp "$BUNDLE/requirements.target.txt" "$before"
+    # also with no dependencies, so ones an earlier plan added leave the pins
+    step_resolve
+    cmp -s "$before" "$BUNDLE/requirements.target.txt" || settled=0
+    rm -f "$before"
+    if [ -s "$BUNDLE/kernel-deps.in" ] || [ "$settled" = 0 ]; then
+      # every pin, not the difference: an earlier attempt may have stopped mid-download
+      download_wheels "$BUNDLE/requirements.binary.txt"
+    fi
+    if ! cmp -s <(planner_pins "$BUNDLE/requirements.target.txt") "$STAGING_VENV/.planner-pins" 2>/dev/null; then
+      log "planner inputs changed; rebuilding the staging environment"
+      step_staging_env
+      settled=0
+    fi
+    kernel_plan_state > "$STAGING_VENV/.kernel-deps.applied"
+    [ "$settled" = 0 ] || return 0
+  done
+  die "the kernel plan and its Python dependencies did not settle after $round rounds"
 }
 
 step_hf_cache() {
@@ -173,26 +272,34 @@ step_hf_cache() {
   "$hf" download "$model" --exclude 'original/*'
   local d; for d in $datasets; do "$hf" download "$d" --repo-type dataset; done
 
-  local k
-  for k in $KERNELS; do
-    case $k in
-      fa2) "$hf" download kernels-community/flash-attn2 --repo-type kernel --revision v3 \
-             --include "build/torch-stable-abi210-${TORCH_BACKEND}-${TARGET_ARCH}-linux/*" ;;
-      fa3) [ "$TARGET_ARCH" = x86_64 ] || die "flash-attn3 has no $TORCH_BACKEND build for $TARGET_ARCH"
-           "$hf" download kernels-community/flash-attn3 --repo-type kernel --revision v1 \
-             --include "build/torch-stable-abi29-${TORCH_BACKEND}-x86_64-linux/*" ;;
-      fa4) "$hf" download kernels-community/flash-attn4 --repo-type kernel --revision v0 \
-             --include 'build/torch-cuda/*' ;;
-      *) die "unknown kernel '$k' (fa2 fa3 fa4)";;
-    esac
-  done
+  [ -f "$BUNDLE/kernels.plan.json" ] || die "run the kernel_plan step first"
+  write_config
+  local repo ref commit include refs rows
+  # a substitution, not a process substitution, so a truncated plan stops the step
+  rows=$("$STAGING_VENV/bin/python" -c 'import hashlib, json, sys
+plan = json.load(open(sys.argv[1]))
+if plan["errors"]:
+    sys.exit("kernels.plan.json holds required kernels that could not be planned; rerun the kernel_plan step")
+if plan["config_sha256"] != hashlib.sha256(open(sys.argv[2], "rb").read()).hexdigest():
+    sys.exit("kernels.plan.json was made for a different config; rerun the kernel_plan step")
+for k in plan["kernels"]:
+    print(k["repo_id"], k["ref"], k["commit"], k["include"], sep="\t")' "$BUNDLE/kernels.plan.json" "$BUNDLE/config.yaml")
+  [ -z "$rows" ] || while IFS=$'\t' read -r repo ref commit include; do
+    # the planned commit, not wherever the branch points by now
+    "$hf" download "$repo" --repo-type kernel --revision "$commit" --include "$include"
+    # offline, kernels maps a version or branch to a commit through refs/<ref>
+    if [ "$ref" != "$commit" ]; then
+      refs="$HF_HOME/hub/kernels--${repo//\//--}/refs"
+      mkdir -p "$(dirname "$refs/$ref")"
+      printf '%s' "$commit" > "$refs/$ref"
+    fi
+  done <<< "$rows"
   ls "$HF_HOME/hub"
 }
 
 step_preprocess() {
   log "write config.yaml"
-  grep -v '^dataset_prepared_path:' "$CONFIG" > "$BUNDLE/config.yaml"
-  echo 'dataset_prepared_path: /opt/axolotl/bundle/prepared' >> "$BUNDLE/config.yaml"
+  write_config
   [ "$PREPROCESS" = 1 ] || return 0
   log "preprocess on staging"
   (cd "$BUNDLE" && DO_NOT_TRACK=1 "$STAGING_VENV/bin/axolotl" preprocess config.yaml --dataset-prepared-path "$BUNDLE/prepared")
@@ -213,6 +320,11 @@ step_manifest() {
     echo "torch_backend:  $TORCH_BACKEND"
     echo "extras:         $EXTRAS"
     echo "kernels:        $KERNELS"
+    # from the plan the kernels were downloaded for, not this run's environment
+    "$STAGING_VENV/bin/python" -c 'import json, sys
+t = json.load(open(sys.argv[1]))["target"]
+print("target_gpu:     " + (t["compute_capability"] or "any"))
+print("target_world:   " + str(t["world_size"] or "from config"))' kernels.plan.json
     echo "wheel_count:    $(find wheelhouse -name '*.whl' | wc -l)"
     echo "hf_refs:"
     find hf/hub -path '*/refs/*' -type f | sort | while read -r r; do
@@ -239,7 +351,7 @@ step_archive() {
   du -sh "$out/$name.tar"
 }
 
-ALL_STEPS="prepare clone uv python resolve wheels staging_env hf_cache preprocess manifest archive"
+ALL_STEPS="prepare clone uv python resolve wheels staging_env kernel_plan hf_cache preprocess manifest archive"
 if [ $# -gt 0 ]; then
   STEPS="prepare clone $*"
 else

@@ -2899,6 +2899,12 @@ AXOLOTL_CONFIG_CLI_OPTIONS = (
         "Attention backend. Canonical values: eager, sdpa, flash_attention_2, flash_attention_3, flash_attention_4, flash_attention_torch, flex_attention, varlen, xformers, sage, fp8. `varlen` is native full-sequence diffusion only. Hub-kernel paths (e.g. kernels-community/flash-attn3) are also accepted and passed through to transformers.",
     ),
     (
+        ("--hub-kernel-pins",),
+        None,
+        None,
+        "Replace the Hub repo and ref of a kernel Axolotl loads itself. Keys: sonic-moe, deep-gemm, causal-conv1d, mamba-ssm, tree-attention-fallback. Values: 'org/name@ref', or a mapping of repo_id with version or revision. Takes precedence over pins from the axolotl.hub_kernel_pins entry-point group. Attention kernels are chosen with attn_implementation.",
+    ),
+    (
         ("--gemma4-hybrid-attn-impl/--no-gemma4-hybrid-attn-impl",),
         None,
         None,
