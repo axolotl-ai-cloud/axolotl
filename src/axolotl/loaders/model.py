@@ -79,7 +79,6 @@ from axolotl.utils.fp32_norms import (
     tag_model_fp32_norms,
 )
 from axolotl.utils.logging import get_logger
-from axolotl.utils.model_shard_quant import load_sharded_model_quant
 from axolotl.utils.precision.fsdp2 import policy_mapping
 from axolotl.utils.schemas.enums import RLType
 from axolotl.utils.schemas.peft import VALUE_INDEPENDENT_LORA_INIT
@@ -1564,6 +1563,8 @@ class ModelLoader:
             quantization_config = (
                 quantization_config or self.model_kwargs["quantization_config"]
             )
+            from axolotl.utils.model_shard_quant import load_sharded_model_quant
+
             self.model = load_sharded_model_quant(
                 self.base_model,
                 self.model_config,

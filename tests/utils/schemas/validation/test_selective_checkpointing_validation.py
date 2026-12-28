@@ -6,6 +6,14 @@ from axolotl.utils.config import validate_config
 from axolotl.utils.dict import DictDefault
 
 
+@pytest.fixture(autouse=True)
+def _assume_lora_kernel_accelerator(monkeypatch):
+    monkeypatch.setattr(
+        "axolotl.utils.schemas.validation.lora_kernel_accelerator_available",
+        lambda: True,
+    )
+
+
 class TestSelectiveCheckpointing:
     """
     Test cases for activation_checkpointing.selective schema validation
@@ -336,3 +344,13 @@ class TestSelectiveCheckpointingRules:
             _lora_cfg(min_base_cfg, {"save_modules": [entry]}, **_KERNELS_OFF)
         )
         assert cfg.activation_checkpointing.selective["save_modules"] == [entry]
+
+    def test_lora_default_allows_save_modules_without_accelerator(
+        self, min_base_cfg, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "axolotl.utils.schemas.validation.lora_kernel_accelerator_available",
+            lambda: False,
+        )
+        cfg = validate_config(_lora_cfg(min_base_cfg, {"save_modules": ["down_proj"]}))
+        assert cfg.activation_checkpointing.selective["save_modules"] == ["down_proj"]

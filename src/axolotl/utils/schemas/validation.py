@@ -12,7 +12,11 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from transformers.utils.import_utils import is_torch_npu_available
+from transformers.utils.import_utils import (
+    is_torch_cuda_available,
+    is_torch_npu_available,
+    is_torch_xpu_available,
+)
 
 from axolotl.utils.dict import DictDefault
 from axolotl.utils.logging import get_logger
@@ -99,6 +103,11 @@ def _float32_with_autocast(get: Callable[[str], Any]) -> bool:
     return bool(get("float32")) and (get("bf16") is True or get("fp16") is True)
 
 
+def lora_kernel_accelerator_available() -> bool:
+    """LoRA kernels need CUDA (NVIDIA/AMD) or XPU."""
+    return bool(is_torch_cuda_available() or is_torch_xpu_available())
+
+
 def lora_kernels_auto_enable(get: Callable[[str], Any]) -> bool:
     """Whether the unset ``lora_*_kernel`` flags would be auto-enabled for this config.
 
@@ -106,6 +115,8 @@ def lora_kernels_auto_enable(get: Callable[[str], Any]) -> bool:
     The single source of truth for ``check_auto_enable_lora_kernels`` and for the
     validators that must predict its outcome.
     """
+    if not lora_kernel_accelerator_available():
+        return False
     if get("rl") or get("nvfp4_merge_aware") or get("lora_merge_aware"):
         return False
     adapter = get("adapter")

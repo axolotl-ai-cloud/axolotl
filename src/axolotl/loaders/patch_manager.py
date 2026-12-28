@@ -903,6 +903,23 @@ class PatchManager:
 
             patch_mistral_cross_entropy()
 
+    def _require_lora_kernels_supported(self):
+        """Reject fused LoRA kernels on devices that cannot run them."""
+        from axolotl.utils.schemas.validation import lora_kernel_accelerator_available
+
+        if not lora_kernel_accelerator_available():
+            raise ValueError(
+                "LoRA kernels require a CUDA or XPU device. Set "
+                "lora_mlp_kernel: false, lora_qkv_kernel: false, "
+                "lora_o_kernel: false, and lora_embedding_kernel: false."
+            )
+        if importlib.util.find_spec("bitsandbytes") is None:
+            raise ValueError(
+                "LoRA kernels require bitsandbytes. Set lora_mlp_kernel: false, "
+                "lora_qkv_kernel: false, lora_o_kernel: false, and "
+                "lora_embedding_kernel: false."
+            )
+
     def _apply_self_attention_lora_patch(self):
         """Apply self-attention LoRA patches if configured."""
         if self.cfg.lora_qkv_kernel or self.cfg.lora_o_kernel:
@@ -913,6 +930,7 @@ class PatchManager:
                 feature="LoRA QKV/O kernels",
                 hint="Set lora_qkv_kernel: false and lora_o_kernel: false.",
             )
+            self._require_lora_kernels_supported()
             from axolotl.monkeypatch.lora_kernels import patch_self_attn_lora
 
             patch_self_attn_lora(self.cfg)
@@ -1268,7 +1286,9 @@ class PatchManager:
             self.cfg.lora_mlp_kernel
             or self.cfg.lora_qkv_kernel
             or self.cfg.lora_o_kernel
+            or self.cfg.lora_embedding_kernel
         ):
+            self._require_lora_kernels_supported()
             from peft import PeftModel
 
             from axolotl.monkeypatch.lora_kernels import apply_lora_kernel_patches
