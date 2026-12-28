@@ -2619,6 +2619,12 @@ class ComplexValidationMixin:
                     "implementation (sdpa/flash/flex); `attn_implementation: eager` "
                     "is not supported."
                 )
+            if getattr(self, "gemma4_hybrid_attn_impl", False):
+                raise ValueError(
+                    "gemma4_hybrid_attn_impl does not support context parallelism: the "
+                    "global layers keep their own attention config, so the context-parallel "
+                    "attention never reaches them. Use flex_attention or sdpa instead."
+                )
             cp_block_size = getattr(
                 getattr(self, "context_parallel", None), "size", None
             )

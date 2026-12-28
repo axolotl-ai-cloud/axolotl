@@ -358,6 +358,14 @@ class TestContextParallelAttnImplValidator:
         with pytest.raises(ValueError, match="kernel-backed attention"):
             validate_config(cfg)
 
+    def test_gemma4_hybrid_rejected(self, min_base_cfg):
+        cfg = min_base_cfg | DictDefault(
+            context_parallel_size=2,
+            gemma4_hybrid_attn_impl=True,
+        )
+        with pytest.raises(ValueError, match="does not support context parallelism"):
+            validate_config(cfg)
+
 
 class TestStagedNF4ConstraintTable:
     """check_staged_nf4 raises from a table, so an empty or messageless table would pass silently."""

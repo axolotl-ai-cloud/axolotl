@@ -23,7 +23,9 @@ This module fixes the symptom by monkey-patching ``create_causal_mask`` in
 the model's *module namespace* — NOT the original in ``masking_utils``. The
 wrapper forces ``_attn_implementation="sdpa"`` on a shallow-copied config
 before calling through, so the ``full_attention`` mask built inside the
-text backbone's ``forward`` is always 4D/SDPA-compatible.
+text backbone's ``forward`` is 4D/SDPA-compatible. The exception is packed
+rows under a Triton ``large_head_attention`` policy, which get no mask so
+the global layers can run the kernel (see ``_packed_large_head_route``).
 ``create_sliding_window_causal_mask`` is left alone, so sliding-window
 layers continue to receive FA2-format masks.
 
@@ -127,7 +129,13 @@ def _register_global_packed_sdpa() -> None:
         # nested-tensor SDPA. It declines (returns None) for single-doc/policy=sdpa -> SDPA below.
         if attention_mask is None:
             routed = flash_d512_route(
-                module, query, key, value, kwargs.get("scaling"), position_ids
+                module,
+                query,
+                key,
+                value,
+                kwargs.get("scaling"),
+                position_ids,
+                dropout=kwargs.get("dropout", 0.0),
             )
             if routed is not None:
                 return routed
@@ -164,6 +172,26 @@ _TARGET_MODULES = (
 )
 
 
+def _packed_large_head_route(args: tuple, kwargs: dict) -> bool:
+    """Whether to skip the global mask so packed rows reach the Triton kernel.
+
+    Mirrors transformers' packing detection (no padding mask, no cache): there the SDPA builder
+    returns a block-diagonal mask, which ``sdpa_global_packed_forward`` rebuilds from
+    position_ids if the kernel declines. Cached calls keep the mask: the kernel needs q_len == kv_len.
+    """
+    from axolotl.monkeypatch.attention.large_head import _PACKED, get_large_head_policy
+
+    return (
+        bool(_PACKED)
+        and get_large_head_policy() in ("auto", "triton_flash")
+        and not args
+        and all(
+            kwargs.get(key) is None
+            for key in ("attention_mask", "cache", "past_key_values", *_MASK_OVERLAYS)
+        )
+    )
+
+
 def _patch_module_create_causal_mask(module: Any) -> bool:
     """Wrap ``create_causal_mask`` in a single module namespace.
 
@@ -197,6 +225,8 @@ def _patch_module_create_causal_mask(module: Any) -> bool:
                 for overlay in _MASK_OVERLAYS:
                     kwargs.pop(overlay, None)
             return original(config, *args, **kwargs)
+        if _packed_large_head_route(args, kwargs):
+            return None
         sdpa_config = copy.copy(config)
         sdpa_config._attn_implementation = "sdpa"
         return original(sdpa_config, *args, **kwargs)
