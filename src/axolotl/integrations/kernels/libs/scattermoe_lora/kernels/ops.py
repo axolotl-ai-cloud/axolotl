@@ -670,13 +670,13 @@ def _xty_and_bias(
     for i in range(0, iters):
         M_mask = (i * BLOCK_M + M_block) < end_idx
         if NO_K_MASK:
-            xt = tl.load(xt_blk_ptrs, mask=M_mask[None, :])
+            xt = tl.load(xt_blk_ptrs, mask=M_mask[None, :], other=0.0)
         else:
-            xt = tl.load(xt_blk_ptrs, mask=K_mask[:, None] & M_mask[None, :])
+            xt = tl.load(xt_blk_ptrs, mask=K_mask[:, None] & M_mask[None, :], other=0.0)
         if NO_N_MASK:
-            dy = tl.load(dy_blk_ptrs, mask=M_mask[:, None])
+            dy = tl.load(dy_blk_ptrs, mask=M_mask[:, None], other=0.0)
         else:
-            dy = tl.load(dy_blk_ptrs, mask=M_mask[:, None] & N_mask[None, :])
+            dy = tl.load(dy_blk_ptrs, mask=M_mask[:, None] & N_mask[None, :], other=0.0)
 
         acc += tl.dot(xt, dy, out_dtype=ACC_TYPE, allow_tf32=allow_tf32)
 
@@ -684,7 +684,7 @@ def _xty_and_bias(
         dy_blk_ptrs += BLOCK_M * stride_dym
 
         if compute_bias:
-            db_acc += tl.sum(dy, axis=0)
+            db_acc += tl.sum(dy.to(ACC_TYPE), axis=0)
 
     # i64 expert offset: E_idx * stride_dwe overflows i32 on a >2^31-element dW stack
     DW_blk_ptrs = (

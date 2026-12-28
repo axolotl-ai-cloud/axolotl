@@ -59,7 +59,7 @@ def _single2scatter(
         K_mask = K_block < K
         x = tl.load(X_blk_ptrs, mask=K_mask[:, None], other=0.0)
         w = tl.load(W_blk_ptrs, mask=K_mask[:, None] & N_mask[None, :], other=0.0)
-        acc += tl.sum(x * w, axis=0)[None, :]
+        acc += tl.sum(x.to(ACC_TYPE) * w.to(ACC_TYPE), axis=0)[None, :]
         X_blk_ptrs += BLOCK_K * stride_xk
         W_blk_ptrs += BLOCK_K * stride_wk
         K_block += BLOCK_K
