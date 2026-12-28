@@ -15,17 +15,19 @@ from axolotl.monkeypatch.selective_checkpointing_offload import (
     build_sac_offload_context_fn,
 )
 
+from tests.accelerator import DEVICE_TYPE, device_module, gpu_available
 from tests.monkeypatch.test_selective_checkpointing import flex_attention_case
 
-requires_cuda = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="requires CUDA"
-)
+requires_gpu = pytest.mark.skipif(not gpu_available(), reason="requires a GPU")
 
 
 class TestSacOffloadFunctional:
-    @requires_cuda
+    @pytest.mark.skip_xpu(
+        reason="fp32 SDPA has no fused kernel on XPU, so the attention group saves nothing"
+    )
+    @requires_gpu
     def test_grads_match_baseline_with_offload(self):
-        device = "cuda"
+        device = DEVICE_TYPE
         batch, heads, seq, dim = 2, 4, 512, 64
 
         def make_inputs():
@@ -50,7 +52,7 @@ class TestSacOffloadFunctional:
             attn_block, q1, k1, v1, use_reentrant=False, context_fn=context_fn
         )
         out.sum().backward()
-        torch.cuda.synchronize()
+        device_module().synchronize()
 
         assert engine.stats.offloaded_tensors > 0, "nothing was offloaded"
         assert engine.stats.restored_tensors == engine.stats.offloaded_tensors
@@ -58,9 +60,12 @@ class TestSacOffloadFunctional:
         torch.testing.assert_close(k0.grad, k1.grad)
         torch.testing.assert_close(v0.grad, v1.grad)
 
-    @requires_cuda
+    @pytest.mark.skip_xpu(
+        reason="fp32 SDPA has no fused kernel on XPU, so the attention group saves nothing"
+    )
+    @requires_gpu
     def test_multi_region_prefetch_and_reuse(self):
-        device = "cuda"
+        device = DEVICE_TYPE
         n_layers, seq, hidden = 4, 256, 128
 
         gen = torch.Generator(device="cpu").manual_seed(11)
@@ -89,7 +94,7 @@ class TestSacOffloadFunctional:
                 else:
                     h = layer(h, w)
             h.sum().backward()
-            torch.cuda.synchronize()
+            device_module().synchronize()
             return [w.grad.clone() for w in weights]
 
         baseline = run()
@@ -105,7 +110,7 @@ class TestSacOffloadFunctional:
         for g0, g1 in zip(baseline, grads, strict=True):
             torch.testing.assert_close(g0, g1)
 
-    @requires_cuda
+    @requires_gpu
     @pytest.mark.parametrize("post_norm,restored", [(True, 2), (False, 0)])
     def test_module_and_shape_rules_offload(self, post_norm, restored):
         from axolotl.monkeypatch.selective_checkpointing import (
@@ -113,7 +118,7 @@ class TestSacOffloadFunctional:
             install_module_scope_hooks,
         )
 
-        device = "cuda"
+        device = DEVICE_TYPE
         n_layers, seq, hidden, inter = 2, 256, 64, 256
 
         class _Layer(torch.nn.Module):
@@ -142,7 +147,7 @@ class TestSacOffloadFunctional:
                 else:
                     h = checkpoint(layer, h, use_reentrant=False, context_fn=context_fn)
             h.pow(2).mean().backward()
-            torch.cuda.synchronize()
+            device_module().synchronize()
             return [p.grad.clone() for p in layers.parameters()]
 
         baseline = run()
@@ -180,7 +185,7 @@ class TestOffloadHigherOrderOps:
         selective_checkpointing.clear_registered_saves()
 
     @pytest.mark.parametrize(
-        "device", ["cpu", pytest.param("cuda", marks=requires_cuda)]
+        "device", ["cpu", pytest.param(DEVICE_TYPE, marks=requires_gpu)]
     )
     def test_flex_attention_grads_match_baseline(self, device):
         block, make_inputs = flex_attention_case(device)
@@ -227,6 +232,9 @@ class _CpuOffloadEngine(SacOffloadEngine):
     @property
     def compute_stream(self):
         return self._compute
+
+    def _side_stream(self):
+        return contextlib.nullcontext()
 
     def should_offload(self, tensor):
         return tensor.element_size() * tensor.nelement() >= self.min_offload_bytes

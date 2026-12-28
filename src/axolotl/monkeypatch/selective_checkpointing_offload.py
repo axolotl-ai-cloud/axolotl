@@ -14,6 +14,7 @@ matmul output — is rejected at config validation.
 
 from __future__ import annotations
 
+import contextlib
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -68,7 +69,7 @@ class _OffloadRef:
     buffer_key: _BufferKey
     cpu_tensor: torch.Tensor | None = None
     gpu_tensor: torch.Tensor | None = None
-    restore_event: torch.cuda.Event | None = None
+    restore_event: torch.Event | None = None
     pending: torch.Tensor | None = None
 
 
@@ -94,26 +95,43 @@ class SacOffloadEngine:
         self.max_cpu_buffer_pool_size = max_cpu_buffer_pool_size
         self.stats = SacOffloadStats()
 
-        self.s0 = torch.cuda.current_stream() if torch.cuda.is_available() else None
-        self.s1 = torch.cuda.Stream() if torch.cuda.is_available() else None
+        accelerator = torch.accelerator.current_accelerator(check_available=True)
+        device_module = (
+            torch.get_device_module(accelerator) if accelerator is not None else None
+        )
+        # MPS has no stream API; offload stays off there
+        if device_module is not None and not all(
+            hasattr(device_module, name)
+            for name in ("Stream", "stream", "current_stream")
+        ):
+            accelerator, device_module = None, None
+        self._device_type = accelerator.type if accelerator is not None else None
+        self._device_module = device_module
+        self.s0 = self._device_module.current_stream() if self._device_module else None
+        self.s1 = self._device_module.Stream() if self._device_module else None
 
         self._pack_seq = 0
-        self._fwd_stash: dict[int, tuple[torch.Tensor, torch.cuda.Event]] = {}
+        self._fwd_stash: dict[int, tuple[torch.Tensor, torch.Event]] = {}
         self._regions: dict[int, list[_OffloadRef]] = defaultdict(list)
         self._cpu_pool: dict[_BufferKey, list[torch.Tensor]] = {}
         self._cpu_pool_size = 0
         self._pending_cpu_buffers: list[
-            tuple[_BufferKey, torch.Tensor, torch.cuda.Event]
+            tuple[_BufferKey, torch.Tensor, torch.Event]
         ] = []
         self._deferred: dict[int, _OffloadRef] = {}
 
     @property
     def compute_stream(self):
-        return torch.cuda.current_stream()
+        return self._device_module.current_stream()
+
+    def _side_stream(self):
+        if self._device_module is None:
+            return contextlib.nullcontext()
+        return self._device_module.stream(self.s1)
 
     def should_offload(self, tensor: torch.Tensor) -> bool:
         return (
-            tensor.device.type == "cuda"
+            tensor.device.type == self._device_type
             and tensor.element_size() * tensor.nelement() >= self.min_offload_bytes
             and not isinstance(tensor, torch.nn.Parameter)
         )
@@ -202,7 +220,7 @@ class SacOffloadEngine:
 
         compute = self.compute_stream
         self.s1.wait_stream(compute)
-        with torch.cuda.stream(self.s1):
+        with self._side_stream():
             cpu_tensor, key = self._empty_pinned_like(tensor)
             cpu_tensor.copy_(tensor, non_blocking=True)
         event = self.s1.record_event()
@@ -246,7 +264,7 @@ class SacOffloadEngine:
     def _start_restore(self, ref: _OffloadRef) -> None:
         if ref.gpu_tensor is not None or ref.cpu_tensor is None:
             return
-        with torch.cuda.stream(self.s1):
+        with self._side_stream():
             gpu_tensor = ref.cpu_tensor.to(ref.device, non_blocking=True)
             if (
                 gpu_tensor.storage_offset() != ref.storage_offset
