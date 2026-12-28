@@ -185,6 +185,19 @@ first and registers entry-point descriptors after them, so an external descripto
 with the same `model_type` replaces the bundled one. Entry points load lazily on
 the first model-support lookup and then remain registered for that process.
 
+### Publishing an optimizer
+
+A package can add an `optimizer:` name with `register_optimizer`, either from a plugin's
+module or through the `axolotl.optimizers` entry-point group:
+
+```toml
+[project.entry-points."axolotl.optimizers"]
+my_adamw = "my_package.optim:my_adamw"
+```
+
+See [Adding your own optimizer](optimizers.qmd#adding-your-own-optimizer) for the
+function it registers and how names are resolved.
+
 ## Adding a CLI command
 
 An integration can contribute its own `axolotl` subcommand. Unlike training plugins selected

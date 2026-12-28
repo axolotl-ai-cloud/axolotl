@@ -69,7 +69,7 @@ EAFT and DFT replace the SFT loss, so the logged train and eval loss is the rewe
 | QLoRA | `adapter: qlora` | requires `load_in_4bit: true` |
 | DoRA | `+ peft_use_dora: true` | weight-decomposed |
 | rsLoRA | `+ peft_use_rslora: true` | rank-stabilized |
-| LoRA+ | `+ loraplus_lr_ratio:` | split A/B learning rates |
+| LoRA+ | `+ loraplus_lr_ratio:` | split A/B learning rates; not with GaLore, APOLLO, LOMO or PoLoRA |
 | LoftQ | `+ peft.loftq_config:` | quant-aware init |
 | ReLoRA | `relora: true` + `jagged_restart_steps:` | periodic merge/restart (no FSDP/DeepSpeed) |
 | Train embeddings/head | `lora_modules_to_save: [...]` | needed when adding tokens |

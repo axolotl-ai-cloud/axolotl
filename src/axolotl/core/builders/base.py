@@ -26,6 +26,7 @@ import torch
 from transformers import TrainerCallback
 from transformers.trainer_pt_utils import AcceleratorConfig
 
+from axolotl.core.optim import OPTIMIZERS, resolve_optimizer_cls_and_kwargs
 from axolotl.integrations.base import PluginManager
 from axolotl.monkeypatch.trainer.lr import patch_trainer_get_lr
 from axolotl.telemetry.callbacks import TelemetryCallback
@@ -54,7 +55,6 @@ from axolotl.utils.callbacks import (
 from axolotl.utils.callbacks.profiler import PytorchProfilerCallback
 from axolotl.utils.distributed import build_parallelism_config
 from axolotl.utils.logging import get_logger
-from axolotl.utils.schemas.enums import CustomSupportedOptimizers
 
 LOG = get_logger(__name__)
 
@@ -376,218 +376,17 @@ class TrainerBuilderBase(abc.ABC):
         )
 
     def _configure_optimizer(self, training_args_kwargs: dict, trainer_kwargs: dict):
-        def _configure_custom_optimizer(
-            training_args_kwargs: dict, trainer_kwargs: dict
-        ):
-            # Common optimizer kwargs
-            optimizer_kwargs = {
-                "lr": training_args_kwargs["learning_rate"],
-                "weight_decay": training_args_kwargs["weight_decay"],
-            }
-
-            # Adam-specific kwargs
-            adam_kwargs: dict = {}
-            if training_args_kwargs.get("adam_beta1") and training_args_kwargs.get(
-                "adam_beta2"
-            ):
-                adam_kwargs["betas"] = (
-                    training_args_kwargs.get("adam_beta1"),
-                    training_args_kwargs.get("adam_beta2"),
-                )
-            if training_args_kwargs.get("adam_epsilon"):
-                adam_kwargs["eps"] = training_args_kwargs.get("adam_epsilon")
-
-            optimizer_cls: Any
-            if self.cfg.optimizer in ("muon", "muon_8bit"):
-                _, device_mesh = build_parallelism_config(self.cfg)
-
-                if self.cfg.optimizer == "muon_8bit":
-                    from axolotl.utils.optimizers.muon_8bit import (
-                        Muon8bitOptimizerFactory,
-                    )
-
-                    optimizer_cls = Muon8bitOptimizerFactory
-                    optimizer_kwargs["device_mesh"] = device_mesh
-                elif device_mesh is not None:
-                    from axolotl.contribs.mit.muon.dist_muon import (
-                        DistMuonOptimizerFactory,
-                    )
-
-                    optimizer_cls = DistMuonOptimizerFactory
-                    optimizer_kwargs["device_mesh"] = device_mesh
-                else:
-                    from axolotl.contribs.mit.muon import (
-                        MuonOptimizerFactory,
-                    )
-
-                    optimizer_cls = MuonOptimizerFactory
-
-                optimizer_kwargs.update(adam_kwargs)
-            elif self.cfg.optimizer == "dion":
-                from axolotl.contribs.mit.dion import (
-                    DionOptimizerFactory,
-                )
-
-                optimizer_cls = DionOptimizerFactory
-                optimizer_kwargs["dion_lr"] = training_args_kwargs["dion_learning_rate"]
-                optimizer_kwargs["dion_mu"] = training_args_kwargs["dion_momentum"]
-                optimizer_kwargs.update(adam_kwargs)
-                _, device_mesh = build_parallelism_config(self.cfg)
-                if device_mesh is not None:
-                    optimizer_kwargs["device_mesh"] = device_mesh
-            elif self.cfg.optimizer == "sinkgd":
-                _, device_mesh = build_parallelism_config(self.cfg)
-
-                # FSDP shards the weights into DTensors even when the parallelism config
-                # yields no mesh (pure expert parallelism shards over the ep axis)
-                if device_mesh is not None or self.cfg.fsdp_config:
-                    from axolotl.utils.optimizers.sinkgd import (
-                        DistSinkGDOptimizerFactory,
-                    )
-
-                    optimizer_cls = DistSinkGDOptimizerFactory
-                    if device_mesh is not None:
-                        optimizer_kwargs["device_mesh"] = device_mesh
-                else:
-                    from axolotl.utils.optimizers.sinkgd import SinkGDOptimizerFactory
-
-                    optimizer_cls = SinkGDOptimizerFactory
-                optimizer_kwargs.update(adam_kwargs)
-            elif self.cfg.optimizer == "polora":
-                from axolotl.utils.optimizers.polora import PoloraOptimizerFactory
-
-                optimizer_cls = PoloraOptimizerFactory
-            elif self.cfg.optimizer == "optimi_adamw":
-                from optimi import AdamW
-
-                optimizer_kwargs["foreach"] = False
-                optimizer_cls = AdamW
-                optimizer_kwargs.update(adam_kwargs)
-            elif self.cfg.optimizer == "ao_adamw_fp8":
-                from torchao.optim.adam import AdamWFp8
-
-                optimizer_cls = AdamWFp8
-                optimizer_kwargs.update(adam_kwargs)
-            elif self.cfg.optimizer == "ao_adamw_4bit":
-                from torchao.optim.adam import AdamW4bit
-
-                optimizer_cls = AdamW4bit
-                optimizer_kwargs.update(adam_kwargs)
-            elif self.cfg.optimizer == "ao_adamw_8bit":
-                from torchao.optim.adam import AdamW8bit
-
-                optimizer_cls = AdamW8bit
-                optimizer_kwargs.update(adam_kwargs)
-            elif self.cfg.optimizer == "adopt_adamw":
-                from axolotl.utils.optimizers.adopt import ADOPT
-
-                optimizer_cls = ADOPT
-                adam_kwargs["decouple"] = True
-                optimizer_kwargs.update(adam_kwargs)
-            elif self.cfg.optimizer == "adamc":
-                from axolotl.utils.optimizers.adamc import AdamC
-
-                optimizer_cls = AdamC
-                optimizer_kwargs.update(adam_kwargs)
-            elif self.cfg.optimizer == "adam_mini":
-                from axolotl.utils.optimizers.adam_mini import AdamMiniOptimizerFactory
-
-                optimizer_cls = AdamMiniOptimizerFactory
-                optimizer_kwargs.update(adam_kwargs)
-            elif self.cfg.optimizer == "came_pytorch":
-                from came_pytorch import CAME
-
-                optimizer_cls = CAME
-
-                beta1 = training_args_kwargs.get("adam_beta1", 0.9)
-                beta2 = training_args_kwargs.get("adam_beta2", 0.999)
-                beta3 = training_args_kwargs.get("adam_beta3", 0.9999)
-                eps1 = training_args_kwargs.get("adam_epsilon", 1e-30)
-                eps2 = training_args_kwargs.get("adam_epsilon2", 1e-16)
-                adam_kwargs["betas"] = (beta1, beta2, beta3)
-                adam_kwargs["eps"] = (eps1, eps2)
-
-                optimizer_kwargs.update(adam_kwargs)
-            elif self.cfg.optimizer == "q_galore_adamw8bit":
-                from axolotl.utils.optimizers.qgalore import (
-                    build_qgalore_param_groups,
-                    patch_q_galore_for_modern_bnb,
-                )
-
-                patch_q_galore_for_modern_bnb()
-                from q_galore_torch import QGaLoreAdamW8bit
-
-                optimizer_cls = QGaLoreAdamW8bit
-                optimizer_kwargs["params"] = build_qgalore_param_groups(
-                    self.model,
-                    self.cfg.optim_target_modules,
-                    rank=self.cfg.qgalore_rank,
-                    update_proj_gap=self.cfg.qgalore_update_proj_gap,
-                    scale=self.cfg.qgalore_scale,
-                    proj_type=self.cfg.qgalore_proj_type,
-                    proj_quant=self.cfg.qgalore_proj_quant,
-                    proj_bits=self.cfg.qgalore_proj_bits,
-                    proj_group_size=self.cfg.qgalore_proj_group_size,
-                    cos_threshold=self.cfg.qgalore_cos_threshold,
-                    gamma_proj=self.cfg.qgalore_gamma_proj,
-                    queue_size=self.cfg.qgalore_queue_size,
-                )
-
-                optimizer_kwargs.update(adam_kwargs)
-            elif self.cfg.optimizer == "flash_adamw":
-                from flashoptim import FlashAdamW
-
-                optimizer_cls = FlashAdamW
-                optimizer_kwargs.update(adam_kwargs)
-            elif self.cfg.optimizer == "flash_adam":
-                from flashoptim import FlashAdam
-
-                optimizer_cls = FlashAdam
-                optimizer_kwargs.update(adam_kwargs)
-            elif self.cfg.optimizer == "flash_sgd":
-                from flashoptim import FlashSGD
-
-                optimizer_cls = FlashSGD
-            elif self.cfg.optimizer == "flash_sgdw":
-                from flashoptim import FlashSGDW
-
-                optimizer_cls = FlashSGDW
-            elif self.cfg.optimizer == "flash_lion":
-                from flashoptim import FlashLion
-
-                optimizer_cls = FlashLion
-                if "betas" in adam_kwargs:
-                    optimizer_kwargs["betas"] = adam_kwargs["betas"]
-            elif self.cfg.optimizer == "scao":
-                from scao import SCAO
-
-                optimizer_cls = SCAO
-                optimizer_kwargs.update(adam_kwargs)
-            else:
-                raise ValueError(
-                    f"Unhandled optimizer: {self.cfg.optimizer}. Please raise an Issue."
-                )
-
-            # Parse any additional optimizer args from config
-            if self.cfg.optim_args:
-                if isinstance(self.cfg.optim_args, dict):
-                    optimizer_kwargs.update(self.cfg.optim_args)
-                else:
-                    # Parse string format "key1=value1,key2=value2"
-                    for mapping in self.cfg.optim_args.replace(" ", "").split(","):
-                        key, value = mapping.split("=")
-                        optimizer_kwargs[key] = value
-
+        if OPTIMIZERS.is_custom(self.cfg.optimizer):
             # Note: This is not used in training_args_kwargs, but in trainer_kwargs
             trainer_kwargs["optimizer_cls_and_kwargs"] = (
-                optimizer_cls,
-                optimizer_kwargs,
+                resolve_optimizer_cls_and_kwargs(
+                    self.cfg.optimizer,
+                    cfg=self.cfg,
+                    training_args_kwargs=training_args_kwargs,
+                    model=self.model,
+                    mesh_provider=lambda: build_parallelism_config(self.cfg),
+                )
             )
-
-        # Handle custom optimizer
-        custom_supported_optimizers = [opt.value for opt in CustomSupportedOptimizers]
-        if self.cfg.optimizer in custom_supported_optimizers:
-            _configure_custom_optimizer(training_args_kwargs, trainer_kwargs)
         else:
             # Use transformers' optimizer
             training_args_kwargs["optim"] = self.cfg.optimizer

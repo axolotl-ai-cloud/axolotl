@@ -1027,6 +1027,19 @@ class LoRAValidationMixin:
 
     @model_validator(mode="before")
     @classmethod
+    def check_loraplus_optimizer(cls, data):
+        optimizer = data.get("optimizer") or ""
+        if data.get("loraplus_lr_ratio") and optimizer.startswith(
+            ("galore_", "apollo_", "lomo", "adalomo")
+        ):
+            raise ValueError(
+                f"{optimizer} groups the model's parameters itself, so "
+                "loraplus_lr_ratio cannot be applied. Remove it or pick a different optimizer."
+            )
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
     def check_frozen(cls, data):
         if (
             data.get("adapter")
