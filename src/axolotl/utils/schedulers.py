@@ -191,6 +191,8 @@ def _get_cosine_schedule_with_min_lr_lambda(
         return float(current_step) / float(max(1, num_warmup_steps))
 
     # Cosine learning rate decay
+    if current_step >= num_training_steps:
+        return min_lr_ratio
     progress = float(current_step - num_warmup_steps) / float(
         max(1, num_training_steps - num_warmup_steps)
     )
@@ -353,6 +355,7 @@ class JaggedLRRestartScheduler(LRScheduler):
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         """Restore state, including inner_schedule."""
-        inner_state = state_dict.pop("inner_schedule_state")
-        self.__dict__.update(state_dict)
+        state = dict(state_dict)
+        inner_state = state.pop("inner_schedule_state")
+        self.__dict__.update(state)
         self.inner_schedule.load_state_dict(inner_state)
