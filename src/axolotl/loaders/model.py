@@ -1119,7 +1119,9 @@ class ModelLoader:
             cur_device = get_device_type()
             if "mps" in str(cur_device):
                 self.model_kwargs["device_map"] = "mps:0"
-            elif "npu" in str(cur_device):
+            elif "npu" in str(cur_device) and not (
+                self.cfg.world_size == 1 and isinstance(device_map, dict)
+            ):
                 self.model_kwargs["device_map"] = "npu:0"
 
             if self.cfg.ple_cpu_offload:
