@@ -44,18 +44,24 @@ class StepwiseSupervisedPromptTokenizingStrategy:
             "input_ids"
         ]
 
+        completions = prompt["completions"]
+        step_labels = prompt["labels"]
+        if len(completions) != len(step_labels):
+            raise ValueError(
+                "completions and labels must have the same length "
+                f"(got {len(completions)} completions and {len(step_labels)} labels)"
+            )
+
         completions_ids = [
             self.tokenizer(completion, add_special_tokens=False)["input_ids"]
-            for completion in prompt["completions"]
+            for completion in completions
         ]
 
         # Handle labels
         if self.train_on_last_step_only:
-            labels = [IGNORE_INDEX] * (len(prompt["labels"]) - 1) + [
-                int(prompt["labels"][-1])
-            ]
+            labels = [IGNORE_INDEX] * (len(step_labels) - 1) + [int(step_labels[-1])]
         else:
-            labels = [int(label) for label in prompt["labels"]]
+            labels = [int(label) for label in step_labels]
 
         # Add step separators
         separator_ids = self.tokenizer.encode(
@@ -66,7 +72,7 @@ class StepwiseSupervisedPromptTokenizingStrategy:
         # Create step-wise labels
         labels = [
             [IGNORE_INDEX] * (len(completion) - 1) + [label]  # type: ignore
-            for completion, label in zip(completions_ids, labels, strict=False)
+            for completion, label in zip(completions_ids, labels, strict=True)
         ]
 
         # Join all steps
