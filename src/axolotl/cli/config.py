@@ -252,7 +252,7 @@ def load_cfg(
         with open(config, encoding="utf-8") as file:
             cfg: DictDefault = DictDefault(yaml.safe_load(file))
 
-        cfg.axolotl_config_path = config
+        cfg.axolotl_config_path = str(config)
     else:
         cfg = config
         with NamedTemporaryFile(
