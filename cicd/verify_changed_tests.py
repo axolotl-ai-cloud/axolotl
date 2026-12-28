@@ -13,8 +13,8 @@ Test files that no longer parse, conftest.py and other support modules under ``t
 are listed, but the tests that depend on support modules are not traced.
 
 Evidence is the ``pytest -v`` outcome line each job prints per test, read from the
-logs of every job in the Tests, Slow CPU and Slow GPU runs for the PR head, all
-attempts included. A test executed when some job reports it passed, failed, errored,
+logs of every job in the Tests, Slow CPU, Slow GPU and npu-plugin runs for the PR
+head, all attempts included. A test executed when some job reports it passed, failed, errored,
 xfailed or xpassed. When a test never executed, or some of its parametrizations
 only skipped, the report names the label and lane that would run it.
 """
@@ -38,7 +38,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-TEST_WORKFLOWS = ("Tests", "Slow CPU", "Slow GPU")
+TEST_WORKFLOWS = ("Tests", "Slow CPU", "Slow GPU", "npu-plugin")
 CHECK_NAME = "Changed tests executed"
 CHECK_CONCLUSIONS = {"success": "success", "failure": "failure", "error": "neutral"}
 CHECK_SUMMARY_LIMIT = 65535

@@ -1,0 +1,304 @@
+---
+title: "Ascend NPU"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+execute:
+  enabled: false
+---
+
+Ascend NPU support is delivered by the standalone `axolotl-npu` plugin package
+under `packages/axolotl-npu/`, discovered through the `axolotl.plugins` entry
+point (`axolotl_npu.plugin:NpuPlugin`). Upstream `src/axolotl` only carries the
+minimal validated-device allowance for `attn_implementation: sdpa` in
+`check_npu_config`; legacy `sdp_attention` normalization happens earlier in the
+schema (`normalize_attn_implementation`). The remaining NPU configuration
+gating and process-local patches live in the plugin package.
+Plugin unit tests live under `tests/integrations/axolotl_npu/`, and the
+upstream `check_npu_config` tests live under
+`tests/utils/schemas/validation/`. The plugin is active only when `torch.npu`
+is available, `torch.cuda` is not, the visible device name is validated
+(`Ascend910B3`), and the explicit opt-out below is not set. Other Ascend device
+names stay inactive by default with a warning (set
+`AXOLOTL_NPU_ENABLE_UNVALIDATED=1` to try an unvalidated device; `sdpa` still
+requires validated `Ascend910B3`). See `packages/axolotl-npu/README.md` and
+`packages/axolotl-npu/VALIDATION.md` for complete behavior and validation
+details.
+
+## Validated scope
+
+- Hardware: exact device name `Ascend910B3` (Atlas A2 / 910B3) on every visible
+  device; 1-card and 2-card DDP over HCCL.
+- Models and validated flows (only the listed flows per checkpoint are
+  validated; unlisted model x feature combinations are not validated):
+
+  | Checkpoint | Validated flows |
+  |---|---|
+  | `Qwen2.5-0.5B` | preprocess; LoRA SFT (`python`/`accelerate`); LoRA DPO (+`lora_embedding_kernel`; train-only, no lm_head tying/merge); 2-card DDP; checkpoint save; CPU-side LoRA merge (safetensors and single-file `.bin` base); official inference (base/merged/LoRA, including strict-mode base inference); greedy/finite-logits diagnostics |
+  | `tiny-qwen2-129m` | LoRA SFT; checkpoint resume; `eager` attention; negative FSDP rejection |
+  | `SmolLM2-135M` | LoRA SFT |
+  | `Llama-2-7b-hf` | preprocess; 10-step LoRA SFT |
+  | `Llama-3.2-1B-Instruct` | preprocess; LoRA SFT; CPU-side LoRA merge; official inference (base/merged smoke); finite-logits diagnostic |
+  | `Llama-3.1-8B-Instruct` | preprocess; 10-step LoRA SFT |
+
+  Other checkpoints and architectures are not validated or claimed. See
+  `packages/axolotl-npu/VALIDATION.md` for validation details.
+- Feature scope validated on at least one checkpoint: LoRA SFT, LoRA DPO,
+  activation checkpointing, padded batches, checkpoint save/resume, 2-card DDP
+  over HCCL, `--launcher python` / `torchrun` / `accelerate`. For tied
+  embeddings, `lora_embedding_kernel` with `peft_ensure_weight_tying: true` is
+  the SFT/merge path; the DPO example trains embedding LoRA without tying and
+  is not a merge path.
+- Attention: `eager` or `sdpa` (`sdpa` on validated `Ascend910B3` only; an unset
+  `attn_implementation` is accepted by the config gate and unit tests but was
+  not separately hardware-validated). `bf16: auto` with `tf32: false`.
+- CLI: `axolotl preprocess`, `axolotl train`, `axolotl merge-lora` (CPU-side
+  LoRA merge), and official `axolotl inference` (base/merged/LoRA smoke).
+
+Validation follows upstream's small-checkpoint / short-run smoke convention:
+model loading, preprocessing, training, merge and inference complete and exit
+cleanly, and generated text is valid UTF-8 with no garbling. Local smoke
+precision checks (finite logits, merge-parity diagnostics, greedy checks) and
+lightweight throughput/latency samples are recorded in
+`packages/axolotl-npu/VALIDATION.md`; broad semantic correctness, GPU-vs-NPU
+precision parity and formal performance benchmarks are not claimed. See
+`packages/axolotl-npu/VALIDATION.md` for the validated environment and test
+matrix. Merge-parity diagnostics use the default thresholds of the local
+`check_merge_parity.py` script (mean abs diff 0.05 / max abs diff 0.5):
+`Llama-3.2-1B-Instruct` passes them, while `Qwen2.5-0.5B` fails them and passes
+only with calibrated thresholds (0.2 / 2.0); strict merge-logit parity for
+Qwen2.5-0.5B is not claimed. Lightweight performance samples (tokens/s =
+processed tokens divided by wall time on one Ascend 910B3 card) are smoke
+measurements only, not formal benchmarks and not compared against a GPU
+baseline.
+
+Unvalidated (outside the claimed scope): A3/A5/B1/B2 and unknown devices (the plugin logs
+a warning and remains inactive by default; opt in with
+`AXOLOTL_NPU_ENABLE_UNVALIDATED=1` to try an unvalidated device). Hard-rejected
+by the plugin config gate: full fine-tune training (including configs carrying
+`inference: true`/`strict: true`), FSDP/DeepSpeed, quantization, sample
+packing, tensor/context/sequence/expert parallelism, activation offloading
+(`activation_checkpointing.offload.*` and legacy offload keys such as
+`activation_offloading`, `gradient_checkpointing: offload`/`offload_disk`,
+`gradient_checkpointing_kwargs.offload`, `selective_checkpointing.offload`),
+`layer_offloading`, `torch.compile`, and non-DPO RL objectives (including
+IPO/KTO). When the plugin is active, this config gate runs for every CLI command
+on the NPU host, including CPU-side `axolotl preprocess` and `axolotl
+merge-lora`; out-of-scope configurations are rejected unless the plugin is
+disabled with `AXOLOTL_NPU_DISABLE=1` (no NPU patches are installed while
+disabled, and that unpatched path is outside validated scope).
+Not validated or claimed: other model
+architectures (unvalidated model families only log a warning), 8-card DDP,
+CUDA/GPU regression, mixed CUDA+NPU hosts, strict merge-logit parity for
+Qwen2.5-0.5B, and formal performance benchmarks / GPU comparisons (only local
+smoke precision/performance measurements are recorded in `VALIDATION.md`).
+
+## Installation
+
+### Standard uv install
+
+Python 3.12 and CANN 9.2.0 are required (validated on Linux aarch64). From the
+repository root:
+
+```{.bash}
+uv venv --python 3.12 .venv
+source .venv/bin/activate
+source /usr/local/Ascend/cann/set_env.sh
+export ASCEND_HOME_PATH=/usr/local/Ascend/cann
+
+# First prepare the two non-PyPI Ascend wheels (torch_npu 2.14.0 and
+# triton-ascend 3.2.1; filenames and sha256 values in
+# packages/axolotl-npu/requirements/WHEELS.md)
+uv pip install --index-strategy unsafe-best-match --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
+  torch==2.14.0+cpu triton==3.5.0 pybind11==2.13.6
+uv pip install --no-deps ./torch_npu-2.14.0-cp312-cp312-manylinux_2_28_aarch64.whl
+uv pip install --no-deps ./triton_ascend-3.2.1-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl
+
+uv build --wheel --out-dir dist .
+uv build --wheel --out-dir dist packages/axolotl-npu
+uv pip install --index-strategy unsafe-best-match --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
+  -c packages/axolotl-npu/requirements/constraints-npu.txt dist/axolotl-*.whl dist/axolotl_npu-*.whl
+
+# Optional: local CPU unit-test tooling
+uv pip install --index-strategy unsafe-best-match --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
+  -c packages/axolotl-npu/requirements/constraints-npu.txt \
+  -r packages/axolotl-npu/requirements/requirements-test.txt
+```
+
+Normal dependencies resolve from PyPI (or a mirror; replace the
+`--extra-index-url` value with your mirror when needed). `torch_npu` and
+`triton-ascend` are not published on PyPI: download the two Ascend release
+wheels from the Ascend release pages (`torch_npu` 2.14.0 from
+<https://gitcode.com/ascend/pytorch/tags> matching CANN 9.2.0 and
+`triton-ascend` 3.2.1 from <https://gitcode.com/Ascend/triton-ascend/tags>;
+exact filenames and sha256 values are in
+`packages/axolotl-npu/requirements/WHEELS.md`) and install them with
+`--no-deps`. Install `triton-ascend` with `--no-deps` after `triton==3.5.0`
+so the overlay is in place before the Axolotl wheels are installed. The final
+wheel install uses
+`-c packages/axolotl-npu/requirements/constraints-npu.txt` to pin the validated
+stack versions. The test tooling step is only needed to run local CPU unit
+tests.
+
+### Offline wheelhouse helper (alternative)
+
+The offline wheelhouse helper is an air-gapped alternative for hosts without
+network access. It requires preparing a complete wheelhouse of roughly 1 GB
+first; this is not a prerequisite of the standard uv flow.
+
+The pinned offline wheelhouse and installer scripts are available alongside the
+standard uv flow. Populating the wheelhouse requires a networked Linux aarch64
+CPython 3.12 host; installing requires a clean git checkout
+(`git status --porcelain` empty; `--allow-dirty` is development-only) on the
+Linux aarch64 / Python 3.12 target. Use a persistent wheelhouse directory
+outside `/tmp`:
+
+```{.bash}
+mkdir -p <wheelhouse-dir>
+```
+
+Place the two non-PyPI Ascend release wheels first, using the exact filenames
+and sha256 values from the `ascend-release` entries in
+`packages/axolotl-npu/requirements/wheelhouse-manifest.txt` (the manifest
+entries also carry the acquisition source and notes; the verifier enforces
+every manifest hash):
+
+- `torch_npu-2.14.0-cp312-cp312-manylinux_2_28_aarch64.whl`
+  (`sha256: 67c47e96a8fe83e299b3ef0bcd4310321901433b6970ad377e2aef37416d6db3`)
+- `triton_ascend-3.2.1-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl`
+  (`sha256: 3e7b638ef04c333fd3eeeec35076c6636b708480f01a01d0f5a4c005ccb95521`)
+
+On the networked Linux aarch64 CPython 3.12 host, populate the remaining
+public artifacts in default mode (downloads missing
+`pypi-mirror`/`pytorch-cpu` artifacts, handles same-sha256 aliases, and fails
+fast if an Ascend release wheel is missing or any hash mismatches):
+
+```{.bash}
+packages/axolotl-npu/scripts/prepare_wheelhouse.sh \
+  --wheelhouse <wheelhouse-dir> \
+  --python python3.12
+```
+
+Copy the whole wheelhouse to the target host, verify it offline, confirm the
+git checkout is clean, and run the installer:
+
+```{.bash}
+packages/axolotl-npu/scripts/prepare_wheelhouse.sh \
+  --verify-only --wheelhouse <wheelhouse-dir>
+
+git status --porcelain
+
+packages/axolotl-npu/scripts/install_npu.sh \
+  --wheelhouse <wheelhouse-dir> \
+  --venv /path/to/venv \
+  --root-repo /path/to/axolotl
+```
+
+Alternatively, with a populated `<wheelhouse-dir>`, the full install can be
+done with `uv` entirely offline:
+
+```{.bash}
+uv venv --python 3.12 .venv
+source .venv/bin/activate
+source /usr/local/Ascend/cann/set_env.sh
+export ASCEND_HOME_PATH=/usr/local/Ascend/cann
+
+uv pip install --no-index --find-links <wheelhouse-dir> \
+  torch==2.14.0+cpu torch_npu==2.14.0 triton==3.5.0 pybind11==2.13.6
+uv pip install --no-index --no-deps --find-links <wheelhouse-dir> triton-ascend==3.2.1
+
+uv build --wheel --no-index --find-links <wheelhouse-dir> --out-dir dist .
+uv build --wheel --no-index --find-links <wheelhouse-dir> --out-dir dist packages/axolotl-npu
+uv pip install --no-index --find-links <wheelhouse-dir> -c packages/axolotl-npu/requirements/constraints-npu.txt dist/axolotl-*.whl dist/axolotl_npu-*.whl
+
+# Local CPU unit tests (run_local_tests.sh):
+uv pip install --no-index --find-links <wheelhouse-dir> \
+  -c packages/axolotl-npu/requirements/constraints-npu.txt \
+  -r packages/axolotl-npu/requirements/requirements-test.txt
+```
+
+The final wheel install uses
+`-c packages/axolotl-npu/requirements/constraints-npu.txt` to pin the
+validated stack versions. All of these commands use `--no-index` and resolve
+the NPU stack, its transitive dependencies, the Axolotl dependencies, and
+(when needed) the local test tooling entirely from `<wheelhouse-dir>`, so that
+directory must contain the complete stack closure (`torch==2.14.0+cpu`,
+`torch_npu==2.14.0`, `triton==3.5.0`, `pybind11==2.13.6` and
+`triton-ascend==3.2.1` installed with `--no-deps` as an overlay on
+`triton==3.5.0`; the prepared wheelhouse provides it). The test tooling step
+is only needed to run local CPU unit tests. No network access is needed when
+`<wheelhouse-dir>` contains the full closure.
+
+The installer checks Python 3.12 and a local CANN installation (validated with
+CANN 9.2.0), requires a clean git worktree by default, and installs
+`torch==2.14.0+cpu`, `torch_npu==2.14.0`, `triton==3.5.0`, the
+`triton-ascend==3.2.1` overlay (last, with `--no-deps`), the root `axolotl`
+wheel, and the non-editable `axolotl-npu` wheel offline. Activate the venv and
+initialize CANN before running commands:
+
+```{.bash}
+source /path/to/venv/bin/activate
+export PATH="/path/to/venv/bin:$PATH"
+source /usr/local/Ascend/cann/set_env.sh
+export ASCEND_HOME_PATH=/usr/local/Ascend/cann
+export AXOLOTL_DO_NOT_TRACK=1  # offline hosts
+```
+
+## Commands
+
+```{.bash}
+ASCEND_RT_VISIBLE_DEVICES=0 axolotl preprocess examples/npu/qwen2-lora-sft.yaml
+
+ASCEND_RT_VISIBLE_DEVICES=0 axolotl train examples/npu/qwen2-lora-sft.yaml --launcher python
+
+ASCEND_RT_VISIBLE_DEVICES=0 axolotl train examples/npu/qwen2-dpo.yaml --launcher python
+
+ASCEND_RT_VISIBLE_DEVICES=0,1 axolotl train examples/npu/qwen2-ddp.yaml \
+  --launcher torchrun -- --nproc_per_node=2 --master_port=44401
+
+ASCEND_RT_VISIBLE_DEVICES=0 axolotl merge-lora examples/npu/qwen2-lora-sft.yaml \
+  --lora-model-dir=./outputs/npu-qwen2-lora-sft \
+  --output-dir=./outputs/npu-qwen2-merged
+
+ASCEND_RT_VISIBLE_DEVICES=0 axolotl inference examples/npu/qwen2-inference.yaml --launcher python
+```
+
+The Llama examples under `examples/npu/` follow the same pattern. The
+`meta-llama/*` checkpoints are gated on Hugging Face: accept the model license
+and authenticate (for example `hf auth login` or `HF_TOKEN`) before using the
+public model IDs. Use local checkpoint paths in `base_model` on offline hosts.
+
+## Environment variables
+
+| Variable | Purpose |
+|---|---|
+| `ASCEND_RT_VISIBLE_DEVICES` | Comma-separated visible NPU cards |
+| `ASCEND_HOME_PATH` / `ASCEND_TOOLKIT_HOME` | CANN installation path |
+| `AXOLOTL_DO_NOT_TRACK` | Set to `1` on offline hosts to avoid telemetry hangs |
+| `AXOLOTL_NPU_DISABLE` | Set to `1`/`true`/`yes`/`on` to force the plugin inactive without uninstalling; evaluated before torch/CUDA/NPU probes. Upstream `check_npu_config` still accepts `sdpa` on validated 910B3, but no NPU patches are installed while disabled and that unpatched path is outside validated scope; use `eager` as a fallback. Verified with an `axolotl preprocess` smoke run on validated 910B3 (`rc=0`) |
+| `AXOLOTL_NPU_ENABLE_UNVALIDATED` | Set to `1`/`true`/`yes`/`on` to let the plugin activate on an unvalidated Ascend device (default: log a warning and stay inactive) |
+| `HCCL_*` / `HCCL_NPU_SOCKET_PORT_RANGE` | HCCL transport and per-job port range settings |
+
+## Tests
+
+Local CPU unit tests plus installed-wheel assertions:
+
+```{.bash}
+packages/axolotl-npu/scripts/run_local_tests.sh \
+  --venv /path/to/venv \
+  --repo /path/to/axolotl
+```
+
+`.github/workflows/npu-plugin.yml` runs the plugin CPU unit tests;
+`.github/workflows/testmon-cpu.yml` does not install the plugin (matches
+upstream; plugin tests skip there via
+`tests/integrations/axolotl_npu/conftest.py`); neither exercises NPU hardware.
+GitHub Actions workflows (including the `npu-plugin` CPU unit-test workflow)
+and the Quarto documentation build run in CI; they are not exercised by local
+validation.
+NPU hardware validation is recorded in
+`packages/axolotl-npu/VALIDATION.md` and requires an Atlas A2 / 910B3 host with
+CANN and the NPU wheel set (see Installation above: standard online uv flow or
+the air-gapped offline wheelhouse alternative).

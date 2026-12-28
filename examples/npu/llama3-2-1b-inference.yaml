@@ -1,0 +1,36 @@
+# Ascend NPU (Atlas A2 / 910B3) Llama-3.2-1B-Instruct inference example.
+# Standard uv install: docs/npu.qmd. The offline helper
+# (packages/axolotl-npu/scripts/install_npu.sh) and
+# packages/axolotl-npu/requirements/WHEELS.md are air-gapped alternatives.
+# The plugin is discovered through the axolotl.plugins entry point; load_cfg
+# activates it and `inference: true` is retained by the plugin-extended schema.
+# The public HF model ID requires network access or a populated cache; for
+# offline/local runs, replace `base_model` with a local checkpoint path.
+# Launch (base model, no adapter):
+#   ASCEND_RT_VISIBLE_DEVICES=0 axolotl inference examples/npu/llama3-2-1b-inference.yaml \
+#     --launcher python
+# Launch (merged checkpoint):
+#   ASCEND_RT_VISIBLE_DEVICES=0 axolotl inference examples/npu/llama3-2-1b-inference.yaml \
+#     --base-model=./outputs/npu-llama3-2-1b-merged/merged --launcher python
+# LoRA adapter inference reuses the training config plus the adapter directory:
+#   ASCEND_RT_VISIBLE_DEVICES=0 axolotl inference examples/npu/llama3-2-1b-lora-sft.yaml \
+#     --lora-model-dir=./outputs/npu-llama3-2-1b-lora-sft --launcher python
+inference: true
+base_model: meta-llama/Llama-3.2-1B-Instruct
+output_dir: ./outputs/npu-llama3-2-1b-inference
+sequence_len: 512
+max_new_tokens: 128
+generation_max_new_tokens: 128
+# The Axolotl config schema requires a dataset block; inference does not load it.
+datasets:
+  - path: examples/npu/data/sft_tiny.jsonl
+    type: alpaca
+val_set_size: 0.0
+micro_batch_size: 1
+gradient_accumulation_steps: 1
+learning_rate: 2.0e-4
+bf16: auto
+tf32: false
+attn_implementation: sdpa
+dataloader_pin_memory: false
+report_to: none

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "axolotl-npu"
+version = "0.1.0"
+description = "Standalone Ascend NPU plugin for Axolotl"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+authors = [{ name = "Axolotl AI" }]
+dependencies = [
+    "axolotl>=0.22.1.dev0,<0.22.2.dev0",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://axolotl.ai/"
+Documentation = "https://docs.axolotl.ai/"
+Repository = "https://github.com/axolotl-ai-cloud/axolotl.git"
+
+[project.entry-points."axolotl.plugins"]
+axolotl-npu = "axolotl_npu.plugin:NpuPlugin"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -116,6 +116,7 @@ Features:
 **Requirements**:
 
 - NVIDIA GPU (Ampere or newer for `bf16` and Flash Attention) or AMD GPU
+- Ascend NPU: Atlas A2 / Ascend 910B3 ([Ascend NPU guide](https://docs.axolotl.ai/docs/npu.html))
 - Python >=3.12 (3.12 recommended)
 - PyTorch ≥2.14.0 (2.14.1 recommended)
 
@@ -152,6 +153,8 @@ docker run --gpus '"all"' --ipc=host --rm -it axolotlai/axolotl:main-latest
 ```
 
 Other installation approaches are described [here](https://docs.axolotl.ai/docs/installation.html).
+For Ascend NPU (Atlas A2 / Ascend 910B3), use the dedicated `torch_npu` /
+`triton-ascend` wheel flow in the [Ascend NPU guide](https://docs.axolotl.ai/docs/npu.html).
 
 #### Cloud Providers
 

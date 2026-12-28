@@ -2,7 +2,7 @@ name: Changed tests
 
 on:
   workflow_run:
-    workflows: [Tests, Slow CPU, Slow GPU]
+    workflows: [Tests, Slow CPU, Slow GPU, npu-plugin]
     types: [completed]
   workflow_dispatch:
     inputs:

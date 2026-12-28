@@ -14,8 +14,10 @@ This guide covers all the ways you can install and set up Axolotl for your envir
 ## Requirements {#sec-requirements}
 
 - NVIDIA GPU (Ampere architecture or newer for `bf16` and Flash Attention) or AMD GPU
+- Ascend NPU: Atlas A2 / Ascend 910B3 (see [Ascend NPU](npu.qmd) for installation and validated scope)
 - Python ≥3.12
 - PyTorch ≥2.14.0 (2.14.1 recommended)
+
 
 ## Installation {#sec-installation}
 

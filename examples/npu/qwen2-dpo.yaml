@@ -1,0 +1,74 @@
+# Ascend NPU (Atlas A2 / 910B3) Qwen2.5-0.5B LoRA DPO example.
+# Standard uv install: docs/npu.qmd. The offline helper
+# (packages/axolotl-npu/scripts/install_npu.sh) and
+# packages/axolotl-npu/requirements/WHEELS.md are air-gapped alternatives.
+# The dataset is the deterministic repository fixture below. The public HF model
+# ID requires network access or a populated cache; for offline/local runs,
+# replace `base_model` with a local checkpoint path.
+# Launch:
+#   ASCEND_RT_VISIBLE_DEVICES=0 axolotl train examples/npu/qwen2-dpo.yaml --launcher python
+base_model: Qwen/Qwen2.5-0.5B
+chat_template: tokenizer_default
+rl: dpo
+adapter: lora
+lora_r: 8
+lora_alpha: 16
+lora_dropout: 0.0
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+  - embed_tokens
+lora_mlp_kernel: false
+lora_qkv_kernel: false
+lora_o_kernel: false
+# DPO validates the embedding kernel without lm_head tying, since TRL DPO
+# rejects PEFT adapters on lm_head.
+lora_embedding_kernel: true
+
+datasets:
+  - path: examples/npu/data/dpo_tiny.jsonl
+    type: chat_template.default
+    field_messages: messages
+    field_chosen: chosen
+    field_rejected: rejected
+    message_property_mappings:
+      role: role
+      content: content
+    roles:
+      system:
+        - system
+      user:
+        - user
+      assistant:
+        - assistant
+val_set_size: 0.0
+sequence_len: 512
+sample_packing: false
+pad_to_sequence_len: false
+micro_batch_size: 1
+gradient_accumulation_steps: 2
+num_epochs: 1
+max_steps: 20
+learning_rate: 1.0e-4
+weight_decay: 0.0
+lr_scheduler: linear
+warmup_steps: 2
+optimizer: adamw_torch_fused
+bf16: auto
+tf32: false
+attn_implementation: sdpa
+activation_checkpointing: false
+precompute_ref_log_probs: false
+output_dir: ./outputs/npu-qwen2-dpo
+save_steps: 20
+save_strategy: steps
+save_total_limit: 1
+logging_steps: 1
+report_to: none
+seed: 42
+dataloader_pin_memory: false

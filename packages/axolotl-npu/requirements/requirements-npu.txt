@@ -1,0 +1,21 @@
+# requirements-npu.txt — true NPU-only increments for the axolotl-npu plugin.
+#
+# The standard online install is documented in docs/npu.qmd; the offline
+# alternative is orchestrated by packages/axolotl-npu/scripts/install_npu.sh.
+# Root project dependencies (torch, transformers, accelerate, peft, trl,
+# datasets, tokenizers, numpy, ...) are intentionally NOT duplicated here; they
+# are declared in the root axolotl pyproject.toml and resolved from the built
+# axolotl wheel with requirements/constraints-npu.txt.
+#
+# Installed by the script (not listed here):
+#   torch==2.14.0+cpu  -> PyTorch CPU wheel
+#   torch_npu==2.14.0  -> matching Ascend torch_npu wheel (must not change torch)
+#   triton==3.5.0      -> upstream triton wheel (root dependency)
+#   triton-ascend==3.2.1 -> overlay wheel, installed LAST with --no-deps
+#   pytest / pytest-xdist -> requirements/requirements-test.txt
+#
+# NPU increments kept here:
+# pybind11 is imported by the triton-ascend overlay backend at runtime
+# (triton-ascend declares `pybind11` in its wheel metadata). Pinned to the
+# clean-venv verified version.
+pybind11==2.13.6
