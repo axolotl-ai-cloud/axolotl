@@ -101,7 +101,15 @@ class TestSequenceParallelism:
         "sample_packing, micro_batch_size, pad_to_sequence_len, threshold",
         [
             (True, 1, True, 2.5),
-            (False, 2, True, 2.5),
+            pytest.param(
+                False,
+                2,
+                True,
+                2.5,
+                marks=pytest.mark.skip_xpu(
+                    reason="ringmaster's zigzag ring attention needs the CUDA flash kernel without sample packing"
+                ),
+            ),
             # (False, 2, False, 2.65),
         ],
         ids=[

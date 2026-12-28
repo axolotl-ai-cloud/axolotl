@@ -20,7 +20,8 @@ TORCH_PIN="torch==$(python -c 'import torch; print(torch.__version__)')"
 DEEPSPEED="deepspeed>=0.18.6,<0.20.0"
 # deepspeed needs the +xpu torch (no isolation); build it before kernels' egg_info hook is installed
 uv pip install --no-build-isolation --overrides cicd/xpu-overrides.txt "$TORCH_PIN" "$DEEPSPEED"
-uv pip install --overrides cicd/xpu-overrides.txt -e . "$TORCH_PIN" "$DEEPSPEED" \
+# ringmaster: the multi-GPU lane's context-parallel tests import it
+uv pip install --overrides cicd/xpu-overrides.txt -e ".[ringmaster]" "$TORCH_PIN" "$DEEPSPEED" \
     --group test blobfile tiktoken pytest-timeout
 
 python - <<'XPU_ENV'
