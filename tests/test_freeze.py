@@ -7,10 +7,15 @@ The unit tests in this module verify the behavior of the `freeze_layers_except` 
 
 import re
 import unittest
+from unittest.mock import patch
 
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 
+from axolotl.train import setup_model_and_tokenizer
+from axolotl.utils.config import validate_config
+from axolotl.utils.dict import DictDefault
 from axolotl.utils.freeze import (
     LayerNamePattern,
     _escape_literal_dots,
@@ -398,6 +403,26 @@ class TestLayerNamePatternDotEscaping(unittest.TestCase):
             r"^model\.{foo}\.weight$",
         )
 
+    def test_brace_quantifiers_follow_python_re(self):
+        # `{,}` is `*` in Python's re
+        open_brace = LayerNamePattern(r"^model.layers\..{,}\.weight$")
+        self.assertTrue(open_brace.match("model.layers.0.mlp.weight"))
+        self.assertFalse(open_brace.match("model.layers_extra.weight"))
+
+        # re takes only ASCII digits in a quantifier, and `{}` is literal
+        self.assertEqual(_escape_literal_dots("a.{\uff11\uff12}"), "a\\.{\uff11\uff12}")
+        self.assertEqual(_escape_literal_dots("a.{}"), r"a\.{}")
+
+    def test_inline_comments_do_not_open_character_classes(self):
+        pat = LayerNamePattern(r"^(?# [)model.layers.1.")
+        self.assertTrue(pat.match("model.layers.1.weight"))
+        self.assertFalse(pat.match("model.layers.10.weight"))
+
+        self.assertEqual(_escape_literal_dots(r"(?# a.b \)[)c.d"), r"(?# a.b \)[)c\.d")
+        self.assertEqual(_escape_literal_dots(r"[(?#].a.b"), r"[(?#]\.a\.b")
+        with self.assertRaises(re.error):
+            LayerNamePattern("model.(?# unclosed")
+
     def test_character_classes_preserved(self):
         dot_class = LayerNamePattern(r"^model[.]layers\.0$")
         self.assertTrue(dot_class.match("model.layers.0"))
@@ -591,6 +616,43 @@ class TestFreezeLayersExceptWildcardsAndEscapes(unittest.TestCase):
 
         expected = torch.tensor([ONE_TO_TEN] * 3 + [ZERO] * 7)
         torch.testing.assert_close(self.model.model.embed_tokens.weight.grad, expected)
+
+    def _setup_from_config(self, **options):
+        cfg = validate_config(
+            DictDefault(
+                {
+                    "base_model": "HuggingFaceTB/SmolLM2-135M",
+                    "datasets": [
+                        {"path": "mhenrichsen/alpaca_2k_test", "type": "alpaca"}
+                    ],
+                    "learning_rate": 1e-5,
+                    "micro_batch_size": 1,
+                    "gradient_accumulation_steps": 1,
+                    "unfrozen_parameters": ["layers.1."],
+                    **options,
+                }
+            )
+        )
+        self.model.config = PretrainedConfig()
+        with (
+            patch("axolotl.train.load_tokenizer"),
+            patch("axolotl.train.TELEMETRY_MANAGER"),
+            patch("axolotl.train.ModelLoader") as loader,
+        ):
+            loader.return_value.load.return_value = (self.model, None)
+            setup_model_and_tokenizer(cfg)
+
+    def test_match_anywhere_from_config(self):
+        self._setup_from_config(unfrozen_parameters_match_anywhere=True)
+
+        self.assertTrue(self.model.model.layers["1"].weight.requires_grad)
+        self.assertFalse(self.model.model.layers["10"].weight.requires_grad)
+        self.assertFalse(self.model.lm_head.weight.requires_grad)
+
+    def test_config_matches_from_the_start_by_default(self):
+        self._setup_from_config()
+
+        self.assertFalse(any(p.requires_grad for p in self.model.parameters()))
 
 
 if __name__ == "__main__":

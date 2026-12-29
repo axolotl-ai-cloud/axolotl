@@ -715,6 +715,15 @@ class AxolotlInputConfig(
             "frozen portion and optimizer states are allocated for the full parameter."
         },
     )
+    unfrozen_parameters_match_anywhere: bool | None = Field(
+        default=None,
+        json_schema_extra={
+            "description": "Match `unfrozen_parameters` patterns anywhere in the parameter name "
+            "instead of only from its start, e.g. `embed_tokens` also matches "
+            "`model.embed_tokens.weight`. Patterns can still be anchored with `^` and `$`. "
+            "Defaults to false."
+        },
+    )
 
     sequence_len: int = Field(
         default=512,

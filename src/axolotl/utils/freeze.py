@@ -222,14 +222,17 @@ def _create_freeze_parameters_hook(ranges_to_freeze: List[Tuple[int, int]]) -> C
     return freeze_parameters_hook
 
 
-_BRACE_QUANTIFIER_RE = re.compile(r"\{(?:\d+(?:,\d*)?|,\d+)\}")
+_BRACE_QUANTIFIER_RE = re.compile(r"\{(?:[0-9]+(?:,[0-9]*)?|,[0-9]*)\}")
+# Like `re`, an escaped `)` does not end the comment.
+_COMMENT_RE = re.compile(r"\(\?#(?:\\.|[^)\\])*\)", re.DOTALL)
 
 
 def _escape_literal_dots(pattern: str) -> str:
     """
     Escape unescaped literal periods in a layer-name regex pattern while preserving:
     - already-escaped sequences (e.g. ``\\.``, ``\\\\``, ``\\[``),
-    - character classes ``[...]`` (where ``.`` is already literal), and
+    - character classes ``[...]`` (where ``.`` is already literal),
+    - inline comments ``(?#...)``, and
     - quantified wildcard dots (``.*``, ``.+``, ``.?``, ``.{m,n}`` and their
       non-greedy/possessive variants).
     """
@@ -257,6 +260,12 @@ def _escape_literal_dots(pattern: str) -> str:
             if ch == "]" and i > char_class_start:
                 in_char_class = False
             i += 1
+            continue
+
+        comment = _COMMENT_RE.match(pattern, i)
+        if comment:
+            result.append(comment.group())
+            i = comment.end()
             continue
 
         if ch == "[":

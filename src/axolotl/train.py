@@ -110,7 +110,11 @@ def setup_model_and_tokenizer(
 
     # Apply freezing if specified
     if cfg.unfrozen_parameters:
-        freeze_layers_except(model, cfg.unfrozen_parameters)
+        freeze_layers_except(
+            model,
+            cfg.unfrozen_parameters,
+            match_anywhere=bool(cfg.unfrozen_parameters_match_anywhere),
+        )
         # unfreezing can promote base params the loader left on meta (non-rank-0) to trainable
         materialize_trainable_meta_params(model)
         if any(
