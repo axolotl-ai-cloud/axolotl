@@ -49,18 +49,29 @@ def freeze_mm_modules(model):
         LOG.info(f"freeze_mm_modules: froze {frozen_count} vision/audio parameters")
 
 
-def freeze_layers_except(model, regex_patterns):
+def freeze_layers_except(model, regex_patterns, match_anywhere: bool = False):
     """
     Freezes all layers of the given model except for the layers that match given regex patterns.
-    Periods in the patterns are treated as literal periods, not as wildcard characters.
+    Bare periods (and already-escaped ``\\.``) are treated as literal periods so dots can
+    be used naturally to separate layer names, while quantified wildcard dots
+    (``.*``, ``.+``, ``.?``, ``.{m,n}``) and character classes (``[...]``) are preserved
+    as standard regex constructs.
 
     Parameters:
     - model (nn.Module): The PyTorch model to be modified.
     - regex_patterns (list of str): List of regex patterns to match layer names to keep unfrozen.
-      Note that you cannot use a dot as a wildcard character in the patterns since it is reserved for separating layer names.
-      Also, to match the entire layer name, the pattern should start with "^" and end with "$", otherwise it will match any part of the layer name.
+      Note that bare dots are escaped to literal periods, whereas quantified wildcards
+      like ``.*`` or ``.+`` match arbitrary characters. To match a literal period right
+      before a wildcard, write ``\\..*`` or ``..*``.
+      By default (``match_anywhere=False``), matching uses ``re.Pattern.match``
+      (anchored at the start of the layer name); add ``$`` to match the end of the layer name.
+      Set ``match_anywhere=True`` to use ``re.Pattern.search`` (matches any part of the
+      layer name unless anchored with ``^`` or ``$``).
       The range pattern part is optional and it is not compiled as a regex pattern which means you must put "$" before the range pattern if you want to match the entire layer name.
-      E.g., ["^model.embed_tokens.weight$[:32000]", "layers.2[0-9]+.block_sparse_moe.gate.[a-z]+$"]
+      E.g., ["^model.embed_tokens.weight$[:32000]", "^model.layers.2[0-9]+.block_sparse_moe.gate.[a-z]+$"]
+    - match_anywhere (bool, optional): If False (default), match from the start of the
+      layer name (``re.Pattern.match``) for backward compatibility. If True, search
+      anywhere in the layer name (``re.Pattern.search``).
 
     Returns:
     None; the model is modified in place.
@@ -68,7 +79,10 @@ def freeze_layers_except(model, regex_patterns):
     if isinstance(regex_patterns, str):
         regex_patterns = [regex_patterns]
 
-    patterns = [LayerNamePattern(pattern) for pattern in regex_patterns]
+    patterns = [
+        LayerNamePattern(pattern, match_anywhere=match_anywhere)
+        for pattern in regex_patterns
+    ]
 
     # Unfreeze layers that match the regex patterns
     for name, param in model.named_parameters():
@@ -86,12 +100,12 @@ def freeze_layers_except(model, regex_patterns):
         merged_unfrozen_ranges = _merge_ranges(unfrozen_ranges, len(param))
 
         if param.requires_grad and is_main_process():
-            unfrozen_ranges = (
+            unfrozen_ranges_str = (
                 f" with ranges {merged_unfrozen_ranges}"
                 if merged_unfrozen_ranges
                 else ""
             )
-            LOG.debug(f"Unfrozen {name}{unfrozen_ranges}")
+            LOG.debug(f"Unfrozen {name}{unfrozen_ranges_str}")
 
         if not merged_unfrozen_ranges:
             continue
@@ -208,21 +222,96 @@ def _create_freeze_parameters_hook(ranges_to_freeze: List[Tuple[int, int]]) -> C
     return freeze_parameters_hook
 
 
+_BRACE_QUANTIFIER_RE = re.compile(r"\{(?:[0-9]+(?:,[0-9]*)?|,[0-9]*)\}")
+# Like `re`, an escaped `)` does not end the comment.
+_COMMENT_RE = re.compile(r"\(\?#(?:\\.|[^)\\])*\)", re.DOTALL)
+
+
+def _escape_literal_dots(pattern: str) -> str:
+    """
+    Escape unescaped literal periods in a layer-name regex pattern while preserving:
+    - already-escaped sequences (e.g. ``\\.``, ``\\\\``, ``\\[``),
+    - character classes ``[...]`` (where ``.`` is already literal),
+    - inline comments ``(?#...)``, and
+    - quantified wildcard dots (``.*``, ``.+``, ``.?``, ``.{m,n}`` and their
+      non-greedy/possessive variants).
+    """
+    result: List[str] = []
+    in_char_class = False
+    char_class_start = -1
+    i = 0
+    n = len(pattern)
+
+    while i < n:
+        ch = pattern[i]
+
+        if ch == "\\":
+            if i + 1 < n:
+                result.append(pattern[i : i + 2])
+                i += 2
+            else:
+                result.append(ch)
+                i += 1
+            continue
+
+        if in_char_class:
+            result.append(ch)
+            # In Python regex, a `]` immediately after `[` or `[^` is literal.
+            if ch == "]" and i > char_class_start:
+                in_char_class = False
+            i += 1
+            continue
+
+        comment = _COMMENT_RE.match(pattern, i)
+        if comment:
+            result.append(comment.group())
+            i = comment.end()
+            continue
+
+        if ch == "[":
+            in_char_class = True
+            if i + 1 < n and pattern[i + 1] == "^":
+                char_class_start = i + 2
+            else:
+                char_class_start = i + 1
+            result.append(ch)
+            i += 1
+            continue
+
+        if ch == ".":
+            next_idx = i + 1
+            is_quantified_wildcard = next_idx < n and (
+                pattern[next_idx] in "*+?"
+                or _BRACE_QUANTIFIER_RE.match(pattern, next_idx) is not None
+            )
+            result.append("." if is_quantified_wildcard else r"\.")
+            i += 1
+            continue
+
+        result.append(ch)
+        i += 1
+
+    return "".join(result)
+
+
 class LayerNamePattern:
     """
     Represents a regex pattern for layer names, potentially including a parameter index range.
     """
 
-    def __init__(self, pattern: str):
+    def __init__(self, pattern: str, match_anywhere: bool = False):
         """
         Initializes a new instance of the LayerNamePattern class.
 
         Parameters:
         - pattern (str): The regex pattern for layer names, potentially including a parameter index range.
+        - match_anywhere (bool, optional): If False (default), use ``re.Pattern.match`` (prefix match).
+          If True, use ``re.Pattern.search`` (matches anywhere in the layer name).
         """
         self.raw_pattern = pattern
+        self.match_anywhere = match_anywhere
         name_pattern, self.range = self._parse_pattern(pattern)
-        self.name_regex = re.compile(re.sub(r"\.(?!\+)", "\\.", name_pattern))
+        self.name_regex = re.compile(_escape_literal_dots(name_pattern))
 
     def match(self, name: str) -> bool:
         """
@@ -234,7 +323,10 @@ class LayerNamePattern:
         Returns:
         - bool: True if the layer name matches the pattern, False otherwise.
         """
-        return self.name_regex.match(name) is not None
+        matcher = (
+            self.name_regex.search if self.match_anywhere else self.name_regex.match
+        )
+        return matcher(name) is not None
 
     def _parse_pattern(
         self, pattern: str
