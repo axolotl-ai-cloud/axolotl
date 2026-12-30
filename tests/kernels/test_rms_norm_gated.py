@@ -169,3 +169,38 @@ class TestRMSNormGatedEdgeCases:
         y_eager = eager(X, gate=G)
         y_fused = fused(X, gate=G)
         torch.testing.assert_close(y_fused, y_eager, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    "shape", [(1025, 64), (1025, 96), (2048, 128), (1025, 256), (1025, 512)]
+)
+def test_packed_short_rows_fwd_and_bwd(dtype, shape):
+    torch.manual_seed(42)
+    M, H = shape
+    X = torch.randn(M, H, dtype=dtype, device="cuda", requires_grad=True)
+    G = torch.randn(M, H, dtype=dtype, device="cuda", requires_grad=True)
+    X_ref = X.detach().clone().requires_grad_(True)
+    G_ref = G.detach().clone().requires_grad_(True)
+
+    eager = EagerRMSNormGated(H).to(dtype=dtype, device="cuda")
+    eager.weight.data = torch.randn_like(eager.weight.data)
+    fused = FusedRMSNormGated(H).to(dtype=dtype, device="cuda")
+    _sync_weights(eager, fused)
+
+    y_eager = eager(X_ref, gate=G_ref)
+    y_fused = fused(X, gate=G)
+    if dtype == torch.float32:
+        torch.testing.assert_close(y_fused, y_eager, atol=1e-5, rtol=1e-5)
+    else:
+        torch.testing.assert_close(y_fused, y_eager, atol=1e-2, rtol=1e-2)
+
+    grad_out = torch.randn_like(y_eager) / (M**0.5)
+    y_eager.backward(grad_out)
+    y_fused.backward(grad_out)
+    atol, rtol = (1e-4, 1e-4) if dtype == torch.float32 else (5e-2, 5e-2)
+    torch.testing.assert_close(X.grad, X_ref.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(G.grad, G_ref.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(
+        fused.weight.grad, eager.weight.grad, atol=atol, rtol=rtol
+    )
