@@ -186,6 +186,8 @@ You need multi-GPU training when:
 
 See [Multi-GPU Training](multi-gpu.qmd) for FSDP and DeepSpeed configuration.
 
+To estimate VRAM and live hourly cloud rental costs for a specific model across LoRA, QLoRA, and full fine-tuning before provisioning GPUs, you can also check a login-free estimator such as [FastGPU's Fine-Tuning Cost Calculator](https://fastgpu.co/fine-tuning-cost-calculator) (CC BY 4.0 live cloud rates).
+
 ## Quick Links {#sec-quick-links}
 
 | Method | Config Key | Documentation | Example Config |
