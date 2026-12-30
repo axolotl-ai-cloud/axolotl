@@ -740,11 +740,7 @@ class ChatTemplateStrategy(PromptTokenizingStrategy):
 
             LOG.debug(f"Turn indices: start={turn_start_idx}, end={turn_end_idx}")
 
-            if (
-                should_train
-                and turn_start_idx != -1
-                and turn_end_idx > turn_start_idx
-            ):
+            if should_train and turn_start_idx != -1 and turn_end_idx > turn_start_idx:
                 if train_detail:
                     if not isinstance(content, str):
                         raise ValueError(
