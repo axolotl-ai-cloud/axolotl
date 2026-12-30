@@ -22,10 +22,14 @@ def _prepare_forward(
     R: tl.constexpr,
     V: tl.constexpr,
     INTERLEAVE: tl.constexpr,
+    BLOCK_H: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    token = row // H
+    token = tl.program_id(0).to(tl.int64)
+    h_offs = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = h_offs < H
+    rows = token * H + h_offs.to(tl.int64)
+
     d = tl.arange(0, BLOCK)
     dtype = Q.dtype.element_ty
     r = d - P
@@ -34,26 +38,37 @@ def _prepare_forward(
     a = 2 * pair if INTERLEAVE else pair
     b = a + 1 if INTERLEAVE else a + half
     cs = pair if INTERLEAVE else r
-    mask = (r >= 0) & (r < R)
-    c = tl.load(COS + token * R + cs, mask, other=0).to(tl.float32)
-    s = tl.load(SIN + token * R + cs, mask, other=0).to(tl.float32)
-    qa = tl.load(Q + row * (P + R) + P + a, mask, other=0).to(tl.float32)
-    qb = tl.load(Q + row * (P + R) + P + b, mask, other=0).to(tl.float32)
-    ka = tl.load(KR + token * KR_STRIDE + a, mask, other=0).to(tl.float32)
-    kb = tl.load(KR + token * KR_STRIDE + b, mask, other=0).to(tl.float32)
+    rot_mask = (r >= 0) & (r < R)
+    rot_mask_2d = h_mask[:, None] & rot_mask[None, :]
+
+    # Load token-shared cos/sin and rotated shared key once for all BLOCK_H heads.
+    c = tl.load(COS + token * R + cs, rot_mask, other=0).to(tl.float32)
+    s = tl.load(SIN + token * R + cs, rot_mask, other=0).to(tl.float32)
+    ka = tl.load(KR + token * KR_STRIDE + a, rot_mask, other=0).to(tl.float32)
+    kb = tl.load(KR + token * KR_STRIDE + b, rot_mask, other=0).to(tl.float32)
     first = r < half
-    qr = (tl.where(first, qa, qb) * c).to(dtype).to(tl.float32) + (
-        tl.where(first, -qb, qa) * s
-    ).to(dtype).to(tl.float32)
     kr = (tl.where(first, ka, kb) * c).to(dtype).to(tl.float32) + (
         tl.where(first, -kb, ka) * s
     ).to(dtype).to(tl.float32)
-    qp = tl.load(Q + row * (P + R) + d, d < P, other=0)
-    kp = tl.load(KV + row * (P + V) + d, d < P, other=0)
-    v = tl.load(KV + row * (P + V) + P + d, d < V, other=0)
-    tl.store(OQ + row * (P + R) + d, tl.where(d < P, qp, qr), d < P + R)
-    tl.store(OK + row * (P + R) + d, tl.where(d < P, kp, kr), d < P + R)
-    tl.store(OV + row * V + d, v, d < V)
+
+    q_base = rows[:, None] * (P + R)
+    kv_base = rows[:, None] * (P + V)
+    qa = tl.load(Q + q_base + P + a[None, :], rot_mask_2d, other=0).to(tl.float32)
+    qb = tl.load(Q + q_base + P + b[None, :], rot_mask_2d, other=0).to(tl.float32)
+    qr = (tl.where(first[None, :], qa, qb) * c[None, :]).to(dtype).to(tl.float32) + (
+        tl.where(first[None, :], -qb, qa) * s[None, :]
+    ).to(dtype).to(tl.float32)
+
+    d_lt_p = d < P
+    qp = tl.load(Q + q_base + d[None, :], h_mask[:, None] & d_lt_p[None, :], other=0)
+    kp = tl.load(KV + kv_base + d[None, :], h_mask[:, None] & d_lt_p[None, :], other=0)
+    v = tl.load(
+        KV + kv_base + P + d[None, :], h_mask[:, None] & (d[None, :] < V), other=0
+    )
+    pr_mask = h_mask[:, None] & (d[None, :] < P + R)
+    tl.store(OQ + q_base + d[None, :], tl.where(d_lt_p[None, :], qp, qr), pr_mask)
+    tl.store(OK + q_base + d[None, :], tl.where(d_lt_p[None, :], kp, kr[None, :]), pr_mask)
+    tl.store(OV + rows[:, None] * V + d[None, :], v, h_mask[:, None] & (d[None, :] < V))
 
 
 @triton.jit
@@ -70,32 +85,60 @@ def _prepare_backward(
     R: tl.constexpr,
     V: tl.constexpr,
     INTERLEAVE: tl.constexpr,
+    BLOCK_H: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    token = row // H
+    token = tl.program_id(0).to(tl.int64)
+    h_offs = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = h_offs < H
+    rows = token * H + h_offs.to(tl.int64)
+
     d = tl.arange(0, BLOCK)
     dtype = DQ.dtype.element_ty
     r = d - P
     half = R // 2
     pair = r // 2 if INTERLEAVE else r % half
     second = r % 2 != 0 if INTERLEAVE else r >= half
-    mask = (r >= 0) & (r < R)
+    rot_mask = (r >= 0) & (r < R)
+    rot_mask_2d = h_mask[:, None] & rot_mask[None, :]
     cs1 = pair if INTERLEAVE else pair + half
-    c0 = tl.load(COS + token * R + pair, mask, other=0).to(tl.float32)
-    c1 = tl.load(COS + token * R + cs1, mask, other=0).to(tl.float32)
-    s0 = tl.load(SIN + token * R + pair, mask, other=0).to(tl.float32)
-    s1 = tl.load(SIN + token * R + cs1, mask, other=0).to(tl.float32)
-    g0 = tl.load(DQ + row * (P + R) + P + pair, mask, other=0).to(tl.float32)
-    g1 = tl.load(DQ + row * (P + R) + P + pair + half, mask, other=0).to(tl.float32)
-    rot = (tl.where(second, g1 * c1, g0 * c0)).to(dtype).to(tl.float32) + (
-        tl.where(second, -g0 * s0, g1 * s1)
+
+    # Load token-shared cos/sin once for all BLOCK_H heads.
+    c0 = tl.load(COS + token * R + pair, rot_mask, other=0).to(tl.float32)
+    c1 = tl.load(COS + token * R + cs1, rot_mask, other=0).to(tl.float32)
+    s0 = tl.load(SIN + token * R + pair, rot_mask, other=0).to(tl.float32)
+    s1 = tl.load(SIN + token * R + cs1, rot_mask, other=0).to(tl.float32)
+
+    q_base = rows[:, None] * (P + R)
+    kv_base = rows[:, None] * (P + V)
+    g0 = tl.load(DQ + q_base + P + pair[None, :], rot_mask_2d, other=0).to(tl.float32)
+    g1 = tl.load(DQ + q_base + P + pair[None, :] + half, rot_mask_2d, other=0).to(
+        tl.float32
+    )
+    rot = (
+        tl.where(second[None, :], g1 * c1[None, :], g0 * c0[None, :])
+    ).to(dtype).to(tl.float32) + (
+        tl.where(second[None, :], -g0 * s0[None, :], g1 * s1[None, :])
     ).to(dtype).to(tl.float32)
-    qp = tl.load(DQ + row * (P + R) + d, d < P, other=0)
-    kp = tl.load(DK + row * (P + R) + d, d < P, other=0)
-    v = tl.load(DV + row * V + d - P, (d >= P) & (d < P + V), other=0)
-    tl.store(IQ + row * (P + R) + d, tl.where(d < P, qp, rot), d < P + R)
-    tl.store(IKV + row * (P + V) + d, tl.where(d < P, kp, v), d < P + V)
+
+    d_lt_p = d < P
+    qp = tl.load(DQ + q_base + d[None, :], h_mask[:, None] & d_lt_p[None, :], other=0)
+    kp = tl.load(DK + q_base + d[None, :], h_mask[:, None] & d_lt_p[None, :], other=0)
+    v = tl.load(
+        DV + rows[:, None] * V + d[None, :] - P,
+        h_mask[:, None] & ((d[None, :] >= P) & (d[None, :] < P + V)),
+        other=0,
+    )
+    tl.store(
+        IQ + q_base + d[None, :],
+        tl.where(d_lt_p[None, :], qp, rot),
+        h_mask[:, None] & (d[None, :] < P + R),
+    )
+    tl.store(
+        IKV + kv_base + d[None, :],
+        tl.where(d_lt_p[None, :], kp, v),
+        h_mask[:, None] & (d[None, :] < P + V),
+    )
 
 
 @triton.jit
@@ -158,7 +201,9 @@ def _prepare(
     oq = torch.empty((n, h, d), dtype=q.dtype, device=q.device)
     ok = torch.empty_like(oq)
     ov = torch.empty((n, h, v), dtype=q.dtype, device=q.device)
-    wrap_triton(_prepare_forward)[(n * h,)](
+    block = triton.next_power_of_2(max(d, v))
+    block_h = min(triton.next_power_of_2(h), max(1, 2048 // block))
+    wrap_triton(_prepare_forward)[(n, triton.cdiv(h, block_h))](
         q,
         kv,
         k_rot,
@@ -173,7 +218,8 @@ def _prepare(
         r,
         v,
         interleave,
-        triton.next_power_of_2(max(d, v)),
+        block_h,
+        block,
         enable_fp_fusion=False,
     )
     return oq, ok, ov
@@ -195,7 +241,9 @@ def _prepare_grad(
     iq = torch.empty_like(dq)
     ikv = torch.empty((n, h, nope + v), dtype=dq.dtype, device=dq.device)
     ikr = torch.empty((n, r), dtype=dq.dtype, device=dq.device)
-    wrap_triton(_prepare_backward)[(n * h,)](
+    block = triton.next_power_of_2(max(d, nope + v))
+    block_h = min(triton.next_power_of_2(h), max(1, 2048 // block))
+    wrap_triton(_prepare_backward)[(n, triton.cdiv(h, block_h))](
         dq,
         dk,
         dv,
@@ -208,7 +256,8 @@ def _prepare_grad(
         r,
         v,
         interleave,
-        triton.next_power_of_2(max(d, nope + v)),
+        block_h,
+        block,
         enable_fp_fusion=False,
     )
     wrap_triton(_shared_key_backward)[(n,)](
