@@ -190,6 +190,134 @@ def _rms_norm_gated_backward_kernel(
     )
 
 
+
+_PACK_SHORT_MAX_BLOCK = 512
+_PACK_SHORT_MIN_ROWS = 1024
+_PACK_TARGET_ELEMS = 2048
+
+
+@triton.jit(do_not_specialize=("n_rows",))
+def _rms_norm_gated_forward_packed_kernel(
+    Y_ptr,
+    Y_row_stride,
+    X_ptr,
+    X_row_stride,
+    G_ptr,
+    G_row_stride,
+    W_ptr,
+    RSTD_ptr,
+    RSTD_row_stride,
+    n_rows,
+    n_cols: tl.constexpr,
+    eps,
+    offset,
+    BLOCK_M: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_m = tl.program_id(0).to(tl.int64)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = tl.arange(0, BLOCK_SIZE)
+    row_mask = rows < n_rows
+    col_mask = cols < n_cols
+    mask = row_mask[:, None] & col_mask[None, :]
+
+    X_row = tl.load(X_ptr + rows[:, None] * X_row_stride + cols[None, :], mask=mask, other=0)
+    G_row = tl.load(G_ptr + rows[:, None] * G_row_stride + cols[None, :], mask=mask, other=0)
+    W_row = tl.load(W_ptr + cols, mask=col_mask, other=0)
+
+    X_row_dtype = X_row.dtype
+    X_fp32 = X_row.to(tl.float32)
+    G_fp32 = G_row.to(tl.float32)
+    W_fp32 = W_row.to(tl.float32) + offset
+
+    mean_sq = tl.sum(X_fp32 * X_fp32, axis=1) / n_cols
+    rstd = rsqrt(mean_sq + eps)
+    tl.store(RSTD_ptr + rows * RSTD_row_stride, rstd, mask=row_mask)
+
+    X_norm = X_fp32 * rstd[:, None]
+    silu_G = G_fp32 * tl.sigmoid(G_fp32)
+    Y_row = W_fp32[None, :] * X_norm * silu_G
+
+    tl.store(
+        Y_ptr + rows[:, None] * Y_row_stride + cols[None, :],
+        Y_row.to(X_row_dtype),
+        mask=mask,
+    )
+
+
+@triton.jit(do_not_specialize=("n_rows", "rows_per_program"))
+def _rms_norm_gated_backward_packed_kernel(
+    dY_ptr,
+    dY_row_stride,
+    dX_ptr,
+    dX_row_stride,
+    dG_ptr,
+    dG_row_stride,
+    X_ptr,
+    X_row_stride,
+    X_dtype: tl.constexpr,
+    G_ptr,
+    G_row_stride,
+    W_ptr,
+    RSTD_ptr,
+    RSTD_row_stride,
+    dW_ptr,
+    dW_row_stride,
+    n_rows,
+    n_cols: tl.constexpr,
+    offset,
+    rows_per_program,
+    BLOCK_M: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row_block_id = tl.program_id(0).to(tl.int64)
+    row_start = row_block_id * rows_per_program
+    row_end = tl.minimum(row_start + rows_per_program, n_rows)
+    cols = tl.arange(0, BLOCK_SIZE)
+    col_mask = cols < n_cols
+
+    dW_acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+    W_row = tl.load(W_ptr + cols, mask=col_mask, other=0.0).to(tl.float32) + offset
+
+    for r0 in range(row_start, row_end, BLOCK_M):
+        rows = r0 + tl.arange(0, BLOCK_M)
+        row_mask = rows < row_end
+        mask = row_mask[:, None] & col_mask[None, :]
+
+        dY_fp32 = tl.load(dY_ptr + rows[:, None] * dY_row_stride + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        X_fp32 = tl.load(X_ptr + rows[:, None] * X_row_stride + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        G_fp32 = tl.load(G_ptr + rows[:, None] * G_row_stride + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        rstd = tl.load(RSTD_ptr + rows * RSTD_row_stride, mask=row_mask, other=0.0)
+
+        X_norm = X_fp32 * rstd[:, None]
+        sig_G = tl.sigmoid(G_fp32)
+        silu_G = G_fp32 * sig_G
+
+        dW_acc += tl.sum(tl.where(mask, dY_fp32 * X_norm * silu_G, 0.0), axis=0)
+
+        silu_prime_G = sig_G * (1.0 + G_fp32 * (1.0 - sig_G))
+        dG_row = dY_fp32 * W_row[None, :] * X_norm * silu_prime_G
+        tl.store(
+            dG_ptr + rows[:, None] * dG_row_stride + cols[None, :],
+            dG_row.to(X_dtype),
+            mask=mask,
+        )
+
+        m = dY_fp32 * W_row[None, :] * silu_G
+        dot_mx = tl.sum(m * X_fp32, axis=1)
+        dX_row = rstd[:, None] * (m - (1.0 / n_cols) * (rstd * rstd * dot_mx)[:, None] * X_fp32)
+        tl.store(
+            dX_ptr + rows[:, None] * dX_row_stride + cols[None, :],
+            dX_row.to(X_dtype),
+            mask=mask,
+        )
+
+    tl.store(
+        dW_ptr + row_block_id * dW_row_stride + cols,
+        dW_acc,
+        mask=col_mask,
+    )
+
 @register_kernel_op("rms_norm_gated_fwd")
 def _rms_norm_gated_fwd_op(
     X: torch.Tensor,
@@ -205,23 +333,47 @@ def _rms_norm_gated_fwd_op(
     Y = torch.empty((n_rows, n_cols), dtype=X.dtype, device=X.device)
     RSTD = torch.empty(n_rows, dtype=torch.float32, device=X.device)
 
-    _rms_norm_gated_forward_kernel[(n_rows,)](
-        Y,
-        Y.stride(0),
-        X,
-        X.stride(0),
-        G,
-        G.stride(0),
-        W,
-        W.stride(0),
-        RSTD,
-        RSTD.stride(0),
-        n_cols,
-        eps,
-        offset,
-        BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=num_warps,
-    )
+    if n_rows == 0:
+        return Y, RSTD
+    if BLOCK_SIZE <= _PACK_SHORT_MAX_BLOCK and n_rows >= _PACK_SHORT_MIN_ROWS:
+        tile_n = max(16, BLOCK_SIZE)
+        block_m = max(1, _PACK_TARGET_ELEMS // tile_n)
+        _rms_norm_gated_forward_packed_kernel[(triton.cdiv(n_rows, block_m),)](
+            Y,
+            Y.stride(0),
+            X,
+            X.stride(0),
+            G,
+            G.stride(0),
+            W,
+            RSTD,
+            RSTD.stride(0),
+            n_rows,
+            n_cols,
+            eps,
+            offset,
+            BLOCK_M=block_m,
+            BLOCK_SIZE=tile_n,
+            num_warps=4,
+        )
+    else:
+        _rms_norm_gated_forward_kernel[(n_rows,)](
+            Y,
+            Y.stride(0),
+            X,
+            X.stride(0),
+            G,
+            G.stride(0),
+            W,
+            W.stride(0),
+            RSTD,
+            RSTD.stride(0),
+            n_cols,
+            eps,
+            offset,
+            BLOCK_SIZE=BLOCK_SIZE,
+            num_warps=num_warps,
+        )
     return Y, RSTD
 
 
@@ -246,39 +398,78 @@ def _rms_norm_gated_bwd_op(
     n_rows, n_cols = dY.shape
 
     sm_count = torch.cuda.get_device_properties(X.device).multi_processor_count
-
-    _dW = torch.empty((sm_count, n_cols), dtype=torch.float32, device=W.device)
     dX = torch.empty_like(dY)
     dG = torch.empty_like(dY)
+    if n_rows == 0:
+        return dX, dG, torch.zeros_like(W)
 
-    rows_per_program = math.ceil(n_rows / sm_count)
-    grid = (sm_count,)
-
-    _rms_norm_gated_backward_kernel[grid](
-        dY,
-        dY.stride(0),
-        dX,
-        dX.stride(0),
-        dG,
-        dG.stride(0),
-        X,
-        X.stride(0),
-        torch_to_triton_dtype[X.dtype],
-        G,
-        G.stride(0),
-        W,
-        W.stride(0),
-        RSTD,
-        RSTD.stride(0),
-        _dW,
-        _dW.stride(0),
-        n_rows,
-        n_cols,
-        offset,
-        rows_per_program,
-        BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=num_warps,
-    )
+    if BLOCK_SIZE <= _PACK_SHORT_MAX_BLOCK and n_rows >= _PACK_SHORT_MIN_ROWS:
+        tile_n = max(16, BLOCK_SIZE)
+        block_m = max(1, _PACK_TARGET_ELEMS // tile_n)
+        num_programs = min(triton.cdiv(n_rows, block_m), sm_count * 4)
+        rows_per_program = triton.cdiv(triton.cdiv(n_rows, num_programs), block_m) * block_m
+        num_programs = triton.cdiv(n_rows, rows_per_program)
+        _dW = torch.empty((num_programs, n_cols), dtype=torch.float32, device=W.device)
+        _rms_norm_gated_backward_packed_kernel[(num_programs,)](
+            dY,
+            dY.stride(0),
+            dX,
+            dX.stride(0),
+            dG,
+            dG.stride(0),
+            X,
+            X.stride(0),
+            torch_to_triton_dtype[X.dtype],
+            G,
+            G.stride(0),
+            W,
+            RSTD,
+            RSTD.stride(0),
+            _dW,
+            _dW.stride(0),
+            n_rows,
+            n_cols,
+            offset,
+            rows_per_program,
+            BLOCK_M=block_m,
+            BLOCK_SIZE=tile_n,
+            num_warps=4,
+        )
+    else:
+        blocks_per_sm = (
+            4
+            if _PACK_SHORT_MAX_BLOCK < BLOCK_SIZE <= 4096 and n_rows >= sm_count * 8
+            else 1
+        )
+        num_programs = min(n_rows, sm_count * blocks_per_sm)
+        rows_per_program = math.ceil(n_rows / num_programs)
+        num_programs = math.ceil(n_rows / rows_per_program)
+        _dW = torch.empty((num_programs, n_cols), dtype=torch.float32, device=W.device)
+        _rms_norm_gated_backward_kernel[(num_programs,)](
+            dY,
+            dY.stride(0),
+            dX,
+            dX.stride(0),
+            dG,
+            dG.stride(0),
+            X,
+            X.stride(0),
+            torch_to_triton_dtype[X.dtype],
+            G,
+            G.stride(0),
+            W,
+            W.stride(0),
+            RSTD,
+            RSTD.stride(0),
+            _dW,
+            _dW.stride(0),
+            n_rows,
+            n_cols,
+            offset,
+            rows_per_program,
+            BLOCK_SIZE=BLOCK_SIZE,
+            num_warps=num_warps,
+        )
 
     dW = _dW.sum(dim=0).to(W.dtype)
     return dX, dG, dW
