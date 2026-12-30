@@ -513,6 +513,105 @@ def _rms_norm_noscale_backward_kernel(
     )
 
 
+_NOSCALE_PACK_MAX_BLOCK = 512
+_NOSCALE_PACK_BLOCK_ELEMENTS = 4096
+_NOSCALE_PACK_MIN_ROWS = 2048
+
+
+@triton.jit
+def _rms_norm_forward_packed_kernel(
+    Y_ptr,
+    Y_row_stride,
+    X_ptr,
+    X_row_stride,
+    RSTD_ptr,
+    RSTD_row_stride,
+    n_rows,
+    n_cols,
+    eps,
+    BLOCK_M: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Multi-row packed RMSNorm without scale weight: y = x / rms(x)."""
+    row_offsets = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    col_offsets = tl.arange(0, BLOCK_SIZE)
+    row_mask = row_offsets < n_rows
+    col_mask = col_offsets < n_cols
+    mask = row_mask[:, None] & col_mask[None, :]
+
+    X_rows = tl.load(
+        X_ptr + row_offsets[:, None] * X_row_stride + col_offsets[None, :],
+        mask=mask,
+        other=0,
+    )
+    X_dtype = X_rows.dtype
+    X_fp32 = X_rows.to(tl.float32)
+
+    mean_sq = tl.sum(X_fp32 * X_fp32, axis=1) / n_cols
+    rstd = rsqrt(mean_sq + eps)
+    tl.store(RSTD_ptr + row_offsets * RSTD_row_stride, rstd, mask=row_mask)
+
+    Y_rows = X_fp32 * rstd[:, None]
+    tl.store(
+        Y_ptr + row_offsets[:, None] * Y_row_stride + col_offsets[None, :],
+        Y_rows.to(X_dtype),
+        mask=mask,
+    )
+
+
+@triton.jit
+def _rms_norm_noscale_backward_packed_kernel(
+    dY_ptr,
+    dY_row_stride,
+    dX_ptr,
+    dX_row_stride,
+    X_ptr,
+    X_row_stride,
+    X_dtype: tl.constexpr,
+    RSTD_ptr,
+    RSTD_row_stride,
+    n_rows,
+    n_cols,
+    BLOCK_M: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Multi-row packed backward for y = x * rstd (no weight)."""
+    row_offsets = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    col_offsets = tl.arange(0, BLOCK_SIZE)
+    row_mask = row_offsets < n_rows
+    col_mask = col_offsets < n_cols
+    mask = row_mask[:, None] & col_mask[None, :]
+
+    dY_rows = tl.load(
+        dY_ptr + row_offsets[:, None] * dY_row_stride + col_offsets[None, :],
+        mask=mask,
+        other=0,
+    ).to(tl.float32)
+    X_rows = tl.load(
+        X_ptr + row_offsets[:, None] * X_row_stride + col_offsets[None, :],
+        mask=mask,
+        other=0,
+    ).to(tl.float32)
+    rstd = tl.load(RSTD_ptr + row_offsets * RSTD_row_stride, mask=row_mask, other=0.0)
+
+    dot_dy_x = tl.sum(dY_rows * X_rows, axis=1)
+    dX_rows = rstd[:, None] * (
+        dY_rows - (1.0 / n_cols) * (rstd * rstd * dot_dy_x)[:, None] * X_rows
+    )
+
+    tl.store(
+        dX_ptr + row_offsets[:, None] * dX_row_stride + col_offsets[None, :],
+        dX_rows.to(X_dtype),
+        mask=mask,
+    )
+
+
+def _noscale_pack_block_m(n_rows: int, block_size: int) -> int:
+    if block_size <= _NOSCALE_PACK_MAX_BLOCK and n_rows >= _NOSCALE_PACK_MIN_ROWS:
+        return max(1, _NOSCALE_PACK_BLOCK_ELEMENTS // block_size)
+    return 1
+
+
 @triton_op("axolotl::fused_rms_norm_noscale_fwd", mutates_args=())
 def _fused_rms_norm_noscale_fwd(
     X: torch.Tensor, eps: float
@@ -522,18 +621,37 @@ def _fused_rms_norm_noscale_fwd(
     BLOCK_SIZE, num_warps = calculate_settings(n_cols)
     Y = torch.empty_like(X)
     RSTD = torch.empty(n_rows, dtype=torch.float32, device=X.device)
-    wrap_triton(_rms_norm_forward_kernel)[(n_rows,)](
-        Y,
-        Y.stride(0),
-        X,
-        X.stride(0),
-        RSTD,
-        RSTD.stride(0),
-        n_cols,
-        eps,
-        BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=num_warps,
-    )
+    if n_rows == 0:
+        return Y, RSTD
+    block_m = _noscale_pack_block_m(n_rows, BLOCK_SIZE)
+    if block_m > 1:
+        wrap_triton(_rms_norm_forward_packed_kernel)[(triton.cdiv(n_rows, block_m),)](
+            Y,
+            Y.stride(0),
+            X,
+            X.stride(0),
+            RSTD,
+            RSTD.stride(0),
+            n_rows,
+            n_cols,
+            eps,
+            BLOCK_M=block_m,
+            BLOCK_SIZE=BLOCK_SIZE,
+            num_warps=4,
+        )
+    else:
+        wrap_triton(_rms_norm_forward_kernel)[(n_rows,)](
+            Y,
+            Y.stride(0),
+            X,
+            X.stride(0),
+            RSTD,
+            RSTD.stride(0),
+            n_cols,
+            eps,
+            BLOCK_SIZE=BLOCK_SIZE,
+            num_warps=num_warps,
+        )
     return Y, RSTD
 
 
@@ -544,20 +662,43 @@ def _fused_rms_norm_noscale_bwd(
     n_rows, n_cols = X.shape
     BLOCK_SIZE, num_warps = calculate_settings(n_cols)
     dX = torch.empty_like(X)
-    wrap_triton(_rms_norm_noscale_backward_kernel)[(n_rows,)](
-        dY,
-        dY.stride(0),
-        dX,
-        dX.stride(0),
-        X,
-        X.stride(0),
-        torch_to_triton_dtype[X.dtype],
-        RSTD,
-        RSTD.stride(0),
-        n_cols,
-        BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=num_warps,
-    )
+    if n_rows == 0:
+        return dX
+    block_m = _noscale_pack_block_m(n_rows, BLOCK_SIZE)
+    if block_m > 1:
+        wrap_triton(_rms_norm_noscale_backward_packed_kernel)[
+            (triton.cdiv(n_rows, block_m),)
+        ](
+            dY,
+            dY.stride(0),
+            dX,
+            dX.stride(0),
+            X,
+            X.stride(0),
+            torch_to_triton_dtype[X.dtype],
+            RSTD,
+            RSTD.stride(0),
+            n_rows,
+            n_cols,
+            BLOCK_M=block_m,
+            BLOCK_SIZE=BLOCK_SIZE,
+            num_warps=4,
+        )
+    else:
+        wrap_triton(_rms_norm_noscale_backward_kernel)[(n_rows,)](
+            dY,
+            dY.stride(0),
+            dX,
+            dX.stride(0),
+            X,
+            X.stride(0),
+            torch_to_triton_dtype[X.dtype],
+            RSTD,
+            RSTD.stride(0),
+            n_cols,
+            BLOCK_SIZE=BLOCK_SIZE,
+            num_warps=num_warps,
+        )
     return dX
 
 
