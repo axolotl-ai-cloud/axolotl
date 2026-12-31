@@ -1,0 +1,38 @@
+---
+title: Meshive
+description: How to run Axolotl training on a Meshive GPU pod
+---
+
+[Meshive](https://meshive.ai/) rents GPU pods by the hour, from an RTX 4060 Ti (16 GB) up to an RTX PRO 6000 (96 GB). Its **Axolotl** template runs the `axolotlai/axolotl-cloud:main-latest` image, so there is nothing to install. This guide deploys the template, trains a LoRA adapter and keeps the result after the pod is deleted.
+
+## Deploy the template
+
+1. In the [Meshive console](https://console.meshive.ai/), open **Pod**, click **Deploy** and search the templates for `axolotl`.
+2. On the **Configure** step, click **Add a folder to save** and enter `/workspace/data/outputs`. Files written there are copied to your **Assets** and stay when the pod is deleted.
+3. Click **Continue to hardware**, pick a GPU and click **Deploy pod**. The hourly price is shown before you deploy.
+
+Once the pod is running, you can click **Auto-stop** (the clock icon) on its card and turn on **Stop at a set time**, so a forgotten pod does not keep billing.
+
+## A first run
+
+Click **Connect** (the plug icon) on the pod's card, then **View in pod details**. Under **SSH connection**, choose **Web terminal** and click **Open web SSH**. Train the bundled `examples/llama-3/lora-1b.yml` config for 10 steps as a trial run:
+
+```bash
+cd /workspace/axolotl
+axolotl train examples/llama-3/lora-1b.yml --max-steps 10 \
+  --output-dir /workspace/data/outputs/lora-1b
+```
+
+On an RTX 5090 this takes about six minutes, including the model and dataset downloads.
+
+- Drop `--max-steps 10` to train for the epochs set in the config.
+- For your own config, put the file in `/workspace/data` and set `output_dir` to a path under `/workspace/data/outputs`.
+- For gated models, run `export HF_TOKEN=<token>` first.
+
+## Get the result and clean up
+
+Files are copied in the background after they stop changing. Open **Assets** in the console, click `lora-1b` and download `adapter_model.safetensors` and `adapter_config.json` from its file list.
+
+Before you delete the pod, check that the final `adapter_model.safetensors` is in that list, because files that were not copied yet are deleted with the pod. Use a new `--output-dir` name for each run, so you do not mistake an earlier adapter for the new one.
+
+Stopping the pod ends the GPU charge, but its disk keeps billing until you delete the pod. A stopped pod may have to start on another machine, and `/workspace/data` is lost if you do not move the disk with it, so write anything you want to keep to the saved folder. Files in Assets are billed as storage until you delete them.
