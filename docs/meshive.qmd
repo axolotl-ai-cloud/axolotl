@@ -31,6 +31,8 @@ On an RTX 5090 this takes about six minutes, including the model and dataset dow
 
 ## Get the result and clean up
 
-Open **Assets** in the console and download `adapter_model.safetensors` and `adapter_config.json` from **Outputs**.
+Files are copied in the background after they stop changing. Open **Assets** in the console, click `lora-1b` and download `adapter_model.safetensors` and `adapter_config.json` from its file list.
+
+Before you delete the pod, check that the final `adapter_model.safetensors` is in that list, because files that were not copied yet are deleted with the pod. Use a new `--output-dir` name for each run, so you do not mistake an earlier adapter for the new one.
 
 Stopping the pod ends the GPU charge, but its disk keeps billing until you delete the pod. A stopped pod may have to start on another machine, and `/workspace/data` is lost if you do not move the disk with it, so write anything you want to keep to the saved folder. Files in Assets are billed as storage until you delete them.
