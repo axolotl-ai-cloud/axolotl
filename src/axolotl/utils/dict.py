@@ -12,6 +12,9 @@ class DictDefault(Dict):
         return None
 
     def __or__(self, other):
+        return DictDefault(super().__or__(other))
+
+    def __ror__(self, other):
         return DictDefault(super().__ror__(other))
 
     def __setitem__(self, name, value):
