@@ -16,7 +16,7 @@ def _normalized(cfg):
             "axolotl.utils.config.load_model_config",
             return_value=SimpleNamespace(model_type="llama", to_dict=dict),
         ),
-        patch("axolotl.utils.config.is_torch_bf16_gpu_available", return_value=True),
+        patch("axolotl.utils.config.is_bf16_natively_supported", return_value=True),
     ):
         normalize_config(cfg)
     return cfg
@@ -84,7 +84,7 @@ class TestFloat32MasterWeights:
 
         cfg = DictDefault(float32=True, bf16="auto")
         with patch(
-            "axolotl.utils.config.is_torch_bf16_gpu_available", return_value=True
+            "axolotl.utils.config.is_bf16_natively_supported", return_value=True
         ):
             resolve_dtype(cfg)
         assert cfg.bf16 is False

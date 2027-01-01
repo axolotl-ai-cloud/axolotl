@@ -111,6 +111,19 @@ def root_param_dtype(mapping: Mapping) -> str | None:
     return mapping.get("param_dtype")
 
 
+def fsdp2_uses_half_params(fsdp_config: Mapping | None, *, autocast: bool) -> bool:
+    """Whether FSDP2 casts the root parameters, including the LM head, to half precision."""
+    if not fsdp_config:
+        return False
+    policy = fsdp_config.get("mixed_precision_policy") or fsdp_config.get(
+        "fsdp_mixed_precision_policy"
+    )
+    if isinstance(policy, Mapping):
+        dtype = root_param_dtype(policy)
+        return autocast if dtype is None else dtype in ("float16", "bfloat16")
+    return autocast if not policy else str(policy).lower() in ("bf16", "fp16")
+
+
 def module_name(fqn: str) -> str:
     return ".".join(p for p in fqn.split(".") if p not in _WRAPPER_SEGMENTS)
 
